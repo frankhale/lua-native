@@ -125,6 +125,15 @@ cheerfully ship whatever is in the working tree. This checklist is the guard.
    `build-wasm-release` and before `prebuildify` ships a browser build without
    it. `ls -la build-wasm/release/web/ prebuilds/*/` shows the dates.
 
+   Compare those dates with the time of the last source change, not with the
+   files' modification times. A `git switch`, `checkout` or merge rewrites the
+   modification time of every file it changes. For 1.3.0, a fast-forward onto
+   the release branch stamped all of `src/` with a time *after* builds that did
+   contain the final source, and the files from before the switch gave no way
+   to tell. When a checkout has happened since the last build, rebuild both
+   (`npm run prebuildify`, `npm run build-wasm-release`) instead of reasoning
+   about dates.
+
 3. **Keep one binary per platform directory, named `lua-native.node`.**
    `index.js` looks for `prebuilds/<platform>-<arch>/lua-native.node`
    explicitly, and only falls through to `node-gyp-build` as a last resort.
@@ -214,7 +223,7 @@ cheerfully ship whatever is in the working tree. This checklist is the guard.
 ## Publishing to npm
 
 `lua-native` is an **unscoped, public** package. It is already on the registry —
-`latest` was `1.2.0` as of November 25, 2026; `npm view lua-native dist-tags`
+`latest` was `1.3.0` as of November 30, 2026; `npm view lua-native dist-tags`
 gives the current answer. Publishing happens from a
 maintainer's macOS machine, with the Windows binary copied in by hand (step 2),
 because `npm publish` packs whatever `prebuilds/` contains locally.
@@ -248,7 +257,7 @@ npm version major     # 1.1.0 -> 2.0.0
 `npm version` writes `package.json`, creates a commit and an annotated tag in
 one step. If you would rather control the commit yourself, edit the `version`
 field by hand and tag afterwards (`git tag -a v1.1.0 -m 'v1.1.0'`). Either way
-**tag it** — the repo has `v1.0.0`, `v1.1.0`, `v1.1.1` and `v1.2.0` only, so `1.0.1` and
+**tag it** — the repo has `v1.0.0`, `v1.1.0`, `v1.1.1`, `v1.2.0` and `v1.3.0` only, so `1.0.1` and
 `1.0.4` shipped without tags and there is no commit on record for what those users
 received.
 
