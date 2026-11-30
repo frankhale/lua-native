@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace lua_core {
 
@@ -430,6 +431,15 @@ void LuaRuntime::ExecutionHook(lua_State* L, lua_Debug* ar) {
   lua_pop(L, 1);
   if (!runtime) return;
 
+  // An abort in progress is raised again at every event, ahead of everything
+  // else — the user's hook does not fire while the run unwinds. PushAbortError
+  // returns before the raise, so nothing here is skipped by the longjmp.
+  if (runtime->abort_requested_ && !runtime->raising_abort_) {
+    runtime->PushAbortError(L);
+    lua_error(L);
+    return;  // unreachable: lua_error longjmps
+  }
+
   // Cancellation and the instruction budget are both counted in VM
   // instructions, so they only consult the count event. A debug hook that asks
   // for line/call/return events alone therefore does not change when a cancel
@@ -464,6 +474,14 @@ void LuaRuntime::ExecutionHook(lua_State* L, lua_Debug* ar) {
   }
 
   runtime->DispatchDebugHook(L, ar);
+
+  // abort() called from the callback just dispatched: raise now, on the event
+  // that asked for it. DispatchDebugHook has returned, so its C++ locals are
+  // gone before this longjmps.
+  if (runtime->abort_requested_ && !runtime->raising_abort_) {
+    runtime->PushAbortError(L);
+    lua_error(L);
+  }
 }
 
 // Reports one hook event to the host callback. Never raises: this runs with
@@ -510,6 +528,8 @@ void LuaRuntime::DispatchDebugHook(lua_State* L, lua_Debug* ar) const {
   // Lua is built as C — a C++ exception must not unwind through its frames.
   // Contain everything, including a std::string allocation failure and anything
   // the host callback throws, the way the output handler does.
+  // The readers walk the thread this event fired on (see debug_thread_).
+  const DebugThreadScope debug_thread(this, L);
   try {
     (*hook)(event_name, ar->currentline, ar->name ? ar->name : "");
   } catch (...) {
@@ -523,10 +543,14 @@ std::vector<LuaRuntime::StackFrame> LuaRuntime::GetStack(const int max_levels) c
   // read the activation records and push nothing, so neither allocates and
   // neither can raise. That is what makes this callable from *inside* a hook,
   // which is the only place a caller ever wants it.
+  //
+  // Walks DebugTarget(), not L_: inside a coroutine the frames that matter are
+  // the coroutine's, and L_'s stack ends at the resume.
+  lua_State* const target = DebugTarget();
   lua_Debug ar;
   for (int level = 0; level < max_levels; ++level) {
-    if (lua_getstack(L_, level, &ar) == 0) break;
-    if (lua_getinfo(L_, "nSl", &ar) == 0) break;
+    if (lua_getstack(target, level, &ar) == 0) break;
+    if (lua_getinfo(target, "nSl", &ar) == 0) break;
     StackFrame f;
     f.level = level;
     f.source = ar.source ? ar.source : "";
@@ -541,31 +565,207 @@ std::vector<LuaRuntime::StackFrame> LuaRuntime::GetStack(const int max_levels) c
   return frames;
 }
 
-std::optional<std::vector<std::pair<std::string, LuaPtr>>> LuaRuntime::GetLocals(
+std::optional<std::vector<LuaRuntime::DebugVariable>> LuaRuntime::GetLocals(
     const int level) const {
+  // DebugTarget(), for the same reason as GetStack. lua_getlocal pushes onto
+  // that thread; ToLuaValueProtected already takes a `from` thread other than
+  // L_ (host-call arguments arrive on coroutine threads the same way).
+  lua_State* const target = DebugTarget();
   lua_Debug ar;
-  if (lua_getstack(L_, level, &ar) == 0) return std::nullopt;
+  if (lua_getstack(target, level, &ar) == 0) return std::nullopt;
 
-  std::vector<std::pair<std::string, LuaPtr>> locals;
+  std::vector<DebugVariable> locals;
   // `lua_getlocal` *pushes* the value, so unlike GetStack this one allocates
   // and needs the stack discipline the rest of the file uses. Converting is the
   // part that can run user JS (a from-Lua converter), and ToLuaValueProtected
   // is the same door every other read goes through.
-  const StackGuard guard(L_);
+  const StackGuard guard(target);
   for (int n = 1;; ++n) {
-    const char* name = lua_getlocal(L_, &ar, n);
+    const char* name = lua_getlocal(target, &ar, n);
     if (!name) break;
     // Lua names compiler temporaries in parentheses — "(temporary)", "(for
     // state)". They are not the caller's variables and reporting them would be
     // noise a debugger UI has to filter anyway.
-    if (name[0] == '(') { lua_pop(L_, 1); continue; }
-    locals.emplace_back(name, ToLuaValueProtected(L_, -1));
-    lua_pop(L_, 1);
+    if (name[0] == '(') { lua_pop(target, 1); continue; }
+    locals.push_back({n, name, ToLuaValueProtected(target, -1)});
+    lua_pop(target, 1);
   }
   return locals;
 }
 
-void LuaRuntime::InstallExecutionHook() {
+std::optional<std::vector<LuaRuntime::DebugVariable>> LuaRuntime::GetUpvalues(
+    const int level) const {
+  // DebugTarget() and the stack discipline exactly as GetLocals: the function
+  // and each upvalue are pushed onto the thread being read.
+  lua_State* const target = DebugTarget();
+  lua_Debug ar;
+  if (lua_getstack(target, level, &ar) == 0) return std::nullopt;
+
+  const StackGuard guard(target);
+  // The frame's function and one upvalue at a time. lua_checkstack reports
+  // failure by return value rather than raising.
+  if (!lua_checkstack(target, 2)) {
+    throw std::runtime_error("Lua stack overflow while reading upvalues");
+  }
+  // "f" pushes the running function and allocates nothing.
+  lua_getinfo(target, "f", &ar);
+  const int fn_index = lua_gettop(target);
+
+  std::vector<DebugVariable> upvalues;
+  for (int n = 1;; ++n) {
+    const char* name = lua_getupvalue(target, fn_index, n);
+    if (!name) break;
+    if (name[0] == '\0' || name[0] == '(' || std::strcmp(name, "_ENV") == 0) {
+      lua_pop(target, 1);
+      continue;
+    }
+    upvalues.push_back({n, name, ToLuaValueProtected(target, -1)});
+    lua_pop(target, 1);
+  }
+  return upvalues;
+}
+
+LuaRuntime::DebugWrite LuaRuntime::SetLocal(const int level, const int index,
+                                             const LuaPtr& value) const {
+  lua_State* const target = DebugTarget();
+  // The frame is located *before* RunProtected opens its pcall: when the
+  // target is L_ itself that pcall is a new frame, and every level would shift
+  // by one under it. `ar` keeps pointing at the right CallInfo either way.
+  lua_Debug ar;
+  if (lua_getstack(target, level, &ar) == 0) return DebugWrite::kNoFrame;
+
+  const StackGuard guard(target);
+  // One slot for the probe below, one for the value; lua_checkstack reports
+  // failure by return value rather than raising.
+  if (!lua_checkstack(target, 2)) {
+    throw std::runtime_error("Lua stack overflow while writing a local");
+  }
+  // Probe first, so a bad index is refused before a value is built for it.
+  // lua_getlocal pushes the current value and allocates nothing.
+  const char* name = lua_getlocal(target, &ar, index);
+  if (name == nullptr) return DebugWrite::kNoVariable;
+  lua_pop(target, 1);
+  if (name[0] == '(') return DebugWrite::kNotWritable;
+
+  // Building the value is the one step that allocates, so it happens on L_
+  // inside the protected frame; lua_xmove then hands it to the target, which
+  // needs no allocation after the lua_checkstack above.
+  RunProtected([&]() {
+    PushLuaValue(L_, value);
+    if (target != L_) lua_xmove(L_, target, 1);
+    // Pops the value. The probe proved the slot exists, so this cannot miss.
+    lua_setlocal(target, &ar, index);
+  });
+  return DebugWrite::kOk;
+}
+
+LuaRuntime::DebugWrite LuaRuntime::SetUpvalue(const int level, const int index,
+                                               const LuaPtr& value) const {
+  lua_State* const target = DebugTarget();
+  // Located before RunProtected for the same reason as SetLocal.
+  lua_Debug ar;
+  if (lua_getstack(target, level, &ar) == 0) return DebugWrite::kNoFrame;
+
+  const StackGuard guard(target);
+  // The function, the probed upvalue, and later the value.
+  if (!lua_checkstack(target, 3)) {
+    throw std::runtime_error("Lua stack overflow while writing an upvalue");
+  }
+  // Probe with the function pushed by "f" (no allocation), then drop both.
+  lua_getinfo(target, "f", &ar);
+  const char* name = lua_getupvalue(target, -1, index);
+  if (name == nullptr) return DebugWrite::kNoVariable;  // the guard pops the function
+  lua_pop(target, 2);
+  // A C closure's upvalues are unnamed, and a host function's first one is the
+  // name it dispatches by: rewriting it would detach the closure from its
+  // callback.
+  if (name[0] == '\0') return DebugWrite::kNotWritable;
+
+  RunProtected([&]() {
+    // Everything here addresses the stack by negative index. When the target
+    // is L_ the protected frame sits on top of the frame being written, and a
+    // positive index would resolve against *this* frame; `ar` still names the
+    // right CallInfo, so "f" pushes the right function either way.
+    lua_getinfo(target, "f", &ar);
+    PushLuaValue(L_, value);
+    if (target != L_) lua_xmove(L_, target, 1);
+    // Pops the value. The probe proved the upvalue exists.
+    lua_setupvalue(target, -2, index);
+    lua_pop(target, 1);  // the function
+  });
+  return DebugWrite::kOk;
+}
+
+void LuaRuntime::RequestAbort(LuaPtr error_value) {
+  if (abort_requested_ || !L_) return;  // the first request of a run wins
+  lua_State* const target = DebugTarget();
+
+  // Pin and arm the thread the request was made on when it is not the main
+  // state: a coroutine has its own hook (copied from L_ when it was created,
+  // or none), and the re-raise has to reach it. Pinned so it cannot be
+  // collected before OnOutermostExit restores its hook. Done before the flag
+  // is set, so a failure here leaves nothing half-armed.
+  if (target != L_) {
+    if (!lua_checkstack(target, 1)) {
+      throw std::runtime_error("Lua stack overflow while arming abort()");
+    }
+    RunProtected([&]() {
+      lua_pushthread(target);        // no allocation
+      lua_xmove(target, L_, 1);
+      abort_thread_ref_ = luaL_ref(L_, LUA_REGISTRYINDEX);
+    });
+    abort_saved_hook_ = lua_gethook(target);
+    abort_saved_mask_ = lua_gethookmask(target);
+    abort_saved_count_ = lua_gethookcount(target);
+    lua_sethook(target, ExecutionHook, LUA_MASKCOUNT, 1);
+  }
+
+  abort_error_ = std::move(error_value);
+  abort_requested_ = true;
+  InstallExecutionHook();  // arms L_ (count, interval 1)
+}
+
+void LuaRuntime::PushAbortError(lua_State* L) const {
+  raising_abort_ = true;
+  bool pushed = false;
+  try {
+    // On a Lua-side failure the pcall leaves its message on top, which is
+    // raised instead: still an error, still ends the run.
+    if (abort_error_) {
+      PushLuaValueProtected(L, abort_error_);
+      pushed = true;
+    }
+  } catch (...) {
+    // A C++-side failure building the value: raise the fixed text instead.
+    pushed = false;
+  }
+  raising_abort_ = false;
+  if (!pushed) lua_pushliteral(L, "execution aborted");
+}
+
+void LuaRuntime::OnOutermostExit() const noexcept {
+  debug_thread_ = nullptr;
+  if (!abort_requested_) return;
+  abort_requested_ = false;
+  abort_error_.reset();
+  if (!L_) return;
+  if (abort_thread_ref_ != LUA_NOREF) {
+    // lua_checkstack reports failure rather than raising; on failure the hook
+    // stays armed, which costs that thread speed but not correctness.
+    if (lua_checkstack(L_, 1)) {
+      lua_rawgeti(L_, LUA_REGISTRYINDEX, abort_thread_ref_);
+      if (lua_State* const t = lua_tothread(L_, -1)) {
+        lua_sethook(t, abort_saved_hook_, abort_saved_mask_, abort_saved_count_);
+      }
+      lua_pop(L_, 1);
+    }
+    luaL_unref(L_, LUA_REGISTRYINDEX, abort_thread_ref_);
+    abort_thread_ref_ = LUA_NOREF;
+  }
+  InstallExecutionHook();  // L_ back to what the limits and set_hook ask for
+}
+
+void LuaRuntime::InstallExecutionHook() const {
   // **A closed state has no hook to install** (C2, August 7, 2026). This is the
   // one core method the binding legitimately reaches *after* `dispose()`:
   // `~LuaContext` calls `DetachRuntimeHandlers()` unconditionally, which calls
@@ -606,6 +806,13 @@ void LuaRuntime::InstallExecutionHook() {
   if ((mask & LUA_MASKCOUNT) && debug_count_interval_ > 0) {
     interval = interval > 0 ? std::min(interval, debug_count_interval_)
                             : debug_count_interval_;
+  }
+  // An abort in progress needs an event after every instruction, so a pcall
+  // that caught it is re-raised before the script's next step (RequestAbort).
+  if (abort_requested_) {
+    mask |= LUA_MASKCOUNT;
+    interval = 1;
+    count_for_pause_only_ = false;
   }
   // A count hook with no interval would never fire; drop the bit rather than
   // hand lua_sethook a zero count.
@@ -1029,7 +1236,13 @@ bool LuaRuntime::StagePropertyRead(lua_State* L, const LuaRuntime* runtime,
     return true;
   }
   try {
-    const auto result = runtime->property_getter_(ref_id, key);
+    LuaPtr result;
+    {
+      // The readers walk the thread that read the property (see
+      // debug_thread_). Closed before the push below, which can allocate.
+      const DebugThreadScope debug_thread(runtime, L);
+      result = runtime->property_getter_(ref_id, key);
+    }
     // On ERRMEM mid-push (F6) the frame unwound with the message on top, and
     // that message is what gets raised.
     return PushLuaValueProtected(L, result) != LUA_OK;
@@ -1102,6 +1315,8 @@ int LuaRuntime::UserdataNewIndex(lua_State* L) {
     } else {
       try {
         const auto value = ToLuaValue(L, 3);
+        // See StagePropertyRead: the thread that wrote the property.
+        const DebugThreadScope debug_thread(runtime, L);
         runtime->property_setter_(*block, key, value);
       } catch (const std::exception& e) {
         lua_pushfstring(L, "Error writing property '%s': %s", key, e.what());
@@ -1882,7 +2097,7 @@ void LuaRuntime::SetOutputHandler(OutputHandler handler) {
   }
 }
 
-bool LuaRuntime::DispatchOutput(const std::string& text) const {
+bool LuaRuntime::DispatchOutput(lua_State* L, const std::string& text) const {
   // Copy the owner before calling: a handler that calls set_print_handler()
   // from inside itself would otherwise destroy the std::function executing
   // right now (CR-9 F4).
@@ -1893,6 +2108,8 @@ bool LuaRuntime::DispatchOutput(const std::string& text) const {
   if (async_mode_) return false;
   // Lua is built as C — a C++ exception must not unwind through its frames.
   // Contain everything the handler throws, the way DispatchDebugHook does.
+  // The readers walk the thread that printed (see debug_thread_).
+  const DebugThreadScope debug_thread(this, L);
   try {
     (*handler)(text);
   } catch (...) {
@@ -1950,7 +2167,7 @@ int LuaRuntime::LuaPrint(lua_State* L) {
   }
   lua_pop(L, 1);
 
-  if (!runtime || !runtime->DispatchOutput(out)) {
+  if (!runtime || !runtime->DispatchOutput(L, out)) {
     WriteStdout(out.data(), out.size());
   }
   return 0;
@@ -1989,7 +2206,7 @@ int LuaRuntime::LuaIoWrite(lua_State* L) {
   }
   lua_pop(L, 1);
 
-  if (!runtime || !runtime->DispatchOutput(out)) {
+  if (!runtime || !runtime->DispatchOutput(L, out)) {
     WriteStdout(out.data(), out.size());
   }
   return 0;
@@ -2031,12 +2248,16 @@ bool LuaRuntime::HasInputHandler() const {
   return handler && *handler && !async_mode_;
 }
 
-std::optional<std::string> LuaRuntime::DispatchInput(const LuaPtr& format) const {
+std::optional<std::string> LuaRuntime::DispatchInput(lua_State* L,
+                                                      const LuaPtr& format) const {
   // Copy the owner before calling: a handler that calls set_read_handler() from
   // inside itself would otherwise destroy the std::function executing right now
   // (CR-9 F4).
   const std::shared_ptr<InputHandler> handler = input_handler_;
   if (!handler || !*handler || async_mode_) return std::nullopt;
+  // The readers walk the thread that called io.read (see debug_thread_). A
+  // throw unwinds this scope normally; the caller stages the error after.
+  const DebugThreadScope debug_thread(this, L);
   return (*handler)(format);
 }
 
@@ -2181,7 +2402,7 @@ bool LuaRuntime::ReadThroughInputHandler(lua_State* L, const LuaRuntime* runtime
 
     std::optional<std::string> text;
     try {
-      text = runtime->DispatchInput(fmt);
+      text = runtime->DispatchInput(L, fmt);
     } catch (const std::exception& e) {
       // Contained here rather than allowed to unwind through Lua's C frames.
       lua_pushfstring(L, "io.read handler failed: %s", e.what());
@@ -2251,9 +2472,11 @@ void LuaRuntime::SetFileReader(FileReader reader) {
 
 void LuaRuntime::DropFileReader() { file_reader_.reset(); }
 
-std::optional<std::string> LuaRuntime::DispatchFileRead(const std::string& path) const {
+std::optional<std::string> LuaRuntime::DispatchFileRead(lua_State* L,
+                                                         const std::string& path) const {
   const std::shared_ptr<FileReader> reader = file_reader_;  // see DispatchInput
   if (!reader || !*reader || async_mode_) return std::nullopt;
+  const DebugThreadScope debug_thread(this, L);  // see DispatchInput
   return (*reader)(path);
 }
 
@@ -2314,7 +2537,7 @@ int LuaRuntime::LoadFromReader(lua_State* L, const LuaRuntime* runtime,
   std::optional<std::string> source;
   std::string chunkname;
   try {
-    source = runtime->DispatchFileRead(path);
+    source = runtime->DispatchFileRead(L, path);
     chunkname = "@" + std::string(path);
   } catch (const std::exception& e) {
     lua_pushfstring(L, "file reader failed for '%s': %s", path, e.what());
@@ -2798,6 +3021,8 @@ int LuaRuntime::JsSearcher(lua_State* L) {
     try {
       const std::vector<LuaPtr> args{
         std::make_shared<LuaValue>(LuaValue::from(std::string(modname)))};
+      // The readers walk the thread that called require (see debug_thread_).
+      const DebugThreadScope debug_thread(runtime, L);
       result = (*fn)(args);
     } catch (const std::exception& e) {
       luaL_where(L, 1);
@@ -2886,7 +3111,20 @@ bool LuaRuntime::InvokeHostCallable(lua_State* L, LuaRuntime* runtime, const Fun
                                     const char* func_name,
                                     const HostCallMessages& msgs, LuaPtr& result) {
   try {
-    result = fn(args);
+    // A host callable that asks for the stack asks about the thread that
+    // called it (see debug_thread_). Scoped to the call alone: the staging
+    // below allocates, and an LUA_ERRMEM there must not longjmp over a live
+    // scope and leave debug_thread_ naming this thread.
+    {
+      const DebugThreadScope debug_thread(runtime, L);
+      result = fn(args);
+    }
+    // abort() called from inside the callable: raise it from this frame
+    // rather than wait for a hook event the thread may never have.
+    if (runtime->abort_requested_) {
+      runtime->PushAbortError(L);
+      return false;
+    }
     return true;
   } catch (const std::exception& e) {
     // If the wrapper staged a structured error (a JS Error object), raise

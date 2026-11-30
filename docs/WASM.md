@@ -287,7 +287,7 @@ The four sanitizer harnesses instrument the native target only.
 ## The browser run
 
 Node cannot load the web variant, so the build that ships is run in a browser
-with a fixed smoke set: 27 cells, each one thing a page does with lua-native.
+with a fixed smoke set: 30 cells, each one thing a page does with lua-native.
 
 ```bash
 npm run smoke-wasm                          # http://localhost:8377/
@@ -297,6 +297,13 @@ node --expose-gc tools/wasm-smoke/run.mjs   # the same set under Node, as a chec
 The page imports `/browser.js`, runs the set on its main thread and again in a
 module worker, and posts both results to the server, which prints a line per
 report and keeps each in `build-wasm/smoke/`.
+
+**Since November 30, 2026 the set has 30 cells.** Three were added for the 1.3.0
+debugger surface: reading and editing a frame's variables, a callback inside a
+coroutine reading the coroutine, and `abort()` stopping a run past a `pcall`.
+That day all 30 passed in Chromium 156.0.8078.100 (the browser pane), on the main
+thread and in the worker. **Safari has not been run with them**; the table below
+is the 27-cell run.
 
 **Recorded run: November 25, 2026, macOS 27.2.1 on arm64.**
 

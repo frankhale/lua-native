@@ -73,6 +73,7 @@
     "LuaContext::AttachToAwaitedPromise": "NO_SCOPE",
     "LuaContext::DriveAsync": "NO_SCOPE",
     "LuaContext::OnAwaitSettled": "NO_SCOPE",
+    "LuaContext::Abort": "SCOPE_NO_USER_JS",
     "LuaContext::Pcall": "NO_SCOPE",
     "LuaContext::ReleaseObjectHandle": "NO_SCOPE",
     "LuaContext::Release": "NO_SCOPE",
@@ -82,6 +83,9 @@
     "LuaContext::SetHook": "SCOPE_FIRST",
     "LuaContext::GetStack": "SCOPE_FIRST",
     "LuaContext::GetLocals": "SCOPE_FIRST",
+    "LuaContext::GetUpvalues": "SCOPE_FIRST",
+    "LuaContext::SetLocal": "SCOPE_FIRST",
+    "LuaContext::SetUpvalue": "SCOPE_FIRST",
     "LuaContext::SetPrintHandler": "SCOPE_NO_USER_JS",
     "LuaContext::InstallReadHandler": "NO_SCOPE",
     "LuaContext::SetReadHandler": "SCOPE_NO_USER_JS",
@@ -138,7 +142,7 @@
     "reset()": "kRetireState"
   },
   "greppable-counts": {
-    "RejectIfBusy() call sites": 38,
+    "RejectIfBusy() call sites": 42,
     "LuaCallHostFunction closure pushes": 1,
     "napi_type_tag definitions": 6
   },
@@ -151,26 +155,26 @@
   },
   "assertion-strength": {
     "spec files scanned": "invariants.spec.ts, lua-native.spec.ts",
-    "toThrow assertions examined": 502,
+    "toThrow assertions examined": 527,
     "negative (.not) — exempt by design": 43,
     "BARE positive assertions": 0
   },
   "exception-surface": {
     "throw sites (binding)": 38,
-    "throw sites (core)": 35,
-    "catch sites (binding)": 93,
-    "catch sites (core)": 38,
-    "RunProtected calls (core)": 38,
+    "throw sites (core)": 39,
+    "catch sites (binding)": 97,
+    "catch sites (core)": 39,
+    "RunProtected calls (core)": 41,
     "lua_pcall calls (core)": 8
   },
   "scanner-coverage": {
-    "binding: functions found": 197,
+    "binding: functions found": 203,
     "binding: Napi::Value SymbolIteratorKey(Napi::Env env);": "declaration",
     "binding: LuaTableRefData* TableRefDataFrom(const Napi::Value& value);": "declaration",
     "binding: LuaFunctionData* LuaFunctionDataFrom(const Napi::Value& value);": "declaration",
     "binding: NODE_API_MODULE(NODE_GYP_MODULE_NAME, InitModule)": "macro-invocation",
     "binding: unattributed": 0,
-    "core: functions found": 210,
+    "core: functions found": 216,
     "core: unattributed": 0
   },
   "core-call-guarding": {
@@ -217,11 +221,15 @@
     "LuaContext::ExecuteAsync -> CreateCoroutineFromScript": "GUARDED",
     "LuaContext::ResolveAsyncCallTarget -> GetGlobalPath": "GUARDED",
     "LuaContext::ResolveAsyncCallTarget -> GetGlobal": "GUARDED",
+    "LuaContext::Abort -> RequestAbort": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> SetAllowBytecode": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> SetFilesystemAccess": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> AddSearchPath": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> AddJsSearcher": "GUARDED",
     "LuaContext::GetLocals -> GetLocals": "GUARDED",
+    "LuaContext::GetUpvalues -> GetUpvalues": "GUARDED",
+    "LuaContext::SetLocal -> SetLocal": "GUARDED",
+    "LuaContext::SetUpvalue -> SetUpvalue": "GUARDED",
     "LuaContext::SetPrintHandler -> SetOutputHandler": "GUARDED",
     "LuaContext::SetReadHandler -> SetInputHandler": "GUARDED",
     "LuaContext::SetFileReader -> SetFileReader": "GUARDED",
@@ -267,11 +275,13 @@
     "entry point: resume_async": "COVERED: resume_async-arg",
     "entry point: set": "COVERED: handle.set/get, environment",
     "entry point: set_global": "COVERED: set_global/get_global, set_global/script, class-property-set, file-reader-source",
+    "entry point: set_local": "COVERED: set_local",
     "entry point: set_metatable": "LEDGERED",
+    "entry point: set_upvalue": "COVERED: set_upvalue",
     "entry point: set_userdata": "COVERED: userdata-field",
-    "B. value-bearing types (closure)": 18,
-    "B. value-taking entry points": 17,
-    "B. doors in roundtrip-matrix": 19,
+    "B. value-bearing types (closure)": 19,
+    "B. value-taking entry points": 19,
+    "B. doors in roundtrip-matrix": 21,
     "B. entry points UNCLASSIFIED": 0,
     "marker: __luaClassName": "COVERED: class-instance",
     "marker: __luaClassOwner": "COVERED: class-instance",
@@ -384,7 +394,7 @@
     "LuaContext::TableRefToMap -> RefHasMetatable": "UNCHECKED",
     "LuaContext::RefForThisRuntime -> get": "UNCHECKED",
     "LuaContext::TableRefToNapi -> RefHasMetatable": "UNCHECKED",
-    "binding -> core edges": 143,
+    "binding -> core edges": 150,
     "UNCHECKED": 23
   },
   "perf-claims": {
@@ -416,7 +426,7 @@
     "UNCLAIMED": 0
   },
   "wasm:scanner-coverage": {
-    "wasm binding: functions found": 198,
+    "wasm binding: functions found": 204,
     "wasm binding: unattributed": 0,
     "wasm js layer: functions found": 58,
     "wasm js layer: unattributed": 0
@@ -494,6 +504,7 @@
     "LuaContext::AttachToAwaitedPromise": "NO_SCOPE",
     "LuaContext::DriveAsync": "NO_SCOPE",
     "LuaContext::OnAwaitSettled": "NO_SCOPE",
+    "LuaContext::Abort": "SCOPE_NO_USER_JS",
     "LuaContext::CreateCoroutine": "SCOPE_LATE",
     "LuaContext::ResumeCoroutine": "SCOPE_NO_USER_JS",
     "LuaContext::CloseCoroutine": "SCOPE_FIRST",
@@ -510,6 +521,9 @@
     "LuaContext::SetHook": "SCOPE_FIRST",
     "LuaContext::GetStack": "SCOPE_FIRST",
     "LuaContext::GetLocals": "SCOPE_FIRST",
+    "LuaContext::GetUpvalues": "SCOPE_FIRST",
+    "LuaContext::SetLocal": "SCOPE_FIRST",
+    "LuaContext::SetUpvalue": "SCOPE_FIRST",
     "LuaContext::SetPrintHandler": "SCOPE_NO_USER_JS",
     "LuaContext::InstallReadHandler": "NO_SCOPE",
     "LuaContext::SetReadHandler": "SCOPE_NO_USER_JS",
@@ -545,10 +559,10 @@
   },
   "wasm:exception-surface": {
     "throw sites (wasm binding)": 36,
-    "catch sites (wasm binding)": 94,
+    "catch sites (wasm binding)": 98,
     "throw sites (wasm js layer)": 1,
     "catch sites (wasm js layer)": 1,
-    "RejectIfBusy() call sites (wasm binding)": 38
+    "RejectIfBusy() call sites (wasm binding)": 42
   },
   "wasm:core-call-guarding": {
     "TableRefGetTrap -> GetTableField": "GUARDED",
@@ -590,10 +604,14 @@
     "LuaContext::ExecuteAsync -> CreateCoroutineFromScript": "GUARDED",
     "LuaContext::ResolveAsyncCallTarget -> GetGlobalPath": "GUARDED",
     "LuaContext::ResolveAsyncCallTarget -> GetGlobal": "GUARDED",
+    "LuaContext::Abort -> RequestAbort": "GUARDED",
     "LuaContext::AddSearchPath -> AddSearchPath": "GUARDED",
     "LuaContext::RegisterModule -> RegisterModuleTable": "GUARDED",
     "LuaContext::AddSearcher -> AddJsSearcher": "GUARDED",
     "LuaContext::GetLocals -> GetLocals": "GUARDED",
+    "LuaContext::GetUpvalues -> GetUpvalues": "GUARDED",
+    "LuaContext::SetLocal -> SetLocal": "GUARDED",
+    "LuaContext::SetUpvalue -> SetUpvalue": "GUARDED",
     "LuaContext::SetPrintHandler -> SetOutputHandler": "GUARDED",
     "LuaContext::SetReadHandler -> SetInputHandler": "GUARDED",
     "LuaContext::SetFileReader -> SetFileReader": "GUARDED",
@@ -635,7 +653,7 @@
     "LuaContext::TableRefToMap -> RefHasMetatable": "UNCHECKED",
     "LuaContext::RefForThisRuntime -> get": "UNCHECKED",
     "LuaContext::TableRefToNapi -> RefHasMetatable": "UNCHECKED",
-    "binding -> core edges": 123,
+    "binding -> core edges": 130,
     "UNCHECKED": 21
   },
   "wasm:brand-rule": {
@@ -662,7 +680,7 @@
   },
   "binding-parity": {
     "context method: subscribe_shared": "LEDGERED: only in wasm binding (embind)",
-    "context method: count": 45,
+    "context method: count": 49,
     "context method: the same in types.d.ts, native binding, wasm binding (embind), wasm shell (CONTEXT_METHODS)": "yes",
     "shared table method: count": 3,
     "shared table method: the same in types.d.ts, native binding, wasm shell": "yes",
@@ -756,6 +774,6 @@
     "function only in the wasm binding: WorkerRun": "frozen",
     "function only in the wasm binding: WorkerStackBottom": "frozen",
     "function only in the wasm binding: WorkerStackTop": "frozen",
-    "functions in both bindings": 163
+    "functions in both bindings": 169
   }
 }

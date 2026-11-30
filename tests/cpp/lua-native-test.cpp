@@ -3273,6 +3273,135 @@ TEST(LuaRuntimeDebugHook, RemoveStopsFurtherEvents) {
   EXPECT_EQ(rec.events.size(), after_first);
 }
 
+// The readers walk the thread the event fired on, not the main state: a hook
+// inside a coroutine used to see the resumer's frames and no locals.
+TEST(LuaRuntimeDebugHook, ReadersWalkTheCoroutineTheHookFiredIn) {
+  LuaRuntime rt(LuaRuntime::AllLibraries());
+  std::vector<LuaRuntime::StackFrame> frames;
+  std::vector<LuaRuntime::DebugVariable> locals;
+  rt.SetDebugHook([&](const std::string&, const int line, const std::string&) {
+    if (line != 3 || !frames.empty()) return;
+    frames = rt.GetStack(10);
+    auto got = rt.GetLocals(0);
+    if (got) locals = std::move(*got);
+  }, LUA_MASKLINE);
+
+  auto res = rt.ExecuteScript(
+    "local co = coroutine.create(function(n)\n"
+    "  local inside = n + 1\n"
+    "  return inside\n"
+    "end)\n"
+    "local ok, v = coroutine.resume(co, 41)\n"
+    "return v");
+  ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(res));
+  EXPECT_EQ(std::get<int64_t>(std::get<std::vector<LuaPtr>>(res)[0]->value), 42);
+
+  // The coroutine's stack holds just its function; the main chunk is on the
+  // resumer's stack and must not appear.
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_EQ(frames[0].current_line, 3);
+  EXPECT_EQ(frames[0].what, "Lua");
+  ASSERT_EQ(locals.size(), 2u);
+  EXPECT_EQ(locals[0].name, "n");
+  EXPECT_EQ(locals[0].index, 1);
+  EXPECT_EQ(std::get<int64_t>(locals[0].value->value), 41);
+  EXPECT_EQ(locals[1].name, "inside");
+  EXPECT_EQ(locals[1].index, 2);
+  EXPECT_EQ(std::get<int64_t>(locals[1].value->value), 42);
+
+  // Outside the hook the readers are back on the main state.
+  EXPECT_TRUE(rt.GetStack(10).empty());
+  rt.RemoveDebugHook();
+}
+
+// Upvalues by Lua's own number, with _ENV skipped and C closures reporting
+// nothing; nullopt for a frame that does not exist.
+TEST(LuaRuntimeDebugHook, GetUpvaluesReportsCapturedVariables) {
+  LuaRuntime rt(LuaRuntime::AllLibraries());
+  std::optional<std::vector<LuaRuntime::DebugVariable>> at_lua;
+  std::optional<std::vector<LuaRuntime::DebugVariable>> at_c;
+  std::optional<std::vector<LuaRuntime::DebugVariable>> missing;
+  rt.RegisterFunction("inspect", [&](const std::vector<LuaPtr>&) -> LuaPtr {
+    at_c = rt.GetUpvalues(0);
+    at_lua = rt.GetUpvalues(1);
+    missing = rt.GetUpvalues(50);
+    return std::make_shared<LuaValue>();
+  });
+  auto res = rt.ExecuteScript(
+    "local score = 7\n"
+    "local function f()\n"
+    "  local _ = print\n"
+    "  inspect()\n"
+    "  return score\n"
+    "end\n"
+    "return f()");
+  ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(res));
+
+  ASSERT_TRUE(at_c.has_value());
+  EXPECT_TRUE(at_c->empty());
+  ASSERT_TRUE(at_lua.has_value());
+  ASSERT_EQ(at_lua->size(), 1u);
+  EXPECT_EQ((*at_lua)[0].name, "score");
+  EXPECT_EQ((*at_lua)[0].index, 2);  // _ENV is upvalue 1, and skipped
+  EXPECT_EQ(std::get<int64_t>((*at_lua)[0].value->value), 7);
+  EXPECT_FALSE(missing.has_value());
+}
+
+// The write half: a local and an upvalue by index, and each refusal.
+TEST(LuaRuntimeDebugHook, SetLocalAndSetUpvalueWriteByIndex) {
+  using DebugWrite = LuaRuntime::DebugWrite;
+  LuaRuntime rt(LuaRuntime::AllLibraries());
+  const auto num = [](int64_t v) { return std::make_shared<LuaValue>(LuaValue::from(v)); };
+  std::vector<DebugWrite> results;
+  rt.RegisterFunction("poke", [&](const std::vector<LuaPtr>&) -> LuaPtr {
+    results.push_back(rt.SetLocal(1, 1, num(10)));       // `dx`
+    results.push_back(rt.SetUpvalue(1, 2, num(100)));    // `score` (_ENV is 1)
+    results.push_back(rt.SetLocal(1, 50, num(0)));       // no such local
+    results.push_back(rt.SetUpvalue(0, 1, num(0)));      // poke is a C closure
+    results.push_back(rt.SetLocal(40, 1, num(0)));       // no such frame
+    return std::make_shared<LuaValue>();
+  });
+  auto res = rt.ExecuteScript(
+    "local score = 7\n"
+    "local function f()\n"
+    "  local dx = 1\n"
+    "  poke()\n"
+    "  return score + dx\n"
+    "end\n"
+    "return f()");
+  ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(res));
+  EXPECT_EQ(std::get<int64_t>(std::get<std::vector<LuaPtr>>(res)[0]->value), 110);
+  EXPECT_EQ(results, (std::vector<DebugWrite>{
+    DebugWrite::kOk, DebugWrite::kOk, DebugWrite::kNoVariable,
+    DebugWrite::kNotWritable, DebugWrite::kNoFrame}));
+  // Nothing executing: no frame, and no ExecutionScope was opened to find out.
+  EXPECT_EQ(rt.SetLocal(0, 1, num(0)), DebugWrite::kNoFrame);
+}
+
+// RequestAbort from a host function: raised at its return, re-raised past the
+// script's pcall, and over once the run has unwound.
+TEST(LuaRuntimeDebugHook, RequestAbortEndsTheRunPastPcall) {
+  LuaRuntime rt(LuaRuntime::AllLibraries());
+  int marks = 0;
+  rt.RegisterFunction("stopit", [&](const std::vector<LuaPtr>&) -> LuaPtr {
+    rt.RequestAbort(std::make_shared<LuaValue>(LuaValue::from(std::string("halt"))));
+    return std::make_shared<LuaValue>();
+  });
+  rt.RegisterFunction("mark", [&](const std::vector<LuaPtr>&) -> LuaPtr {
+    ++marks;
+    return std::make_shared<LuaValue>();
+  });
+  auto res = rt.ExecuteScript("pcall(stopit)\nmark()\nreturn 1");
+  ASSERT_TRUE(std::holds_alternative<std::string>(res));
+  EXPECT_NE(std::get<std::string>(res).find("halt"), std::string::npos);
+  EXPECT_EQ(marks, 0);
+  EXPECT_FALSE(rt.IsAbortRequested());
+
+  auto again = rt.ExecuteScript("mark()\nreturn 2");
+  ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(again));
+  EXPECT_EQ(marks, 1);
+}
+
 TEST(LuaRuntimeDebugHook, DoesNotDisturbExecutionResults) {
   LuaRuntime rt(LuaRuntime::AllLibraries());
   HookRecorder rec;

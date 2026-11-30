@@ -1391,7 +1391,7 @@ The interesting part is not the hook itself but the fact that `lua_sethook` was 
 
 **The callback lives behind a `shared_ptr`, copied before dispatch.** "Trace until X, then stop" means calling `remove_hook()` *from inside the hook* — which would destroy the `std::function` currently executing. Copying the shared owner before the call keeps it alive for the duration; the same protection covers a hook that replaces itself with `set_hook()`. A bare `std::function` copy would usually be small-buffer-optimized, but "usually" is not a guarantee the core can make about a caller's callback.
 
-**A throwing callback is swallowed, not converted to a Lua error.** Raising from the dispatch would longjmp over the live locals described above. Turning it into a script error would also make the hook a control channel — a diagnostic that can abort the program it is observing. Contained-and-continue matches the output handler's precedent, and `maxInstructions` / `cancel()` are the supported ways to stop a script.
+**A throwing callback is swallowed, not converted to a Lua error.** Raising from the dispatch would longjmp over the live locals described above. Turning it into a script error would also make the hook a control channel — a diagnostic that can abort the program it is observing. Contained-and-continue matches the output handler's precedent. Stopping a script from the hook is `abort()`'s job (below), which is a request the callback makes rather than an exception it throws.
 
 **Cancellation and the instruction budget stay tied to the count event.** They could plausibly be checked on line events too, which would make `cancel()` more responsive whenever a line hook happens to be installed. That was deliberately not done: cancellation semantics should not depend on whether someone attached a profiler.
 
@@ -2149,11 +2149,12 @@ plain-object behaviour" is documented, and a caller relying on it would break.
 
 ---
 
-## Read-Only Debug Introspection (August 2026)
+## Debug Introspection (August 2026; writes November 2026)
 
 ### Overview
 
-`set_hook` reports *where* execution is. `get_stack()` and `get_locals(level)`
+`set_hook` reports *where* execution is. `get_stack()`, `get_locals(level)` and
+`get_upvalues(level)`
 report what the stack looks like there and what its variables hold — the
 difference between building a profiler and building a debugger.
 
@@ -2164,10 +2165,11 @@ locals : [ { name: 'n', value: 5 }, { name: 'doubled', value: 10 } ]
 
 ### Architecture
 
-`lua_getstack` / `lua_getinfo("nSl")` / `lua_getlocal`, and nothing else. Frames
-carry `level`, `source`, `shortSource`, `currentLine`, `lineDefined`, `name`,
-`nameWhat` and `what`; locals carry name and converted value, so `tableAs` and
-`binaryStrings` apply.
+`lua_getstack` / `lua_getinfo("nSl")` / `lua_getlocal`, plus `lua_getinfo("f")`
+/ `lua_getupvalue` for upvalues, and nothing else. Frames carry `level`,
+`source`, `shortSource`, `currentLine`, `lineDefined`, `name`, `nameWhat` and
+`what`; locals and upvalues carry name, converted value and `index` (Lua's own
+slot or upvalue number), so `tableAs` and `binaryStrings` apply.
 
 `GetStack` needs no protected call: `lua_getstack` and `lua_getinfo` read the
 activation records and push nothing, so neither allocates and neither can raise.
@@ -2176,20 +2178,122 @@ conversion as every other read.
 
 ### Design Decisions
 
-**Read-only, deliberately.** No stack manipulation, no pushing, no `lua_State`
-handed to JavaScript — `LIMITATIONS.md` §7's "no raw Lua C API" is a design
-decision and this stays on its side of it.
+**Read-only until November 30, 2026; now read and write, still not a stack
+API.** The section shipped read-only and said so as a design decision. A
+debugger that can show a variable but not edit it is half a debugger, so
+`set_local` / `set_upvalue` were added — but `LIMITATIONS.md` §7's "no raw Lua
+C API" holds unchanged: JavaScript names a frame by level and a variable by
+Lua's own index, and never sees a `lua_State`, a stack slot or a push.
+
+**Writes are probed, then protected.** Each locates the frame *before*
+`RunProtected` opens its pcall (on the main state that pcall is itself a frame
+and would shift every level by one), probes the index with `lua_getlocal` /
+`lua_getupvalue` so a bad one is refused before any value is built, builds the
+value on `L_` inside the protected frame, and `lua_xmove`s it to the target
+thread. Inside the frame the stack is addressed by negative index only: when the
+target is `L_`, a positive index would resolve against the protected frame.
+
+**Only named variables are writable.** A slot Lua names in parentheses is a
+compiler temporary (a numeric `for` loop's control state) or a C function's
+stack, and a C closure's upvalues are unnamed — a host function keeps its
+dispatch name in the first. Writing any of them hands the VM or C code a value
+it never put there, so each is a `RangeError` of its own. `_ENV` is a named
+upvalue and is writable, though `get_upvalues` does not list it.
+
+**A refused function value is swept.** The value is converted before the core
+call, so a function mints a reclaimable callback; a method-level
+`JsCallbackCollectorScope` sweeps it when the write is refused.
 
 **Refused only while a worker-thread run holds the state.** `RejectIfBusy` marks
 an `execute_script_async` run, where the state belongs to another thread and
 reading its stack would be a data race. A hook callback on the main thread is
 not that case: the state is ours and Lua has disabled the hook for the duration.
 
+**The thread that reached the host, not the main state** (November 30, 2026).
+Lua keeps a call stack per thread and has no public "which thread is running"
+query, so every place a host callback is reached from inside Lua records the
+`lua_State*` it was invoked on in `debug_thread_`, and the readers walk
+`DebugTarget()`. The places are the debug hook, `InvokeHostCallable` (host
+functions, metamethods, class and userdata methods), the output, input and
+file-reader dispatches, `JsSearcher`, and the userdata property getter and
+setter. The record is an RAII bracket that restores the previous value, because
+the windows nest: a hook callback can run Lua whose own hook opens an inner one.
+Each bracket encloses the callback alone, never the error staging after it,
+which allocates — an LUA_ERRMEM longjmp must not skip a live bracket. Before
+this, a hook inside a coroutine reported the resumer's frames and none of the
+coroutine's locals.
+
+**Addressed by Lua's index, not by name or position** (November 30, 2026). A
+shadowed local has the same name twice in one frame, and skipped temporaries
+leave gaps, so neither the name nor the array position identifies a variable.
+`index` is the `n` Lua itself used, which is what a later write would need.
+
+**`_ENV` is skipped by `get_upvalues`.** Every function that touches a global
+captures it, and its value is the global table: reporting it would deep-convert
+`_G` on every call. Upvalues Lua leaves unnamed (a C closure's) or names in
+parentheses (stripped bytecode) are skipped for the same reason temporaries are.
+
 **An absent frame is a `RangeError`, not an empty array** — "no such frame" and
 "a frame with no named locals" are different answers. Compiler temporaries (the
 slots Lua names in parentheses) are skipped: bookkeeping, not the caller's
 variables. Outside execution the stack is `[]`, which is the honest answer to
 "is Lua running right now".
+
+---
+
+## Stopping a Run From Inside It — `abort()` (November 2026)
+
+### Overview
+
+`abort(message?)`, called from a `set_hook` callback or a host function, makes
+the run in flight throw an `Error` whose message is exactly `message`. Before it
+the only ways to end a synchronous run from inside were `maxInstructions` and
+`timeout`: a throwing hook is swallowed by design, and `cancel()` reaches only
+the two async families.
+
+### Architecture
+
+The binding builds the `Error`, stages it through `StageJsError` — the
+`js_error_registry_` path a throwing host function uses — and hands the
+resulting structured error table to `LuaRuntime::RequestAbort`. The core raises
+that table, so `LuaErrorToJsValue` finds the original object on the way out: no
+position prefix, no traceback, and a JavaScript stack pointing at the call.
+
+Three places raise it, and none of them while C++ locals are live:
+
+- `ExecutionHook`, after `DispatchDebugHook` returns — the hook event that
+  called `abort()`.
+- `InvokeHostCallable`, after the callable returns — the host function that
+  called it. Its result is discarded and the frame raises instead.
+- `ExecutionHook`, at the top of **every** later event — the re-raise.
+
+### Design Decisions
+
+**Re-raised until the outermost call has unwound.** A `pcall` in the script
+would otherwise catch the error and carry on. `RequestAbort` arms a count hook
+at interval 1 on the main state, and on the thread the request came from when
+that is a coroutine — which has its own hook, copied at creation or absent — so
+the next instruction on either raises again. The coroutine is pinned in the
+registry with its previous hook saved; the outermost `ExecutionScope`'s exit
+(`OnOutermostExit`) ends the abort, restores that hook and re-installs the main
+state's. A coroutine *between* the two that catches the error with `pcall` and
+keeps running is not re-armed; `maxInstructions` / `timeout` still bound it.
+
+**The user's hook does not fire while the run unwinds.** The re-raise check is
+first in `ExecutionHook`, ahead of the budget and the dispatch.
+
+**A separate method, not `cancel()`.** `cancel()` is reached from outside a run
+(a timer, an abort signal) and is a no-op when nothing is in flight, so code
+that cancels on a timer need not know whether the run already ended. `abort()`
+is called from inside one, so calling it with nothing executing is a mistake,
+and it throws. It also carries a message, which `cancel()` cannot.
+
+**Refused inside `execute_async`,** like every synchronous method (`kSyncApi`),
+rather than given an occupancy policy of its own. `cancel()` already stops that
+run, re-entrantly from a host callback.
+
+**The first request of a run wins**, and a second call returns before staging,
+so it leaves no registry entry for nothing to claim.
 
 ---
 
@@ -2293,4 +2397,7 @@ both.
 | Filesystem policy (`filesystem: 'deny'`) | Moderate | August 2026 |
 | Tables as Maps (`tableAs: 'map'`) | High | August 2026 |
 | Read-only debug introspection (`get_stack()` / `get_locals()`) | Moderate | August 2026 |
+| Upvalues and variable indices (`get_upvalues()`, `index`) | Low | November 2026 |
+| Writing locals and upvalues (`set_local()` / `set_upvalue()`) | Moderate | November 2026 |
+| Stopping a synchronous run from inside it (`abort()`) | Moderate | November 2026 |
 | Browser target (WebAssembly build, second binding, same API) | High | November 2026 |

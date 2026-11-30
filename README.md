@@ -82,7 +82,7 @@ thread. Every measured cost figure elsewhere in this README and in
 - Awaiting through every door — `call_async()` awaits inside a function you hold (by name or as a `LuaFunction` reference, with no chunk compiled per call) and `resume_async()` does the same for a coroutine you drive yourself
 - Memory limits — cap Lua memory usage with `maxMemory` option, monitor with `get_memory_usage()`
 - State introspection — `info()` returns a diagnostics snapshot: Lua version, current memory, configured limits, and loaded libraries
-- Debug hooks — trace Lua execution from JavaScript with `set_hook()` (line, call, return, and instruction-count events) for profilers and debugger integrations, and read the call stack from inside one with `get_stack()` / `get_locals()`
+- Debug hooks — trace Lua execution from JavaScript with `set_hook()` (line, call, return, and instruction-count events) for profilers and debugger integrations, and read and edit the call stack from inside one with `get_stack()` / `get_locals()` / `get_upvalues()` / `set_local()` / `set_upvalue()`
 - GC control — trigger, pause, step, and tune Lua's collector from JavaScript with `gc()`, using Lua's own `collectgarbage` command vocabulary
 - Execution limits — cap Lua VM instructions with `maxInstructions`, or wall-clock time with `timeout`, so infinite loops abort instead of hanging
 - Coroutine support with yield/resume semantics — created from a script or an existing Lua function, and iterable with `for..of` / `for await`; `close()` runs a suspended coroutine's pending `<close>` handlers, which nothing else in the API will do
@@ -1189,7 +1189,7 @@ lua.set_hook((event, line) => {
 }, { line: true });
 ```
 
-#### Inspecting the Stack — `get_stack()` / `get_locals()`
+#### Inspecting the Stack — `get_stack()` / `get_locals()` / `get_upvalues()`
 
 A hook tells you *where* execution is. These tell you what the stack looks like
 there and what its variables hold — the difference between building a profiler
@@ -1201,7 +1201,8 @@ lua.set_hook((event, line) => {
     for (const f of lua.get_stack()) {
       console.log(`${f.shortSource}:${f.currentLine}  ${f.name || '?'} (${f.what})`);
     }
-    console.log(lua.get_locals(0));   // [{ name: 'n', value: 5 }, ...]
+    console.log(lua.get_locals(0));   // [{ name: 'n', value: 5, index: 1 }, ...]
+    console.log(lua.get_upvalues(0)); // [{ name: 'score', value: 7, index: 1 }, ...]
     lua.remove_hook();
   }
 }, { line: true });
@@ -1212,12 +1213,40 @@ lua.set_hook((event, line) => {
 (`'Lua'`, `'C'` or `'main'`). Pass `{ maxLevels }` to cap the walk. Outside
 execution it returns `[]`.
 
-`get_locals(level)` returns the named locals of that frame with their values.
-Lua's compiler temporaries are skipped, and a level that does not exist is a
-`RangeError` rather than an empty array. Both are **read-only** — there is no
-stack manipulation and no `lua_State` handed to JavaScript, which keeps the
-design decision in [LIMITATIONS.md](docs/LIMITATIONS.md) §7 intact. Both are
-refused while `execute_script_async` holds the state on a worker thread.
+`get_locals(level)` returns the named locals of that frame with their values,
+and `get_upvalues(level)` the variables its function captured from enclosing
+scopes — a function that updates an outer `local score` holds `score` as an
+upvalue, so only the second reports it. Each entry carries `index`, Lua's own
+slot number, which is what tells two shadowed locals of the same name apart.
+Lua's compiler temporaries are skipped, and so is `_ENV` (it is the whole global
+table); a level that does not exist is a `RangeError` rather than an empty array.
+
+All three read the thread that reached JavaScript: called from any callback
+inside a coroutine — a hook, a host function, a print or read handler, a
+searcher, a property accessor — you get the coroutine's frames rather than
+those of whoever resumed it.
+
+`set_local(level, index, value)` and `set_upvalue(level, index, value)` are the
+write half, for a debugger that lets its user edit a variable. They address it
+by that same `index` — never by name, which shadowing makes ambiguous — and
+convert `value` the way `set_global` does:
+
+```javascript
+lua.set_hook((_event, line) => {
+  if (line === 4) {
+    const dx = lua.get_locals(0).find((v) => v.name === 'dx');
+    lua.set_local(0, dx.index, 10);
+  }
+}, { line: true });
+```
+
+Only named variables can be written: a compiler temporary, a C function's stack
+slot or a C closure's upvalue is refused with a `RangeError`. `_ENV` is writable
+by its index even though `get_upvalues()` leaves it out. None of this hands a
+`lua_State` or a stack to JavaScript — every method is addressed by level and
+index, which keeps the design decision in [LIMITATIONS.md](docs/LIMITATIONS.md)
+§7 intact. All of them are refused while `execute_script_async` holds the state
+on a worker thread.
 
 Chunk names make this legible: pass `{ chunkName: '@file.lua' }` when you run a
 script and `shortSource` reports it.
@@ -1238,8 +1267,9 @@ script and `shortSource` reports it.
   `count: 1000`.
 - **A throwing callback is swallowed.** The hook is a diagnostic channel, not a
   control one — an exception can't be allowed to unwind through Lua's C frames,
-  so it's contained and execution continues. To stop a running script, use
-  `maxInstructions` or `cancel()`.
+  so it's contained and execution continues. To stop the script from the hook,
+  call `lua.abort(message?)`: the run throws an `Error` with that message once the
+  callback returns, and a `pcall` in the script cannot swallow it.
 - **Coroutines inherit the hook at creation.** It's installed on the main state
   and copied into coroutine threads created *afterwards*, so set it before
   creating the coroutines you want traced — the same rule as `maxInstructions`.
@@ -3788,6 +3818,35 @@ cancelled" error and the suspended coroutine is abandoned. No-op if nothing is
 running. Because JavaScript is single-threaded, this takes effect while the
 script is suspended awaiting a Promise (not during a synchronous Lua loop).
 
+It does not reach a synchronous run: called from inside `execute_script` it is a
+no-op. Use `abort()` for that.
+
+**Returns:** `void`
+
+### `LuaContext.abort(message?)`
+
+Stops the synchronous run in flight from inside it — a `set_hook` callback or a
+host function. The method that started the run (`call`, `execute_script`, …)
+throws an `Error` whose message is exactly `message` (default
+`"execution aborted"`); it is the `Error` `abort()` built, so its stack is the
+JavaScript one at the call.
+
+```javascript
+lua.set_hook((_event, line) => {
+  if (line === 3) lua.abort('stop');
+}, { line: true });
+lua.call('_update'); // throws Error: stop
+```
+
+Nothing unwinds through the VM: the run stops when the callback returns, and the
+error is re-raised at every instruction until the outermost call has unwound, so
+a `pcall` in the script — even inside a coroutine — cannot swallow it. The
+context is usable afterwards. The first `abort()` of a run wins.
+
+**Throws:** Error if no Lua is executing (there is no run to stop) or an async
+run is in flight (use `cancel()` for those); `TypeError` if `message` is not a
+string.
+
 **Returns:** `void`
 
 ### `LuaContext.is_busy()`
@@ -4023,7 +4082,8 @@ callback. Setting a hook replaces any previous one. See
 missing, or no event is requested; `RangeError` if `count` is not a positive
 integer; Error if an async operation is in flight.
 
-**Notes:** An exception thrown by the callback is swallowed. Hooks do not fire
+**Notes:** An exception thrown by the callback is swallowed; call `abort()` to
+stop the run instead. Hooks do not fire
 during worker-thread async execution (`execute_script_async` /
 `execute_file_async`). Coroutines inherit the hook only if created after it was
 installed. Shares one `lua_sethook` installation with `maxInstructions` and
@@ -4042,7 +4102,7 @@ set, and safe to call from inside the hook callback. `maxInstructions` and
 Returns the current Lua call stack, innermost frame first. Read-only
 introspection over `lua_getstack`/`lua_getinfo` — intended to be called from
 inside a `set_hook()` callback or a host function, where there is a stack to
-read. See [Inspecting the Stack](#inspecting-the-stack--get_stack--get_locals).
+read. See [Inspecting the Stack](#inspecting-the-stack--get_stack--get_locals--get_upvalues).
 
 **Parameters:**
 
@@ -4069,12 +4129,68 @@ Returns the named local variables of one stack frame, with their values.
 - `level`: The stack level to inspect — `0` is the innermost frame, matching the
   `level` field of a `get_stack()` entry
 
-**Returns:** `Array<{ name: string; value: LuaValue }>`. Lua's internal temporaries
-(names beginning with `(`) are not included, and a frame with no named locals
-returns an empty array.
+**Returns:** `LuaDebugVariable[]` — `{ name, value, index }`, where `index` is
+the slot number Lua's `lua_getlocal` used (not the array position). Lua's
+internal temporaries (names beginning with `(`) are not included, and a frame
+with no named locals returns an empty array.
 
 ```javascript
-lua.get_locals(0); // [{ name: 'n', value: 5 }, ...]
+lua.get_locals(0); // [{ name: 'n', value: 5, index: 1 }, ...]
+```
+
+### `LuaContext.get_upvalues(level)`
+
+Returns the upvalues of the function running at one stack frame — the variables
+it captured from enclosing scopes — with their values.
+
+**Parameters:**
+
+- `level`: The stack level to inspect, as for `get_locals()`
+
+**Returns:** `LuaDebugVariable[]` — `{ name, value, index }`, where `index` is
+Lua's own upvalue number. `_ENV` is skipped (its value is the global table), and
+so are the unnamed upvalues of C functions, so a C frame returns `[]`. A level
+that does not exist throws a `RangeError`.
+
+```javascript
+lua.get_upvalues(0); // [{ name: 'score', value: 7, index: 1 }]
+```
+
+### `LuaContext.set_local(level, index, value)`
+
+Assigns a new value to a local variable of a live frame.
+
+**Parameters:**
+
+- `level`: The stack level, as for `get_locals()`
+- `index`: The local's `index` as `get_locals()` reports it — Lua's own slot
+  number, which tells shadowed locals of the same name apart
+- `value`: The new value, converted as `set_global()` converts one
+
+**Throws:** `RangeError` if there is no frame at `level`, no local at `index`,
+or that slot is a compiler temporary or belongs to a C function.
+
+```javascript
+lua.set_local(0, dx.index, 10);
+```
+
+### `LuaContext.set_upvalue(level, index, value)`
+
+Assigns a new value to an upvalue of the function running at `level`. The
+variable itself changes, so every closure that captured it sees the new value.
+
+**Parameters:**
+
+- `level`: The stack level, as for `get_upvalues()`
+- `index`: The upvalue's `index` as `get_upvalues()` reports it. `_ENV` is
+  writable by its index although `get_upvalues()` does not list it
+- `value`: The new value, converted as `set_global()` converts one
+
+**Throws:** `RangeError` if there is no frame at `level`, no upvalue at
+`index`, or it belongs to a C function.
+
+```javascript
+lua.set_upvalue(0, score.index, 100);
 ```
 
 ### `LuaContext.set_global(name, value)`

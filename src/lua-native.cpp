@@ -1216,6 +1216,7 @@ Napi::Object LuaContext::Init(const Napi::Env env, const Napi::Object exports) {
     InstanceMethod("execute_async", &LuaContext::ExecuteAsync),
     InstanceMethod("call_async", &LuaContext::CallAsync),
     InstanceMethod("cancel", &LuaContext::Cancel),
+    InstanceMethod("abort", &LuaContext::Abort),
     InstanceMethod("is_busy", &LuaContext::IsBusyMethod),
     InstanceMethod("add_search_path", &LuaContext::AddSearchPath),
     InstanceMethod("register_module", &LuaContext::RegisterModule),
@@ -1239,6 +1240,9 @@ Napi::Object LuaContext::Init(const Napi::Env env, const Napi::Object exports) {
     InstanceMethod("remove_hook", &LuaContext::RemoveHook),
     InstanceMethod("get_stack", &LuaContext::GetStack),
     InstanceMethod("get_locals", &LuaContext::GetLocals),
+    InstanceMethod("get_upvalues", &LuaContext::GetUpvalues),
+    InstanceMethod("set_local", &LuaContext::SetLocal),
+    InstanceMethod("set_upvalue", &LuaContext::SetUpvalue),
     InstanceMethod("add_searcher", &LuaContext::AddSearcher),
     InstanceMethod("release", &LuaContext::Release),
     InstanceMethod("dispose", &LuaContext::Dispose),
@@ -4704,6 +4708,56 @@ Napi::Value LuaContext::Cancel(const Napi::CallbackInfo& /*info*/) {
   return env_.Undefined();
 }
 
+// abort(message?) — stop the run in flight on this thread, from inside it: a
+// set_hook callback or a host function. The run throws an Error built here,
+// delivered through the same js_error_registry_ path a throwing host function
+// uses, so the caller gets this exact object — its message unprefixed, its
+// stack pointing at the abort() call. The core raises it after the callback
+// returns, never by unwinding a C++ exception through the VM, and re-raises it
+// past any pcall until the outermost call has unwound (RequestAbort).
+//
+// Not cancel(): cancel() is reachable from outside a run (a timer, an abort
+// signal) and is a no-op when nothing is in flight. abort() is called from
+// inside one, so calling it with no Lua executing is a mistake worth a throw.
+Napi::Value LuaContext::Abort(const Napi::CallbackInfo& info) {
+  // A worker-thread run is refused here as everywhere: its hooks never reach
+  // JS, and cancel() is the way to stop it.
+  if (RejectIfBusy()) return env_.Undefined();
+
+  std::string message = "execution aborted";
+  if (info.Length() > 0 && !info[0].IsUndefined()) {
+    // A string or nothing: coercing an object would run its toString, i.e.
+    // user JS, for a message.
+    if (!info[0].IsString()) {
+      Napi::TypeError::New(env_, "abort(message) requires a string message, or none")
+        .ThrowAsJavaScriptException();
+      return env_.Undefined();
+    }
+    message = info[0].As<Napi::String>().Utf8Value();
+  }
+
+  if (!runtime_->IsExecuting()) {
+    Napi::Error::New(env_, "abort() has no run to stop: no Lua is executing on this "
+      "context. Call it from a set_hook callback or a host function; use cancel() "
+      "to stop an asynchronous run from outside it")
+      .ThrowAsJavaScriptException();
+    return env_.Undefined();
+  }
+  // The first request of a run wins. Checked before staging, so a second call
+  // does not leave a registry entry nothing will ever claim.
+  if (runtime_->IsAbortRequested()) return env_.Undefined();
+
+  const CallScope call_scope(this);
+  try {
+    const Napi::Error error = Napi::Error::New(env_, message);
+    StageJsError(error.Value(), message);
+    runtime_->RequestAbort(runtime_->TakePendingErrorValue());
+  } catch (const std::exception& e) {
+    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  }
+  return env_.Undefined();
+}
+
 // NOLINTNEXTLINE(readability-make-member-function-const)
 Napi::Value LuaContext::Pcall(const Napi::CallbackInfo& info) {
   if (RejectIfBusy()) return env_.Undefined();
@@ -5375,7 +5429,7 @@ Napi::Value LuaContext::GetLocals(const Napi::CallbackInfo& info) {
   // The conversion below runs registered from-Lua converters, i.e. user JS, so
   // the scope is not optional (CR-9 F1 / CR-13 F1).
   const CallScope call_scope(this);
-  std::optional<std::vector<std::pair<std::string, lua_core::LuaPtr>>> locals;
+  std::optional<std::vector<lua_core::LuaRuntime::DebugVariable>> locals;
   try {
     locals = runtime_->GetLocals(level);
   } catch (const std::exception& e) {
@@ -5394,12 +5448,165 @@ Napi::Value LuaContext::GetLocals(const Napi::CallbackInfo& info) {
 
   Napi::Array out = Napi::Array::New(env_, locals->size());
   for (size_t i = 0; i < locals->size(); ++i) {
+    const auto& var = (*locals)[i];
     const Napi::Object o = Napi::Object::New(env_);
-    (void)o.Set("name", Napi::String::New(env_, (*locals)[i].first));
-    (void)o.Set("value", CoreToNapi(*(*locals)[i].second));
+    (void)o.Set("name", Napi::String::New(env_, var.name));
+    (void)o.Set("value", CoreToNapi(*var.value));
+    (void)o.Set("index", Napi::Number::New(env_, var.index));
     (void)out.Set(static_cast<uint32_t>(i), o);
   }
   return out;
+}
+
+// get_upvalues(level) — the upvalues of the function running at `level`. The
+// same argument rules, scope and refusal as get_locals, which is the point:
+// a debugger shows both side by side.
+Napi::Value LuaContext::GetUpvalues(const Napi::CallbackInfo& info) {
+  if (RejectIfBusy()) return env_.Undefined();
+  if (info.Length() < 1 || !info[0].IsNumber()) {
+    Napi::TypeError::New(env_, "get_upvalues(level) requires a stack level")
+      .ThrowAsJavaScriptException();
+    return env_.Undefined();
+  }
+  const int level = info[0].As<Napi::Number>().Int32Value();
+  if (level < 0) {
+    Napi::RangeError::New(env_, "level must be a non-negative integer")
+      .ThrowAsJavaScriptException();
+    return env_.Undefined();
+  }
+
+  // The conversion runs from-Lua converters, i.e. user JS (CR-9 F1 / CR-13 F1).
+  const CallScope call_scope(this);
+  std::optional<std::vector<lua_core::LuaRuntime::DebugVariable>> upvalues;
+  try {
+    upvalues = runtime_->GetUpvalues(level);
+  } catch (const std::exception& e) {
+    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    return env_.Undefined();
+  }
+  if (!upvalues) {
+    Napi::RangeError::New(env_, "no stack frame at level " + std::to_string(level)
+      + "; call get_stack() to see which levels exist")
+      .ThrowAsJavaScriptException();
+    return env_.Undefined();
+  }
+
+  Napi::Array out = Napi::Array::New(env_, upvalues->size());
+  for (size_t i = 0; i < upvalues->size(); ++i) {
+    const auto& var = (*upvalues)[i];
+    const Napi::Object o = Napi::Object::New(env_);
+    (void)o.Set("name", Napi::String::New(env_, var.name));
+    (void)o.Set("value", CoreToNapi(*var.value));
+    (void)o.Set("index", Napi::Number::New(env_, var.index));
+    (void)out.Set(static_cast<uint32_t>(i), o);
+  }
+  return out;
+}
+
+namespace {
+
+// Reads (level, index) for set_local / set_upvalue and throws on a bad one.
+// Numbers only: nothing here reads a property, so no user JS runs.
+bool ReadDebugWriteArgs(const Napi::CallbackInfo& info, const std::string& method,
+                        int& level, int& index) {
+  const Napi::Env env = info.Env();
+  if (info.Length() < 3 || !info[0].IsNumber() || !info[1].IsNumber()) {
+    Napi::TypeError::New(env, method + "(level, index, value) requires a stack level, "
+      "an index and a value").ThrowAsJavaScriptException();
+    return false;
+  }
+  const double raw_level = info[0].As<Napi::Number>().DoubleValue();
+  if (!(raw_level >= 0) || raw_level != std::trunc(raw_level) ||
+      raw_level > static_cast<double>(std::numeric_limits<int>::max())) {
+    Napi::RangeError::New(env, "level must be a non-negative integer")
+      .ThrowAsJavaScriptException();
+    return false;
+  }
+  const double raw_index = info[1].As<Napi::Number>().DoubleValue();
+  if (!(raw_index >= 1) || raw_index != std::trunc(raw_index) ||
+      raw_index > static_cast<double>(std::numeric_limits<int>::max())) {
+    Napi::RangeError::New(env, "index must be a positive integer, as get_locals() "
+      "and get_upvalues() report it").ThrowAsJavaScriptException();
+    return false;
+  }
+  level = static_cast<int>(raw_level);
+  index = static_cast<int>(raw_index);
+  return true;
+}
+
+// Turns a refused debug write into its RangeError; a no-op for kOk.
+void ThrowDebugWriteRefusal(const Napi::Env env,
+                            const lua_core::LuaRuntime::DebugWrite result,
+                            const std::string& method, const std::string& what,
+                            const int level, const int index) {
+  using DebugWrite = lua_core::LuaRuntime::DebugWrite;
+  const std::string where = what + " " + std::to_string(index) + " at level " +
+                            std::to_string(level);
+  switch (result) {
+    case DebugWrite::kOk:
+      return;
+    case DebugWrite::kNoFrame:
+      Napi::RangeError::New(env, "no stack frame at level " + std::to_string(level)
+        + "; call get_stack() to see which levels exist").ThrowAsJavaScriptException();
+      return;
+    case DebugWrite::kNoVariable:
+      Napi::RangeError::New(env, method + "(): no " + where + "; call get_" + what +
+        "s() to see the indices").ThrowAsJavaScriptException();
+      return;
+    case DebugWrite::kNotWritable:
+      Napi::RangeError::New(env, method + "(): " + where +
+        " belongs to a C function or is a compiler temporary, and cannot be written")
+        .ThrowAsJavaScriptException();
+      return;
+  }
+}
+
+}  // namespace
+
+// set_local(level, index, value) — assign to a local of a live frame, by the
+// index get_locals reports. The value is converted the way set_global converts
+// one, so the same CallScope and the same callback collector apply: a function
+// value mints a reclaimable callback, and a refused write must sweep it.
+Napi::Value LuaContext::SetLocal(const Napi::CallbackInfo& info) {
+  if (RejectIfBusy()) return env_.Undefined();
+  int level = 0;
+  int index = 0;
+  if (!ReadDebugWriteArgs(info, "set_local", level, index)) return env_.Undefined();
+
+  const CallScope call_scope(this);
+  const JsCallbackCollectorScope collector(this);
+  lua_core::LuaRuntime::DebugWrite result{};
+  try {
+    result = runtime_->SetLocal(
+      level, index, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[2])));
+  } catch (const std::exception& e) {
+    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    return env_.Undefined();
+  }
+  ThrowDebugWriteRefusal(env_, result, "set_local", "local", level, index);
+  return env_.Undefined();
+}
+
+// set_upvalue(level, index, value) — assign to an upvalue of the function
+// running at `level`, by the index get_upvalues reports. As set_local.
+Napi::Value LuaContext::SetUpvalue(const Napi::CallbackInfo& info) {
+  if (RejectIfBusy()) return env_.Undefined();
+  int level = 0;
+  int index = 0;
+  if (!ReadDebugWriteArgs(info, "set_upvalue", level, index)) return env_.Undefined();
+
+  const CallScope call_scope(this);
+  const JsCallbackCollectorScope collector(this);
+  lua_core::LuaRuntime::DebugWrite result{};
+  try {
+    result = runtime_->SetUpvalue(
+      level, index, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[2])));
+  } catch (const std::exception& e) {
+    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    return env_.Undefined();
+  }
+  ThrowDebugWriteRefusal(env_, result, "set_upvalue", "upvalue", level, index);
+  return env_.Undefined();
 }
 
 Napi::Value LuaContext::RemoveHook(const Napi::CallbackInfo& /*info*/) {

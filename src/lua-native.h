@@ -524,6 +524,8 @@ public:
                                     const std::vector<lua_core::LuaPtr>& values,
                                     const std::optional<std::string>& error);
     Napi::Value Cancel(const Napi::CallbackInfo& info);
+    // abort(message?) — stop the synchronous run in flight, from inside it.
+    Napi::Value Abort(const Napi::CallbackInfo& info);
     Napi::Value IsBusyMethod(const Napi::CallbackInfo& info);
     Napi::Value SetGlobal(const Napi::CallbackInfo& info);
     Napi::Value GetGlobal(const Napi::CallbackInfo& info);
@@ -558,9 +560,13 @@ public:
     Napi::Value SetFileReader(const Napi::CallbackInfo& info);
     Napi::Value SetHook(const Napi::CallbackInfo& info);
     Napi::Value RemoveHook(const Napi::CallbackInfo& info);
-    // R1: read-only debug introspection (get_stack / get_locals).
+    // R1: read-only debug introspection (get_stack / get_locals / get_upvalues).
     Napi::Value GetStack(const Napi::CallbackInfo& info);
     Napi::Value GetLocals(const Napi::CallbackInfo& info);
+    Napi::Value GetUpvalues(const Napi::CallbackInfo& info);
+    // Debug writes, by the index the readers report.
+    Napi::Value SetLocal(const Napi::CallbackInfo& info);
+    Napi::Value SetUpvalue(const Napi::CallbackInfo& info);
     Napi::Value Release(const Napi::CallbackInfo& info);
     // C2: end the context now (CONTEXT-TEARDOWN-PLAN).
     Napi::Value Dispose(const Napi::CallbackInfo& info);
