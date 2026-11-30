@@ -52,7 +52,7 @@ npm run exception-matrix
 npm run oracle
 
 # JS -> Lua -> JS round-trip and entry-point parity
-# (5 context modes x 19 doors x 50 values)
+# (5 context modes x 21 doors x 50 values)
 npm run roundtrip-matrix
 node tools/roundtrip-matrix/run.mjs --mode=strict   # one mode
 
@@ -74,7 +74,7 @@ npm run binding-balance
 node tools/binding-balance/run.mjs --control          # just the controls
 
 # What does it cost, and are the docs right about that?
-# (10 documented claims, 19 doors, 5 value kinds, 5 scaling knobs)
+# (10 documented claims, 21 doors, 5 value kinds, 5 scaling knobs)
 npm run crossing-cost
 node tools/crossing-cost/run.mjs --control            # just the controls
 node tools/crossing-cost/run.mjs --claims             # just the documented claims
@@ -98,7 +98,7 @@ LUA_NATIVE_TARGET=wasm-release npm run crossing-cost
 
 # The build that ships, in a browser: serves http://localhost:8377/
 npm run smoke-wasm
-node --expose-gc tools/wasm-smoke/run.mjs               # the same 27 cells under Node, as a check on the set
+node --expose-gc tools/wasm-smoke/run.mjs               # the same 30 cells under Node, as a check on the set
 
 # Does the packed tarball resolve to the right entry for Node and for a browser?
 npm run check-package
@@ -193,9 +193,9 @@ Part III (archive; superseded on its "no more tooling needed" conclusion).
   oracle prints both Lua versions and warns if they differ. Checks whether an
   answer is *right* rather than whether nothing crashed, for the embedded VM and
   for values coming out of Lua. See `docs/DIFFERENTIAL-ORACLE.md`.
-- `npm run roundtrip-matrix` — the other direction: 5 context modes × 19 entry
+- `npm run roundtrip-matrix` — the other direction: 5 context modes × 21 entry
   points × 50 values, checking that a JS value survives the crossing *into* Lua
-  and that all nineteen doors agree with each other — under `strictConversion`,
+  and that all twenty-one doors agree with each other — under `strictConversion`,
   `binaryStrings` and `tableAs: 'map'` as well as the defaults. **A mode must prove its option is
   in effect before its cells count**; a silently ignored option would otherwise
   report a clean column that searched nothing. See

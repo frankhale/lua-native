@@ -3468,6 +3468,40 @@ void LuaContext::FinishAsync() {
   is_busy_ = false;
 }
 
+// Native: LuaContext::Abort. abort(message?) — stop the run in flight from
+// inside it; the run throws the Error built here, unchanged.
+val LuaContext::Abort(const Args& info) {
+  if (RejectIfBusy()) return val::undefined();
+
+  std::string message = "execution aborted";
+  if (info.Length() > 0 && !info[0].isUndefined()) {
+    // A string or nothing: coercing an object would run user JS for a message.
+    if (!js::IsString(info[0])) {
+      js::ThrowTypeError("abort(message) requires a string message, or none");
+      return val::undefined();
+    }
+    message = js::Utf8(info[0]);
+  }
+
+  if (!runtime_->IsExecuting()) {
+    js::ThrowError("abort() has no run to stop: no Lua is executing on this "
+      "context. Call it from a set_hook callback or a host function; use cancel() "
+      "to stop an asynchronous run from outside it");
+    return val::undefined();
+  }
+  // The first request of a run wins; checked before staging.
+  if (runtime_->IsAbortRequested()) return val::undefined();
+
+  const CallScope call_scope(this);
+  try {
+    StageJsError(js::NewErrorValue(message), message, nullptr);
+    runtime_->RequestAbort(runtime_->TakePendingErrorValue());
+  } catch (const std::exception& e) {
+    js::ThrowError(e.what());
+  }
+  return val::undefined();
+}
+
 // Native: LuaContext::Cancel. Deliberately outside the occupancy guards — it
 // has to work *while* a run is in flight.
 val LuaContext::Cancel(const Args& /*info*/) {
@@ -4180,7 +4214,7 @@ val LuaContext::GetLocals(const Args& info) {
   // The conversion below runs registered from-Lua converters, i.e. user JS, so
   // the scope is not optional (CR-9 F1 / CR-13 F1).
   const CallScope call_scope(this);
-  std::optional<std::vector<std::pair<std::string, lua_core::LuaPtr>>> locals;
+  std::optional<std::vector<lua_core::LuaRuntime::DebugVariable>> locals;
   try {
     locals = runtime_->GetLocals(level);
   } catch (const std::exception& e) {
@@ -4197,12 +4231,151 @@ val LuaContext::GetLocals(const Args& info) {
 
   val out = val::array();
   for (size_t i = 0; i < locals->size(); ++i) {
+    const auto& var = (*locals)[i];
     val o = val::object();
-    js::Set(o, "name", js::String((*locals)[i].first));
-    js::Set(o, "value", CoreToNapi(*(*locals)[i].second));
+    js::Set(o, "name", js::String(var.name));
+    js::Set(o, "value", CoreToNapi(*var.value));
+    js::Set(o, "index", val(var.index));
     js::Set(out, std::to_string(i), o);
   }
   return out;
+}
+
+// Native: LuaContext::GetUpvalues.
+val LuaContext::GetUpvalues(const Args& info) {
+  if (RejectIfBusy()) return val::undefined();
+  if (info.Length() < 1 || !js::IsNumber(info[0])) {
+    js::ThrowTypeError("get_upvalues(level) requires a stack level");
+    return val::undefined();
+  }
+  const int level = js::Int32(info[0]);
+  if (level < 0) {
+    js::ThrowRangeError("level must be a non-negative integer");
+    return val::undefined();
+  }
+
+  // The conversion runs from-Lua converters, i.e. user JS (CR-9 F1 / CR-13 F1).
+  const CallScope call_scope(this);
+  std::optional<std::vector<lua_core::LuaRuntime::DebugVariable>> upvalues;
+  try {
+    upvalues = runtime_->GetUpvalues(level);
+  } catch (const std::exception& e) {
+    js::ThrowError(e.what());
+    return val::undefined();
+  }
+  if (!upvalues) {
+    js::ThrowRangeError("no stack frame at level " + std::to_string(level)
+      + "; call get_stack() to see which levels exist");
+    return val::undefined();
+  }
+
+  val out = val::array();
+  for (size_t i = 0; i < upvalues->size(); ++i) {
+    const auto& var = (*upvalues)[i];
+    val o = val::object();
+    js::Set(o, "name", js::String(var.name));
+    js::Set(o, "value", CoreToNapi(*var.value));
+    js::Set(o, "index", val(var.index));
+    js::Set(out, std::to_string(i), o);
+  }
+  return out;
+}
+
+namespace {
+
+// Native: ReadDebugWriteArgs. Numbers only, so no user JS runs.
+bool ReadDebugWriteArgs(const Args& info, const std::string& method,
+                        int& level, int& index) {
+  if (info.Length() < 3 || !js::IsNumber(info[0]) || !js::IsNumber(info[1])) {
+    js::ThrowTypeError(method + "(level, index, value) requires a stack level, "
+      "an index and a value");
+    return false;
+  }
+  const auto raw_level = info[0].as<double>();
+  if (!(raw_level >= 0) || raw_level != std::trunc(raw_level) ||
+      raw_level > static_cast<double>(std::numeric_limits<int>::max())) {
+    js::ThrowRangeError("level must be a non-negative integer");
+    return false;
+  }
+  const auto raw_index = info[1].as<double>();
+  if (!(raw_index >= 1) || raw_index != std::trunc(raw_index) ||
+      raw_index > static_cast<double>(std::numeric_limits<int>::max())) {
+    js::ThrowRangeError("index must be a positive integer, as get_locals() "
+      "and get_upvalues() report it");
+    return false;
+  }
+  level = static_cast<int>(raw_level);
+  index = static_cast<int>(raw_index);
+  return true;
+}
+
+// Native: ThrowDebugWriteRefusal.
+void ThrowDebugWriteRefusal(const lua_core::LuaRuntime::DebugWrite result,
+                            const std::string& method, const std::string& what,
+                            const int level, const int index) {
+  using DebugWrite = lua_core::LuaRuntime::DebugWrite;
+  const std::string where = what + " " + std::to_string(index) + " at level " +
+                            std::to_string(level);
+  switch (result) {
+    case DebugWrite::kOk:
+      return;
+    case DebugWrite::kNoFrame:
+      js::ThrowRangeError("no stack frame at level " + std::to_string(level)
+        + "; call get_stack() to see which levels exist");
+      return;
+    case DebugWrite::kNoVariable:
+      js::ThrowRangeError(method + "(): no " + where + "; call get_" + what +
+        "s() to see the indices");
+      return;
+    case DebugWrite::kNotWritable:
+      js::ThrowRangeError(method + "(): " + where +
+        " belongs to a C function or is a compiler temporary, and cannot be written");
+      return;
+  }
+}
+
+}  // namespace
+
+// Native: LuaContext::SetLocal.
+val LuaContext::SetLocal(const Args& info) {
+  if (RejectIfBusy()) return val::undefined();
+  int level = 0;
+  int index = 0;
+  if (!ReadDebugWriteArgs(info, "set_local", level, index)) return val::undefined();
+
+  const CallScope call_scope(this);
+  const JsCallbackCollectorScope collector(this);
+  lua_core::LuaRuntime::DebugWrite result{};
+  try {
+    result = runtime_->SetLocal(
+      level, index, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[2])));
+  } catch (const std::exception& e) {
+    js::ThrowError(e.what());
+    return val::undefined();
+  }
+  ThrowDebugWriteRefusal(result, "set_local", "local", level, index);
+  return val::undefined();
+}
+
+// Native: LuaContext::SetUpvalue.
+val LuaContext::SetUpvalue(const Args& info) {
+  if (RejectIfBusy()) return val::undefined();
+  int level = 0;
+  int index = 0;
+  if (!ReadDebugWriteArgs(info, "set_upvalue", level, index)) return val::undefined();
+
+  const CallScope call_scope(this);
+  const JsCallbackCollectorScope collector(this);
+  lua_core::LuaRuntime::DebugWrite result{};
+  try {
+    result = runtime_->SetUpvalue(
+      level, index, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[2])));
+  } catch (const std::exception& e) {
+    js::ThrowError(e.what());
+    return val::undefined();
+  }
+  ThrowDebugWriteRefusal(result, "set_upvalue", "upvalue", level, index);
+  return val::undefined();
 }
 
 // --- the print, read and file handlers --------------------------------------
@@ -5331,6 +5504,7 @@ EMSCRIPTEN_BINDINGS(lua_native) {
     .function("execute_async", &lua_wasm::Thunk<&LuaContext::ExecuteAsync>)
     .function("call_async", &lua_wasm::Thunk<&LuaContext::CallAsync>)
     .function("cancel", &lua_wasm::Thunk<&LuaContext::Cancel>)
+    .function("abort", &lua_wasm::Thunk<&LuaContext::Abort>)
     .function("is_busy", &lua_wasm::Thunk<&LuaContext::IsBusyMethod>)
     .function("add_search_path", &lua_wasm::Thunk<&LuaContext::AddSearchPath>)
     .function("register_module", &lua_wasm::Thunk<&LuaContext::RegisterModule>)
@@ -5345,6 +5519,9 @@ EMSCRIPTEN_BINDINGS(lua_native) {
     .function("remove_hook", &lua_wasm::Thunk<&LuaContext::RemoveHook>)
     .function("get_stack", &lua_wasm::Thunk<&LuaContext::GetStack>)
     .function("get_locals", &lua_wasm::Thunk<&LuaContext::GetLocals>)
+    .function("get_upvalues", &lua_wasm::Thunk<&LuaContext::GetUpvalues>)
+    .function("set_local", &lua_wasm::Thunk<&LuaContext::SetLocal>)
+    .function("set_upvalue", &lua_wasm::Thunk<&LuaContext::SetUpvalue>)
     .function("get_memory_usage", &lua_wasm::Thunk<&LuaContext::GetMemoryUsage>)
     .function("info", &lua_wasm::Thunk<&LuaContext::Info>)
     .function("release", &lua_wasm::Thunk<&LuaContext::Release>)

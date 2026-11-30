@@ -30,6 +30,7 @@ export type {
   LuaCallback,
   LuaCallbacks,
   LuaCoroutine,
+  LuaDebugVariable,
   LuaEnvironment,
   LuaFunction,
   LuaGCMode,

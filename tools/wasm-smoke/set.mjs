@@ -570,6 +570,85 @@ export const CELLS = [
     },
   },
   {
+    name: 'debugger: read and edit a frame\'s variables',
+    run: (m) => {
+      const lua = new m.init({}, { libraries: 'all' });
+      lua.execute_script(
+        'local score = 7\n' +
+        'function _update()\n' +
+        '  local dx = 1\n' +
+        '  score = score + dx\n' +
+        '  return score\n' +
+        'end', { chunkName: '@main.lua' });
+      let read = null;
+      lua.set_hook((_event, line) => {
+        if (line !== 4 || read) return;
+        const frame = lua.get_stack()[0];
+        read = {
+          at: `${frame.shortSource}:${frame.currentLine}`,
+          locals: lua.get_locals(0),
+          upvalues: lua.get_upvalues(0),
+        };
+        lua.set_local(0, read.locals[0].index, 10);
+        lua.set_upvalue(0, read.upvalues[0].index, 100);
+      }, { line: true });
+      const result = lua.execute_script('return _update()');
+      lua.remove_hook();
+      same(read, {
+        at: 'main.lua:4',
+        locals: [{ name: 'dx', value: 1, index: 1 }],
+        upvalues: [{ name: 'score', value: 7, index: 1 }],
+      }, 'what the hook read');
+      check(result === 110, `the edited run returned ${result}, not 100 + 10`);
+      check(lua.execute_script('return _update()') === 111, 'the upvalue write was not to the shared variable');
+      lua.dispose();
+      return 'get_stack, get_locals and get_upvalues read; set_local and set_upvalue wrote';
+    },
+  },
+  {
+    name: 'debugger: a callback inside a coroutine reads the coroutine',
+    run: (m) => {
+      const lua = new m.init({}, { libraries: 'all' });
+      const seen = [];
+      lua.set_print_handler(() => { seen.push(lua.get_locals(1).map(v => v.name)); });
+      lua.set_hook((_event, line) => {
+        if (line === 3) seen.push(lua.get_locals(0).map(v => v.name));
+      }, { line: true });
+      const result = lua.execute_script(
+        'local co = coroutine.wrap(function()\n' +
+        '  local marker = 1\n' +
+        '  print("x")\n' +
+        '  return "done"\n' +
+        'end)\n' +
+        'local outer = 2\n' +
+        'return co()');
+      lua.remove_hook();
+      check(result === 'done', `the script returned ${result}`);
+      same(seen, [['marker'], ['marker']], 'what the hook and the print handler saw');
+      lua.dispose();
+      return 'a hook and a print handler each saw the coroutine\'s locals, not the main chunk\'s';
+    },
+  },
+  {
+    name: 'abort() stops a run from a hook, past a pcall',
+    run: (m) => {
+      const lua = new m.init({}, { libraries: 'all' });
+      lua.set_hook((_event, line) => { if (line === 2) lua.abort('stopped here'); }, { line: true });
+      const error = notRaw(thrown(() => lua.execute_script(
+        'local ok = pcall(function()\n' +
+        '  local x = 1\n' +
+        'end)\n' +
+        'return "swallowed"')));
+      lua.remove_hook();
+      check(error.message === 'stopped here', `the message was: ${JSON.stringify(error.message)}`);
+      check(/abort\(\) has no run to stop/.test(notRaw(thrown(() => lua.abort())).message),
+        'abort() outside a run did not refuse');
+      check(lua.execute_script('return 6 * 7') === 42, 'the context after the abort');
+      lua.dispose();
+      return 'the exact message, through a pcall; refused outside a run; the context works';
+    },
+  },
+  {
     name: 'reset, dispose and a second context',
     run: (m) => {
       const a = new m.init({ who: () => 'a' }, { libraries: 'all' });

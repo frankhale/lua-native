@@ -214,6 +214,27 @@ export const DOORS = [
     },
   },
   {
+    id: 'set_local',
+    entryPoints: ['set_local'],
+    describe: 'set_local(v) into a live frame from a host callback, then `return rt`',
+    roundTrip: (lua, v) => {
+      // Level 1 from inside the callback is the chunk; `rt` is its local 1.
+      lua.set_global('rt_poke', () => { lua.set_local(1, 1, v); });
+      return lua.execute_script('local rt = false\nrt_poke()\nreturn rt');
+    },
+  },
+  {
+    id: 'set_upvalue',
+    entryPoints: ['set_upvalue'],
+    describe: 'set_upvalue(v) into the running closure from a host callback, then `return rt`',
+    roundTrip: (lua, v) => {
+      // f's upvalues: _ENV (1, for the rt_poke global), then `rt` (2).
+      lua.set_global('rt_poke', () => { lua.set_upvalue(1, 2, v); });
+      return lua.execute_script(
+        'local rt = false\nlocal function f()\n  rt_poke()\n  return rt\nend\nreturn f()');
+    },
+  },
+  {
     id: 'file-reader-source',
     entryPoints: ['set_global'],
     describe: 'set as a global by a chunk served through the file reader (P4b)',

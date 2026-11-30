@@ -280,7 +280,7 @@ Applying it to this codebase gives seven, and each has a generated search:
 
 | # | Boundary | The two rule-sets | Instrument |
 |---|---|---|---|
-| 1 | JS value → Lua | JS types / Lua types | `roundtrip-matrix` (4 modes × 19 doors × 50 values) |
+| 1 | JS value → Lua | JS types / Lua types | `roundtrip-matrix` (5 modes × 21 doors × 50 values) |
 | 2 | Lua value → JS | Lua types / JS types | `diff-oracle` mode B (1339 cases) |
 | 3 | Embedded VM → reference Lua | this VM's hooks / stock Lua | `diff-oracle` mode A (1339 cases) |
 | 4 | C++ exception → Lua C frame | C++ unwinding / Lua longjmp | `exception-matrix` (39 × 11, process/cell) |

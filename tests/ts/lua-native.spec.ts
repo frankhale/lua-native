@@ -3099,9 +3099,9 @@ describe('lua-native Node adapter', () => {
       lua.execute_script('outer(21)');
 
       expect(locals).toEqual([
-        { name: 'a', value: 21 },
-        { name: 'secret', value: 42 },
-        { name: 'tag', value: 'hi' },
+        { name: 'a', value: 21, index: 1 },
+        { name: 'secret', value: 42, index: 2 },
+        { name: 'tag', value: 'hi', index: 3 },
       ]);
     });
 
@@ -3125,9 +3125,408 @@ describe('lua-native Node adapter', () => {
       // `tag` is declared on the line that has not run yet, so it is not in
       // scope — Lua's scoping, not an omission.
       expect(snapshot!.locals).toEqual([
-        { name: 'n', value: 5 },
-        { name: 'doubled', value: 10 },
+        { name: 'n', value: 5, index: 1 },
+        { name: 'doubled', value: 10, index: 2 },
       ]);
+    });
+
+    // The readers walk the thread that reached the host, not the main state.
+    // Before this they reported the resumer's frames inside a coroutine, with
+    // none of the coroutine's locals.
+    const COROUTINE_SCRIPT =
+      'local co = coroutine.create(function(n)\n' +
+      '  local inside = n + 1\n' +
+      '  return inside\n' +
+      'end)\n' +
+      'local ok, v = coroutine.resume(co, 41)\n' +
+      'return v';
+
+    it('reads a coroutine\'s own frames and locals from a hook that fires in it', () => {
+      const lua = new lua_native.init({}, ALL_LIBS);
+      let frames: ReturnType<typeof lua.get_stack> | null = null;
+      let locals: Array<{ name: string; value: unknown }> = [];
+      lua.set_hook((_event, line) => {
+        if (line === 3 && !frames) {
+          frames = lua.get_stack();
+          locals = lua.get_locals(0);
+        }
+      }, { line: true });
+      expect(lua.execute_script(COROUTINE_SCRIPT, { chunkName: '@co.lua' })).toBe(42);
+
+      expect(frames).not.toBeNull();
+      // The coroutine's stack is its one function; the main chunk that resumed
+      // it is on another thread and must not appear.
+      expect(frames!.map((f) => `${f.shortSource}:${f.currentLine}:${f.what}`))
+        .toEqual(['co.lua:3:Lua']);
+      expect(locals).toEqual([
+        { name: 'n', value: 41, index: 1 },
+        { name: 'inside', value: 42, index: 2 },
+      ]);
+    });
+
+    it('reads a coroutine\'s frames from a host callback it calls, and nests', () => {
+      const lua = new lua_native.init({}, ALL_LIBS);
+      let outer: Array<{ name: string; value: unknown }> = [];
+      let nested: ReturnType<typeof lua.get_stack> = [];
+      let after: Array<{ name: string; value: unknown }> = [];
+      lua.set_global('probe', () => { nested = lua.get_stack(); });
+      lua.set_global('inspect', () => {
+        outer = lua.get_locals(1);
+        // A re-entrant run on the main state opens its own window...
+        lua.execute_script('probe()');
+        // ...and closing it hands the coroutine back.
+        after = lua.get_locals(1);
+      });
+      const result = lua.execute_script(
+        'local co = coroutine.wrap(function(n)\n' +
+        '  local inside = n + 1\n' +
+        '  inspect()\n' +
+        '  return inside\n' +
+        'end)\n' +
+        'return co(41)',
+      );
+
+      expect(result).toBe(42);
+      expect(outer).toEqual([
+        { name: 'n', value: 41, index: 1 },
+        { name: 'inside', value: 42, index: 2 },
+      ]);
+      expect(after).toEqual(outer);
+      // probe ran on the main state, so its stack is the main state's: probe,
+      // the nested chunk, then the coroutine.wrap function and the outer chunk
+      // that called it. The coroutine's own function is not among them.
+      expect(nested.map((f) => f.what)).toEqual(['C', 'main', 'C', 'main']);
+    });
+
+    it('gives each local Lua\'s own index, which tells shadowed names apart', () => {
+      const lua = new lua_native.init({}, ALL_LIBS);
+      let locals: Array<{ name: string; value: unknown; index: number }> = [];
+      lua.set_global('inspect', () => { locals = lua.get_locals(1); });
+      lua.execute_script(
+        'local x = 1\n' +
+        'for i = 1, 1 do\n' +
+        '  local x = 2\n' +
+        '  inspect()\n' +
+        'end',
+      );
+      const xs = locals.filter((l) => l.name === 'x');
+      expect(xs.map((l) => l.value)).toEqual([1, 2]);
+      // Same name, different slots — and the numeric for loop's hidden
+      // control slots sit between them, so the indices are not 1 and 2.
+      expect(xs[0].index).toBe(1);
+      expect(xs[1].index).toBeGreaterThan(2);
+      expect(locals.find((l) => l.name === 'i')!.index).toBe(xs[1].index - 1);
+    });
+
+    // The issue's repro: `score` is an upvalue of `_update`, so get_locals
+    // never reported it.
+    const UPDATE_SCRIPT =
+      'local score = 7\n' +
+      'function _update()\n' +
+      '  local dx = 1\n' +
+      '  score = score + dx\n' +
+      '  return score\n' +
+      'end';
+
+    it('reports a frame\'s upvalues, which get_locals does not', () => {
+      const lua = new lua_native.init({}, { libraries: 'sandbox' });
+      lua.execute_script(UPDATE_SCRIPT, { chunkName: '@main.lua' });
+      let locals: unknown[] = [];
+      let upvalues: unknown[] = [];
+      lua.set_hook((_e, line) => {
+        if (line === 4) {
+          locals = lua.get_locals(0);
+          upvalues = lua.get_upvalues(0);
+        }
+      }, { line: true });
+      expect(lua.call('_update')).toBe(8);
+
+      expect(locals).toEqual([{ name: 'dx', value: 1, index: 1 }]);
+      expect(upvalues).toEqual([{ name: 'score', value: 7, index: 1 }]);
+    });
+
+    it('skips _ENV but keeps Lua\'s numbering for what follows it', () => {
+      const lua = new lua_native.init({}, ALL_LIBS);
+      let upvalues: Array<{ name: string; value: unknown; index: number }> = [];
+      lua.set_global('inspect', () => { upvalues = lua.get_upvalues(1); });
+      // `print` is a global, so _ENV is captured first; `a` and `b` after it.
+      lua.execute_script(
+        'local a, b = 10, "z"\n' +
+        'local function f()\n' +
+        '  local _ = print\n' +
+        '  inspect()\n' +
+        '  return a, b\n' +
+        'end\n' +
+        'f()',
+      );
+      expect(upvalues.map((u) => u.name)).toEqual(['a', 'b']);
+      expect(upvalues.map((u) => u.value)).toEqual([10, 'z']);
+      expect(upvalues.map((u) => u.index)).toEqual([2, 3]);
+    });
+
+    it('reports no upvalues for a C frame, and refuses a missing one', () => {
+      const lua = new lua_native.init({}, ALL_LIBS);
+      let at_c: unknown = null;
+      lua.set_global('inspect', () => { at_c = lua.get_upvalues(0); });
+      lua.execute_script('inspect()');
+      // Level 0 is the host function: a C closure whose upvalue Lua leaves
+      // unnamed.
+      expect(at_c).toEqual([]);
+
+      expect(() => lua.get_upvalues(99)).toThrow(/no stack frame at level 99/);
+      expect(() => lua.get_upvalues(-1)).toThrow(/non-negative/);
+      expect(() => (lua as any).get_upvalues()).toThrow(/requires a stack level/);
+    });
+
+    it('reads a coroutine\'s upvalues from a hook that fires in it', () => {
+      const lua = new lua_native.init({}, ALL_LIBS);
+      let upvalues: unknown = null;
+      lua.set_hook((_e, line) => {
+        if (line === 3 && upvalues === null) upvalues = lua.get_upvalues(0);
+      }, { line: true });
+      lua.execute_script(
+        'local base = 100\n' +
+        'local co = coroutine.wrap(function()\n' +
+        '  return base + 1\n' +
+        'end)\n' +
+        'return co()',
+      );
+      expect(upvalues).toEqual([{ name: 'base', value: 100, index: 1 }]);
+    });
+
+    describe('set_local / set_upvalue', () => {
+      const SCRIPT =
+        'local score = 7\n' +
+        'function _update()\n' +
+        '  local dx = 1\n' +
+        '  score = score + dx\n' +
+        '  return score\n' +
+        'end';
+      const setup = () => {
+        const lua = new lua_native.init({}, { libraries: 'sandbox' });
+        lua.execute_script(SCRIPT, { chunkName: '@main.lua' });
+        return lua;
+      };
+
+      it('writes a local by the index get_locals reports', () => {
+        const lua = setup();
+        lua.set_hook((_e, line) => {
+          if (line === 4) {
+            const dx = lua.get_locals(0).find((v) => v.name === 'dx')!;
+            lua.set_local(0, dx.index, 10);
+          }
+        }, { line: true });
+        expect(lua.call('_update')).toBe(17);
+      });
+
+      it('writes an upvalue, which every later call then sees', () => {
+        const lua = setup();
+        lua.set_hook((_e, line) => {
+          if (line === 3) {
+            lua.set_upvalue(0, lua.get_upvalues(0)[0].index, 100);
+            lua.remove_hook();
+          }
+        }, { line: true });
+        expect(lua.call('_update')).toBe(101);
+        // The variable itself changed, not a copy in one frame.
+        expect(lua.call('_update')).toBe(102);
+      });
+
+      it('tells shadowed locals apart by index', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        lua.set_global('poke', () => {
+          const inner = lua.get_locals(1).filter((v) => v.name === 'x')[1];
+          lua.set_local(1, inner.index, 'inner');
+        });
+        const out = lua.execute_script(
+          'local x = "outer"\n' +
+          'local seen\n' +
+          'do\n' +
+          '  local x = 0\n' +
+          '  poke()\n' +
+          '  seen = x\n' +
+          'end\n' +
+          'return x, seen',
+        );
+        expect(out).toEqual(['outer', 'inner']);
+      });
+
+      it('converts the value as set_global does, functions included', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        lua.set_global('poke', () => {
+          const f = lua.get_locals(1).find((v) => v.name === 'f')!;
+          lua.set_local(1, f.index, (n: number) => n * 3);
+        });
+        expect(lua.execute_script('local f = 0\npoke()\nreturn f(14)')).toBe(42);
+      });
+
+      it('writes _ENV, which get_upvalues skips but its numbering leaves room for', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        lua.set_global('poke', () => {
+          // f's upvalues: _ENV (1, skipped by the reader), then nothing else.
+          expect(lua.get_upvalues(1)).toEqual([]);
+          lua.set_upvalue(1, 1, { answer: 42 });
+        });
+        expect(lua.execute_script(
+          'local function f()\n  poke()\n  return answer\nend\nreturn f()',
+        )).toBe(42);
+      });
+
+      it('writes a coroutine\'s locals from a hook that fires in it', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        lua.set_hook((_e, line) => {
+          if (line === 3) {
+            const n = lua.get_locals(0).find((v) => v.name === 'n')!;
+            lua.set_local(0, n.index, 1000);
+            lua.remove_hook();
+          }
+        }, { line: true });
+        expect(lua.execute_script(
+          'local co = coroutine.wrap(function(n)\n' +
+          '  local unused = 0\n' +
+          '  return n + 1\n' +
+          'end)\n' +
+          'return co(41)',
+        )).toBe(1001);
+      });
+
+      it('refuses a missing frame, a missing slot, a temporary and a C function\'s slots', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        expect(() => lua.set_local(0, 1, 1)).toThrow(/no stack frame at level 0/);
+        expect(() => lua.set_upvalue(0, 1, 1)).toThrow(/no stack frame at level 0/);
+
+        const errors: string[] = [];
+        const attempt = (fn: () => void) => {
+          try { fn(); errors.push('ok'); } catch (e) {
+            errors.push(`${(e as Error).name}: ${(e as Error).message}`);
+          }
+        };
+        lua.set_global('poke', () => {
+          // Level 0 is this host function: a C closure, called with one argument.
+          attempt(() => lua.set_local(0, 1, 5));
+          attempt(() => lua.set_upvalue(0, 1, 5));
+          // Level 1 is the loop body; the slot before `i` is the loop's own state.
+          const i = lua.get_locals(1).find((v) => v.name === 'i')!;
+          attempt(() => lua.set_local(1, i.index - 1, 5));
+          attempt(() => lua.set_local(1, 99, 5));
+          attempt(() => lua.set_upvalue(1, 99, 5));
+        });
+        expect(lua.execute_script('local n = 0\nfor i = 1, 1 do poke(i) n = n + i end\nreturn n')).toBe(1);
+
+        expect(errors).toEqual([
+          'RangeError: set_local(): local 1 at level 0 belongs to a C function or is a compiler temporary, and cannot be written',
+          'RangeError: set_upvalue(): upvalue 1 at level 0 belongs to a C function or is a compiler temporary, and cannot be written',
+          expect.stringMatching(/^RangeError: set_local\(\): local \d+ at level 1 belongs to a C function or is a compiler temporary/),
+          'RangeError: set_local(): no local 99 at level 1; call get_locals() to see the indices',
+          'RangeError: set_upvalue(): no upvalue 99 at level 1; call get_upvalues() to see the indices',
+        ]);
+      });
+
+      it('validates its arguments', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        expect(() => (lua as any).set_local(0, 1)).toThrow(/requires a stack level, an index and a value/);
+        expect(() => (lua as any).set_upvalue('0', 1, 1)).toThrow(/requires a stack level, an index and a value/);
+        expect(() => lua.set_local(-1, 1, 1)).toThrow(/level must be a non-negative integer/);
+        expect(() => lua.set_local(0, 0, 1)).toThrow(/index must be a positive integer/);
+        expect(() => lua.set_upvalue(0, 1.5, 1)).toThrow(/index must be a positive integer/);
+      });
+
+      it('sweeps the callback a refused function value minted', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        let after = -1;
+        lua.set_global('poke', () => {
+          const before = lua.info().bindingRefs.callbacks;
+          expect(() => lua.set_local(1, 99, () => 1)).toThrow(/no local 99/);
+          after = lua.info().bindingRefs.callbacks - before;
+        });
+        lua.execute_script('poke()');
+        expect(after).toBe(0);
+      });
+
+      it('is refused while a worker-thread run holds the state', async () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        const running = lua.execute_script_async('local s = 0 for i = 1, 200000 do s = s + i end return s');
+        expect(() => lua.set_local(0, 1, 1)).toThrow(/async operation|in flight|busy/i);
+        expect(() => lua.set_upvalue(0, 1, 1)).toThrow(/async operation|in flight|busy/i);
+        await running;
+      });
+    });
+
+    // Every callback Lua can reach, not only hooks and host functions, reads
+    // the coroutine it was called from. Each case runs `body` inside a
+    // coroutine whose own local is `marker`; level 1 is the coroutine body
+    // (level 0 being the C function that called the callback).
+    describe('every callback reads the coroutine it was called from', () => {
+      const inCoroutine = (body: string) =>
+        'local co = coroutine.wrap(function()\n' +
+        '  local marker = 1\n' +
+        '  ' + body + '\n' +
+        'end)\n' +
+        'local outer = 2\n' +
+        'co()';
+      const seen = (lua: any) => ({
+        what: lua.get_stack().map((f: any) => f.what),
+        locals: lua.get_locals(1).map((v: any) => v.name),
+      });
+      const EXPECTED = { what: ['C', 'Lua'], locals: ['marker'] };
+
+      it('print and io.write', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        const got: unknown[] = [];
+        lua.set_print_handler(() => { got.push(seen(lua)); });
+        lua.execute_script(inCoroutine('print("p") io.write("w")'));
+        expect(got).toEqual([EXPECTED, EXPECTED]);
+      });
+
+      it('io.read', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        let got: unknown = null;
+        lua.set_read_handler(() => { got = seen(lua); return 'line'; });
+        lua.execute_script(inCoroutine('local _ = io.read("l")'));
+        expect(got).toEqual(EXPECTED);
+      });
+
+      it('the file reader', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        let got: unknown = null;
+        lua.set_file_reader((path) => {
+          if (path !== '/m.lua') return null;
+          got = seen(lua);
+          return 'return 1';
+        });
+        lua.execute_script(inCoroutine('dofile("/m.lua")'));
+        expect(got).toEqual(EXPECTED);
+      });
+
+      it('a JS searcher', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        let got: unknown = null;
+        lua.add_searcher((name) => {
+          if (name !== 'virt') return null;
+          got = seen(lua);
+          return 'return {}';
+        });
+        lua.execute_script(inCoroutine('require("virt")'));
+        // The searcher runs under require's own C frames, so level 1 is not
+        // the body here; the stack still ends at the coroutine's body rather
+        // than reaching the main chunk.
+        const st = got as { what: string[] };
+        expect(st.what[st.what.length - 1]).toBe('Lua');
+        expect(st.what).not.toContain('main');
+      });
+
+      it('a userdata property getter and setter', () => {
+        const lua = new lua_native.init({}, ALL_LIBS);
+        const got: unknown[] = [];
+        const obj = {
+          get x() { got.push(seen(lua)); return 1; },
+          set x(_v: number) { got.push(seen(lua)); },
+        };
+        lua.set_userdata('obj', obj, { readable: true, writable: true });
+        lua.execute_script(inCoroutine('local _ = obj.x obj.x = 5'));
+        // By the write, `_` from the read is in scope too.
+        expect(got).toEqual([EXPECTED, { what: ['C', 'Lua'], locals: ['marker', '_'] }]);
+      });
     });
 
     it('refuses a level that does not exist rather than returning nothing', () => {
@@ -3143,8 +3542,134 @@ describe('lua-native Node adapter', () => {
       const lua = new lua_native.init({}, ALL_LIBS);
       const running = lua.execute_script_async('local s = 0 for i = 1, 200000 do s = s + i end return s');
       expect(() => lua.get_stack()).toThrow(/async operation|in flight|busy/i);
+      expect(() => lua.get_upvalues(0)).toThrow(/async operation|in flight|busy/i);
       await running;
       expect(lua.get_stack()).toEqual([]);
+    });
+  });
+
+  // ============================================
+  // abort(message?) — stopping a synchronous run from inside it (November 2026)
+  // ============================================
+  describe('abort()', () => {
+    const SCRIPT =
+      'local score = 7\n' +
+      'function _update()\n' +
+      '  local dx = 1\n' +
+      '  score = score + dx\n' +
+      '  return score\n' +
+      'end';
+    const setup = () => {
+      const lua = new lua_native.init({}, { libraries: 'sandbox', maxInstructions: 10_000_000, timeout: 2000 });
+      lua.execute_script(SCRIPT, { chunkName: '@main.lua' });
+      return lua;
+    };
+    const thrown = (fn: () => unknown): unknown => {
+      try { fn(); } catch (e) { return e; }
+      return undefined;
+    };
+
+    it('stops the run from a line hook, which throws the message exactly', () => {
+      const lua = setup();
+      lua.set_hook((_e, line) => { if (line === 3) lua.abort('stop'); }, { line: true });
+      const e = thrown(() => lua.call('_update')) as Error;
+      expect(e).toBeInstanceOf(Error);
+      expect(e.message).toBe('stop');
+      // The Error built by abort() itself, so its stack is the JS one at the
+      // call site — this test file — not a Lua traceback.
+      expect(e.stack).toMatch(/lua-native\.spec\.ts/);
+      expect(e.stack).not.toMatch(/stack traceback/);
+      lua.remove_hook();
+      // Stopped before line 4 ran, and the context is usable afterwards.
+      expect(lua.call('_update')).toBe(8);
+    });
+
+    it('defaults the message, and the first request of a run wins', () => {
+      const lua = setup();
+      lua.set_hook((_e, line) => {
+        if (line === 3) { lua.abort(); lua.abort('second'); }
+      }, { line: true });
+      expect(() => lua.call('_update')).toThrow(/^execution aborted$/);
+    });
+
+    it('cannot be swallowed by a pcall in the script, from a hook or a host function', () => {
+      const lua = new lua_native.init({}, ALL_LIBS);
+      let reached = false;
+      lua.set_global('mark', () => { reached = true; });
+      lua.set_global('stopit', () => { lua.abort('halt'); return 1; });
+      expect(() => lua.execute_script(
+        'local ok, err = pcall(stopit)\n' +
+        'mark()\n' +
+        'return "swallowed"',
+      )).toThrow(/^halt$/);
+      expect(reached).toBe(false);
+
+      lua.set_hook((_e, line) => { if (line === 2) lua.abort('from hook'); }, { line: true });
+      expect(() => lua.execute_script(
+        'local ok = pcall(function()\n' +
+        '  local x = 1\n' +
+        'end)\n' +
+        'mark()\n' +
+        'return ok',
+      )).toThrow(/^from hook$/);
+      expect(reached).toBe(false);
+    });
+
+    it('reaches a coroutine that catches it, even one created with no hook', () => {
+      // No limits and no set_hook: the coroutine is created hookless.
+      const lua = new lua_native.init({}, ALL_LIBS);
+      let survived = false;
+      lua.set_global('stopit', () => { lua.abort('in coroutine'); });
+      lua.set_global('mark', () => { survived = true; });
+      expect(() => lua.execute_script(
+        'local co = coroutine.create(function()\n' +
+        '  pcall(stopit)\n' +
+        '  mark()\n' +
+        'end)\n' +
+        'local ok, err = coroutine.resume(co)\n' +
+        'mark()\n' +
+        'return ok',
+      )).toThrow(/^in coroutine$/);
+      expect(survived).toBe(false);
+      expect(lua.execute_script('return 1 + 1')).toBe(2);
+    });
+
+    it('restores the hooks and limits it armed', () => {
+      const lua = new lua_native.init({}, { libraries: 'all', maxInstructions: 200_000 });
+      lua.set_global('stopit', () => { lua.abort(); });
+      expect(() => lua.execute_script(
+        'local co = coroutine.wrap(function() stopit() end)\nco()',
+      )).toThrow(/^execution aborted$/);
+      // The instruction budget counts as it did before: a short loop fits,
+      // a long one is still stopped by the limit rather than by abort.
+      expect(lua.execute_script('local s = 0 for i = 1, 1000 do s = s + i end return s')).toBe(500500);
+      expect(() => lua.execute_script('while true do end')).toThrow(/instruction limit exceeded/);
+      // A count hook fires at its own interval again.
+      let events = 0;
+      lua.set_hook(() => { events++; }, { count: 1000 });
+      lua.execute_script('local s = 0 for i = 1, 5000 do s = s + i end');
+      expect(events).toBeGreaterThan(5);
+      expect(events).toBeLessThan(40);
+    });
+
+    it('is refused inside execute_async, like every synchronous method; cancel() stops that run', async () => {
+      const lua = new lua_native.init({}, ALL_LIBS);
+      lua.set_global('stopit', () => { lua.abort('async stop'); });
+      await expect(lua.execute_async('stopit()\nreturn 1'))
+        .rejects.toThrow(/busy with an async operation/);
+      lua.set_global('cancelit', () => { lua.cancel(); });
+      await expect(lua.execute_async('cancelit()\nreturn 1')).rejects.toThrow(/execution cancelled/);
+      expect(lua.execute_script('return 3')).toBe(3);
+    });
+
+    it('refuses a call with no run to stop, a non-string message, and a worker run', async () => {
+      const lua = new lua_native.init({}, ALL_LIBS);
+      expect(() => lua.abort()).toThrow(/no run to stop/);
+      lua.set_global('bad', () => (lua as any).abort({ toString: () => 'x' }));
+      expect(() => lua.execute_script('bad()')).toThrow(/requires a string message, or none/);
+      const running = lua.execute_script_async('local s = 0 for i = 1, 200000 do s = s + i end return s');
+      expect(() => lua.abort()).toThrow(/async operation|in flight|busy/i);
+      await running;
     });
   });
 

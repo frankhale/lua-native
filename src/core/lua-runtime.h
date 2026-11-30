@@ -513,6 +513,27 @@ public:
   [[nodiscard]] bool IsCancelRequested() const;
   void ClearCancel();
 
+  // --- abort(): stopping a synchronous run from inside it -------------------
+  //
+  // `error_value` is what the run raises: the binding passes the structured
+  // JS-error table (kJsErrorIdField) it stages for the Error it just built, so
+  // the caller gets that Error object back unchanged — no position prefix, no
+  // traceback appended — exactly as a throwing host function's is delivered.
+  //
+  // The request is raised at the first of: the end of the hook dispatch it was
+  // made from, the return of the host callable it was made from, or the next
+  // hook event on the main state or on the thread it was made on. It is
+  // **re-raised** at every later event on those threads — both are armed with a
+  // count hook at interval 1 — so a `pcall` in the script cannot swallow it.
+  // It ends when the outermost ExecutionScope exits, which is when the run the
+  // caller made has fully unwound; the hooks are then restored. The first
+  // request of a run wins; later ones are ignored.
+  //
+  // Only meaningful while Lua is executing (IsExecuting()); the binding refuses
+  // the call otherwise. Throws std::runtime_error if pinning the thread fails.
+  void RequestAbort(LuaPtr error_value);
+  [[nodiscard]] bool IsAbortRequested() const { return abort_requested_; }
+
   // Userdata support
   void SetUserdataGCCallback(UserdataGCCallback cb);
   void SetPropertyHandlers(PropertyGetter getter, PropertySetter setter);
@@ -1110,14 +1131,57 @@ public:
   // for a stack wants to find out.
   [[nodiscard]] std::vector<StackFrame> GetStack(int max_levels) const;
 
+  // One local or upvalue as the readers report it. `index` is the `n` Lua's
+  // own lua_getlocal / lua_getupvalue used, *not* the position in the result:
+  // skipped entries leave gaps, and a shadowed local has the same name twice,
+  // so the index is the only stable address for a variable in its frame.
+  struct DebugVariable {
+    int index = 0;
+    std::string name;
+    LuaPtr value;
+  };
+
   // Named locals visible at `level` (0 = the innermost frame), in Lua's own
   // order. Temporaries — the `(temporary)` slots Lua names in parentheses — are
   // skipped: they are compiler bookkeeping, not the caller's variables.
   // Returns nullopt when the level does not exist, which the binding turns into
   // a refusal rather than an empty result, so "no such frame" and "a frame with
   // no locals" stay distinguishable.
-  [[nodiscard]] std::optional<std::vector<std::pair<std::string, LuaPtr>>>
-    GetLocals(int level) const;
+  [[nodiscard]] std::optional<std::vector<DebugVariable>> GetLocals(int level) const;
+
+  // The upvalues of the function running at `level`, in Lua's own order, with
+  // the same conventions as GetLocals. Skipped: a C function's (Lua names them
+  // ""), stripped bytecode's (named in parentheses, like temporaries), and
+  // `_ENV`, which every function that touches a global has and whose value is
+  // the whole global table — converting it by value on every call would cost
+  // the caller a deep copy of `_G` they almost never asked for.
+  [[nodiscard]] std::optional<std::vector<DebugVariable>> GetUpvalues(int level) const;
+
+  // What a debug write did. The binding turns each refusal into its own
+  // RangeError, so "no such frame", "no such slot" and "a slot you may not
+  // write" stay distinguishable.
+  enum class DebugWrite {
+    kOk,
+    kNoFrame,      // no frame at `level`
+    kNoVariable,   // `index` names no local / upvalue in that frame
+    kNotWritable,  // a compiler temporary, or a C function's slot or upvalue
+  };
+
+  // Assigns `value` to local `index` of the frame at `level` (the `index`
+  // GetLocals reports). Only named locals are writable: a slot Lua names in
+  // parentheses is a compiler temporary or a C function's stack, and writing
+  // one would hand C code or the VM's loop bookkeeping a value it never put
+  // there. Reads the same thread as GetLocals.
+  //
+  // Throws std::runtime_error when building the value fails (an OOM under
+  // maxMemory): the push runs inside RunProtected.
+  DebugWrite SetLocal(int level, int index, const LuaPtr& value) const;
+
+  // Assigns `value` to upvalue `index` of the function running at `level` (the
+  // `index` GetUpvalues reports). `_ENV` is writable — it is skipped by the
+  // reader, not protected — but a C closure's upvalues are not: host functions
+  // keep their dispatch name in one. Same thread and failure rules as SetLocal.
+  DebugWrite SetUpvalue(int level, int index, const LuaPtr& value) const;
 
   // Debug hooks (lua_sethook): line / call / return / count tracing, for
   // profilers and debugger integrations.
@@ -1254,7 +1318,7 @@ private:
   // The count event is installed for pause_hook_ and nobody else. It must then
   // change nothing but the pausing: without a limit or a counting debug hook, a
   // run is one cancel() cannot reach, and that is the contract (types.d.ts).
-  bool count_for_pause_only_ = false;
+  mutable bool count_for_pause_only_ = false;
 
   // H9c: guards the registry-unref deferral queue. worker_active_ is true only
   // between BeginWorkerUnrefDeferral / EndWorkerUnrefDeferral (a worker run).
@@ -1318,7 +1382,9 @@ private:
   // throws — Lua is built as C, so an exception must not unwind through the
   // print/io.write C frame (CR-9 F4; the debug hook's DispatchDebugHook has
   // done both since it was written).
-  [[nodiscard]] bool DispatchOutput(const std::string& text) const;
+  // `L` is the thread the print / io.write ran on, recorded for the debug
+  // readers while the handler runs (debug_thread_).
+  [[nodiscard]] bool DispatchOutput(lua_State* L, const std::string& text) const;
 
   // Coroutine-driven async (main-thread promise awaiting) state
   bool await_driver_mode_ = false;  // true while execute_async is driving
@@ -1344,7 +1410,7 @@ private:
   // fires (LUA_MASKCOUNT granularity) and raises once max_instructions_ is hit.
   std::uint64_t max_instructions_ = 0;           // 0 = unlimited
   mutable std::uint64_t instruction_count_ = 0;  // instructions run this execution
-  int instruction_hook_interval_ = 1000;    // count-hook firing granularity
+  mutable int instruction_hook_interval_ = 1000;  // count-hook firing granularity
 
   // Wall-clock timeout (see SetTimeout). deadline_ is the instant the current
   // execution must finish by; it is only read when timeout_ms_ > 0.
@@ -1381,13 +1447,73 @@ private:
     explicit ExecutionScope(const LuaRuntime* rt) noexcept : rt_(rt) {
       if (rt_->lua_depth_++ == 0) rt_->BeginExecutionBudget();
     }
-    ~ExecutionScope() { --rt_->lua_depth_; }
+    ~ExecutionScope() {
+      if (--rt_->lua_depth_ == 0) rt_->OnOutermostExit();
+    }
     ExecutionScope(const ExecutionScope&) = delete;
     ExecutionScope& operator=(const ExecutionScope&) = delete;
 
    private:
     const LuaRuntime* rt_;
   };
+
+  // abort() state (see RequestAbort). Mutable because the outermost
+  // ExecutionScope — which holds a const runtime — is what ends it.
+  mutable bool abort_requested_ = false;
+  mutable bool raising_abort_ = false;  // PushAbortError's own pcall must not re-enter it
+  mutable LuaPtr abort_error_;
+  // The non-main thread armed for the abort, pinned in the registry so it
+  // cannot be collected before its hook is restored, and the hook it had.
+  mutable int abort_thread_ref_ = LUA_NOREF;
+  lua_Hook abort_saved_hook_ = nullptr;
+  int abort_saved_mask_ = 0;
+  int abort_saved_count_ = 0;
+
+  // Run by the outermost ExecutionScope on exit: ends an abort and restores
+  // the hooks it armed, and drops the debug-thread record, which can only be
+  // stale once no Lua is running. Allocation-free and non-raising.
+  void OnOutermostExit() const noexcept;
+  // Pushes the abort's error value onto L, protected; falls back to a fixed
+  // string if building it fails. Returns before its caller raises, so the
+  // caller's frame holds nothing a longjmp would skip.
+  void PushAbortError(lua_State* L) const;
+
+  // The thread whose call stack the debug readers (GetStack / GetLocals) walk.
+  // Lua has no public "running thread" query, so every place a host callback
+  // can be reached from inside Lua records the `lua_State*` it was invoked on,
+  // and the readers prefer it over L_: the debug hook, a host callable (host
+  // functions, metamethods, class and userdata methods), the output, input and
+  // file-reader handlers, JS searchers, and userdata property get / set. Each
+  // opens a DebugThreadScope around the callback alone. Without this a hook firing inside a coroutine reported the
+  // *resumer's* frames (the main state's) and none of the coroutine's locals.
+  // nullptr outside those two windows, where L_ is the right answer.
+  mutable lua_State* debug_thread_ = nullptr;
+
+  // RAII bracket for debug_thread_. Restores the previous value rather than
+  // clearing it, because the windows nest: a hook callback can call back into
+  // Lua, whose own hook or host call opens an inner one. Trivially
+  // destructible state only, and the owner always *returns* before its Lua C
+  // frame longjmps, so nothing here is skipped by a longjmp.
+  class DebugThreadScope {
+   public:
+    DebugThreadScope(const LuaRuntime* rt, lua_State* L) noexcept
+        : rt_(rt), prev_(rt->debug_thread_) {
+      rt_->debug_thread_ = L;
+    }
+    ~DebugThreadScope() { rt_->debug_thread_ = prev_; }
+    DebugThreadScope(const DebugThreadScope&) = delete;
+    DebugThreadScope& operator=(const DebugThreadScope&) = delete;
+
+   private:
+    const LuaRuntime* rt_;
+    lua_State* prev_;
+  };
+
+  // The state the debug readers inspect: the thread that reached the host, or
+  // the main state when nothing did.
+  [[nodiscard]] lua_State* DebugTarget() const {
+    return debug_thread_ != nullptr ? debug_thread_ : L_;
+  }
 
   void InitState();
   // Starts a fresh per-execution budget: clears the instruction tally and, when
@@ -1400,7 +1526,7 @@ private:
   // installation. Newly created coroutine threads inherit the hook from L_
   // (lua_newthread copies the parent's hook), so a single install covers every
   // thread created after it.
-  void InstallExecutionHook();
+  void InstallExecutionHook() const;
   // The single lua_sethook entry point: enforces the instruction budget and
   // cancellation, then dispatches to the user's debug hook.
   static void ExecutionHook(lua_State* L, lua_Debug* ar);
@@ -1570,13 +1696,17 @@ private:
   // SetInputHandler. Sets io_synthesized_ when it creates the table itself.
   bool InstallInputRedirection();
   void RemoveInputRedirection();
-  [[nodiscard]] std::optional<std::string> DispatchInput(const LuaPtr& format) const;
+  // `L` as for DispatchOutput.
+  [[nodiscard]] std::optional<std::string> DispatchInput(lua_State* L,
+                                                       const LuaPtr& format) const;
   // dofile / loadfile over the file reader (P4b).
   static int LuaLoadFile(lua_State* L);
   static int LuaDoFile(lua_State* L);
   void InstallFileReader() const;
   void RemoveFileReaderOverrides() const;
-  [[nodiscard]] std::optional<std::string> DispatchFileRead(const std::string& path) const;
+  // `L` as for DispatchOutput.
+  [[nodiscard]] std::optional<std::string> DispatchFileRead(lua_State* L,
+                                                          const std::string& path) const;
   // Shared body of both overrides; a member so it can reach DispatchFileRead.
   static int LoadFromReader(lua_State* L, const LuaRuntime* runtime, const char* path);
   static int SafeLoad(lua_State* L);

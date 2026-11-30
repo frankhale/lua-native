@@ -29,7 +29,8 @@
 // a worker thread and here run on the calling one (plan, D3); and, from slice
 // 6, bytecode (`compile`, `compile_file`, `load_bytecode`), modules
 // (`register_module`, `add_search_path`, `add_searcher`), the print, read and
-// file handlers, and the debug hook with `get_stack` and `get_locals`; and,
+// file handlers, and the debug hook with `get_stack`, `get_locals`,
+// `get_upvalues`, `set_local` and `set_upvalue`; and,
 // from slice 7, `release`, `dispose`, `reset` and what it replays, `gc`,
 // `get_memory_usage`, `info` with `bindingRefs`, and the `shared` option.
 
@@ -382,6 +383,7 @@ class LuaContext final {
   val ExecuteAsync(const Args& info);
   val CallAsync(const Args& info);
   val Cancel(const Args& info);
+  val Abort(const Args& info);
   val IsBusyMethod(const Args& info);
 
   val AddSearchPath(const Args& info);
@@ -397,6 +399,9 @@ class LuaContext final {
   val RemoveHook(const Args& info);
   val GetStack(const Args& info);
   val GetLocals(const Args& info);
+  val GetUpvalues(const Args& info);
+  val SetLocal(const Args& info);
+  val SetUpvalue(const Args& info);
 
   val GetMemoryUsage(const Args& info);
   val Info(const Args& info);

@@ -175,7 +175,7 @@ decoded by the caller: `new TextDecoder().decode(bytes)`.
 
 **Binary data round-trips exactly in this mode**, which is the one built-in
 conversion that stops being one-way: a `Uint8Array` goes in as a binary-safe Lua
-string and comes back as the same bytes. Verified at all nineteen doors by the
+string and comes back as the same bytes. Verified at all twenty-one doors by the
 `binary` mode of `npm run roundtrip-matrix`, where it is the single value that
 contradicts `LuaInput`'s blanket "the built-ins are one-way" and is ledgered as
 such.
@@ -384,7 +384,7 @@ rows that already throw keep their own messages — strict mode does not relabel
 them — and the `BigInt` row is untouched, because a type change the caller can
 see is not the thing this option is for.
 
-**Refused uniformly at all nineteen entry points** a value can cross at. A mode
+**Refused uniformly at all twenty-one entry points** a value can cross at. A mode
 honoured by `set_global` but not by a Lua function argument would be worse than
 no mode at all — so this is *checked*, not asserted: `npm run roundtrip-matrix`
 runs its whole corpus through every door in `tools/roundtrip-matrix/doors.mjs`

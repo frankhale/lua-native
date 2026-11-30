@@ -9,6 +9,7 @@ export type {
   LuaCallbacks,
   LuaContext,
   LuaCoroutine,
+  LuaDebugVariable,
   LuaEnvironment,
   LuaFunction,
   LuaGCMode,
