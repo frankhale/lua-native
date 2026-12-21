@@ -278,7 +278,7 @@ document is a complete answer to "what should I not rely on". Full detail is on
 | JS → Lua | a circular reference is refused; nesting past 100 levels is refused | no — throws |
 | Lua → JS | a table key that is neither string nor number is dropped | **yes** |
 | Lua → JS | a string key and an integer key with the same text collide | **yes** |
-| Lua → JS | a table key whose **bytes** are not valid UTF-8, or contain a NUL, cannot become a JS property name | **yes** |
+| Lua → JS | a table key whose **bytes** are not valid UTF-8 cannot become a JS property name | **yes** |
 | Lua → JS | an integer outside ±(2^53−1) arrives as a `BigInt`, so `typeof` is not stable | no — a type change, visible |
 
 **The byte-key row was added August 6, 2026 (CR-23 F1)**, and it is the nastiest
@@ -288,16 +288,14 @@ unusual:
 ```js
 lua.execute_script('return {["\xFF"]="a", ["\xFE"]="b"}')
 // → { "�": "a" }   — two distinct Lua keys, one JS property, one value gone
-
-lua.execute_script('return {["a\0b"]="v1", ["a"]="v2"}')
-// → { "a": "v1" }       — the NUL key truncates onto the plain one
 ```
 
 A JS property name is *text*; a Lua key is *bytes*. Anything not strictly valid
 UTF-8 has each bad byte replaced with U+FFFD (including overlong encodings and
 lone surrogates — `"\xED\xA0\x80"` comes back as three replacement characters),
-and an embedded NUL truncates the name there. Either way two keys can land on
-one property, and which value survives depends on table order.
+so two keys can land on one property, and which value survives depends on table
+order. (A key holding a NUL used to be cut short there as well. Since December
+2026 it arrives whole.)
 
 **`binaryStrings` does not help here, and §2's "table keys are unaffected" is
 about the mode, not about safety** — a key is decoded as text in every mode,

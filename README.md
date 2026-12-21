@@ -2003,7 +2003,9 @@ lua.close(co); // "resource released" — __close runs now
 `close()` is **idempotent**: closing an already-closed, finished, or released
 coroutine succeeds and does nothing, which is what lets you close defensively. It
 throws if a `__close` handler raises, but the thread is dead either way — a
-failed close still closed everything it reached.
+failed close still closed everything it reached. A coroutine that is running
+cannot be closed: calling `close()` on it from a host function it called throws,
+and the coroutine carries on.
 
 #### Coroutines from an existing function
 
@@ -4577,7 +4579,8 @@ and does nothing, which is what lets you close defensively.
 **Returns:** `void`
 
 **Throws:** If a `__close` handler raises. The thread is dead either way, since a
-failed close still closed everything it reached.
+failed close still closed everything it reached. Also if the coroutine is running
+or is waiting on one it resumed, in which case nothing is closed.
 
 ### `LuaContext.compile(script, options?)`
 

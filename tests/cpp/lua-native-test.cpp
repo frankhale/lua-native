@@ -5256,6 +5256,142 @@ TEST(LuaRuntimeHostFunctions, PropertyHandlersAreUnboundBeforeClose) {
   EXPECT_FALSE(getter_ran_during_teardown);
 }
 
+// The four core-side crashes the December 2026 audit found, driven directly.
+// Each one aborted or corrupted this process, so a regression ends the run.
+
+namespace {
+LuaFunctionRef FunctionFrom(const LuaRuntime& rt, const std::string& script) {
+  const auto r = rt.ExecuteScript(script);
+  return std::get<LuaFunctionRef>(std::get<std::vector<LuaPtr>>(r)[0]->value);
+}
+}  // namespace
+
+TEST(LuaRuntimeMemory, OversizedArgumentsAreAnErrorNotAnAbort) {
+  RuntimeConfig config;
+  config.libraries = LuaRuntime::AllLibraries();
+  config.max_memory = 512 * 1024;
+  LuaRuntime rt(config);
+  const auto big = std::make_shared<LuaValue>(LuaValue::from(std::string(2 * 1024 * 1024, 'x')));
+  const auto one = std::make_shared<LuaValue>(LuaValue::from(static_cast<int64_t>(1)));
+  const LuaFunctionRef fn = FunctionFrom(rt, "return function(s) return s end");
+
+  const auto called = rt.CallFunction(fn, {one, big});
+  ASSERT_TRUE(std::holds_alternative<std::string>(called));
+  EXPECT_NE(std::get<std::string>(called).find("not enough memory"), std::string::npos);
+
+  const auto co = std::get<LuaThreadRef>(rt.CreateCoroutine(fn));
+  const auto resumed = rt.ResumeCoroutine(co, {one, big});
+  ASSERT_TRUE(resumed.error.has_value());
+  EXPECT_NE(resumed.error->find("not enough memory"), std::string::npos);
+  EXPECT_EQ(lua_gettop(co.thread), 1);  // the function alone: nothing was staged
+
+  const auto stepped = rt.ResumeAsyncStep(co, {one, big}, false);
+  EXPECT_EQ(stepped.state, AsyncStepResult::State::Error);
+  EXPECT_EQ(lua_gettop(co.thread), 1);
+
+  const auto good = rt.ResumeCoroutine(co, {one});
+  ASSERT_FALSE(good.error.has_value());
+  EXPECT_EQ(std::get<int64_t>(good.values[0]->value), 1);
+  EXPECT_EQ(lua_gettop(rt.RawState()), 0);
+}
+
+TEST(LuaRuntimeCoroutines, ActingOnARunningCoroutineIsRefusedAndItSurvivesRelease) {
+  LuaRuntime rt(LuaRuntime::AllLibraries());
+  std::optional<LuaThreadRef> co;
+  std::string close_error;
+  std::optional<std::string> resume_error;
+  rt.RegisterFunction("host", [&](const std::vector<LuaPtr>&) -> LuaPtr {
+    try {
+      (void)rt.CloseCoroutine(*co);
+    } catch (const std::exception& e) {
+      close_error = e.what();
+    }
+    resume_error = rt.ResumeCoroutine(*co, {}).error;
+    co->release();
+    (void)rt.ExecuteScript("collectgarbage() local t = {} for i = 1, 5000 do t[i] = {i} end");
+    return std::make_shared<LuaValue>(LuaValue::from(static_cast<int64_t>(5)));
+  });
+  const LuaFunctionRef fn = FunctionFrom(
+    rt, "return function() local t = {1, 2} return host(1, 2, 3) + #t end");
+  co.emplace(std::get<LuaThreadRef>(rt.CreateCoroutine(fn)));
+
+  const auto r = rt.ResumeCoroutine(*co, {});
+  EXPECT_EQ(close_error, "cannot close a running coroutine");
+  ASSERT_TRUE(resume_error.has_value());
+  EXPECT_EQ(*resume_error, "cannot resume non-suspended coroutine");
+  ASSERT_FALSE(r.error.has_value());
+  EXPECT_EQ(std::get<int64_t>(r.values[0]->value), 7);
+  EXPECT_EQ(lua_gettop(rt.RawState()), 0);
+}
+
+TEST(LuaRuntimeMemory, FilePathLongerThanTheLimitIsAnErrorNotAnAbort) {
+  RuntimeConfig config;
+  config.max_memory = 256 * 1024;
+  const LuaRuntime rt(config);
+  const std::string path = "/" + std::string(1024 * 1024, 'a');
+  EXPECT_TRUE(std::holds_alternative<std::string>(rt.ExecuteFile(path)));
+  EXPECT_TRUE(std::holds_alternative<std::string>(rt.CompileFile(path)));
+  EXPECT_EQ(lua_gettop(rt.RawState()), 0);
+}
+
+TEST(LuaRuntimeMemory, EveryLimitConstructsOrThrows) {
+  int refused = 0;
+  int built = 0;
+  for (std::uint64_t limit = 100; limit <= 60000; limit += 100) {
+    RuntimeConfig config;
+    config.libraries = LuaRuntime::AllLibraries();
+    config.max_memory = limit;
+    try {
+      const LuaRuntime rt(config);
+      ++built;
+    } catch (const std::runtime_error& e) {
+      EXPECT_EQ(std::string(e.what()).rfind("Failed to create Lua state", 0), 0U);
+      ++refused;
+    }
+  }
+  EXPECT_GT(refused, 0);
+  EXPECT_GT(built, 0);
+}
+
+// --- Bytecode guard: what it swaps, and what it puts back ---
+
+TEST(LuaRuntimeBytecode, GuardReplacesTheStockLoadersAndRestoresThem) {
+  LuaRuntime rt(LuaRuntime::AllLibraries());
+  const auto truthy = [&rt](const std::string& expression) {
+    const auto r = rt.ExecuteScript("return " + expression);
+    return std::holds_alternative<std::vector<LuaPtr>>(r) &&
+           std::get<bool>(std::get<std::vector<LuaPtr>>(r)[0]->value);
+  };
+  ASSERT_TRUE(truthy("(function() L, LF, DF, S = load, loadfile, dofile, package.searchers[2] "
+                     "return true end)()"));
+
+  rt.SetAllowBytecode(false);
+  EXPECT_TRUE(truthy("load ~= L and loadfile ~= LF and dofile ~= DF and "
+                     "package.searchers[2] ~= S"));
+  EXPECT_TRUE(truthy("load(string.dump(function() end)) == nil"));
+  EXPECT_TRUE(truthy("debug.getupvalue(load, 1) == nil and "
+                     "debug.getupvalue(loadfile, 1) == nil and "
+                     "debug.getupvalue(dofile, 1) == nil"));
+
+  rt.SetAllowBytecode(true);
+  EXPECT_TRUE(truthy("load == L and loadfile == LF and dofile == DF"));
+  EXPECT_TRUE(truthy("load(string.dump(function() end)) ~= nil"));
+  EXPECT_TRUE(truthy("type(package.searchers[2]('no.such.module')) == 'string'"));
+}
+
+// The guard reads files itself now, so it must not reopen a door that denying
+// filesystem access closed first.
+TEST(LuaRuntimeBytecode, GuardLeavesADeniedFileDoorClosed) {
+  LuaRuntime rt(LuaRuntime::AllLibraries());
+  rt.SetFilesystemAccess(false);
+  rt.SetAllowBytecode(false);
+  const auto r = rt.ExecuteScript(
+      "local f, m = loadfile('/etc/hosts') return f == nil and m:find('denied') ~= nil "
+      "and not pcall(dofile, '/etc/hosts')");
+  ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(r));
+  EXPECT_TRUE(std::get<bool>(std::get<std::vector<LuaPtr>>(r)[0]->value));
+}
+
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

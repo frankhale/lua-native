@@ -32,7 +32,7 @@ const core = await createCore();
 // Intrinsics, captured before any user code can run. The brand checks below
 // call these directly so that a patched global, a `Symbol.hasInstance` or a
 // shadowing own property cannot change what a value is taken to be.
-const { apply: reflectApply, construct: reflectConstruct, set: reflectSet } = Reflect;
+const { apply: reflectApply, construct: reflectConstruct, set: reflectSet, deleteProperty: reflectDelete } = Reflect;
 const defineProperty = Object.defineProperty;
 const freeze = Object.freeze;
 const ProxyCtor = Proxy;
@@ -497,6 +497,8 @@ const TABLE_TRAPS = {
   has: 'trapHas',
   ownKeys: 'trapOwnKeys',
   getOwnPropertyDescriptor: 'trapGetOwnPropertyDescriptor',
+  deleteProperty: 'trapDeleteProperty',
+  defineProperty: 'trapDefineProperty',
 };
 
 const host = {
@@ -867,6 +869,20 @@ const host = {
   // is refused (a frozen object, a non-writable property), and neither may this.
   set(object, key, value) {
     try { return reflectSet(object, key, value); } catch (error) { thrown = { value: error }; return FAILED; }
+  },
+  // Native: SetField.
+  setField(object, key, value) {
+    try {
+      if (key !== '__proto__') return reflectSet(object, key, value);
+      defineProperty(object, key, { value, writable: true, enumerable: true, configurable: true });
+      return true;
+    } catch (error) {
+      thrown = { value: error };
+      return FAILED;
+    }
+  },
+  deleteProperty(object, key) {
+    try { return reflectDelete(object, key); } catch (error) { thrown = { value: error }; return FAILED; }
   },
   // Enumerable string keys, inherited ones included: napi_get_property_names.
   keys(object) {

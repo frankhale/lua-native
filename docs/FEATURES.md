@@ -340,8 +340,8 @@ Metatabled Lua tables are kept as Lua registry references and wrapped in JS Prox
 
 **N-API layer:**
 - `LuaTableRefData` struct: holds `shared_ptr<LuaRuntime>`, `LuaTableRef`, and `LuaContext*` pointer
-- `CoreToNapi` handler for `LuaTableRef`: creates a JS Proxy with a target object, a non-enumerable `_tableRef` external for round-trip detection, and a handler with five traps
-- Five static trap functions (`TableRefGetTrap`, `TableRefSetTrap`, `TableRefHasTrap`, `TableRefOwnKeysTrap`, `TableRefGetOwnPropertyDescriptorTrap`) each receive `LuaTableRefData*` via N-API function data
+- `CoreToNapi` handler for `LuaTableRef`: creates a JS Proxy with a target object, a non-enumerable `_tableRef` external for round-trip detection, and a handler with seven traps
+- Seven static trap functions (`TableRefGetTrap`, `TableRefSetTrap`, `TableRefHasTrap`, `TableRefOwnKeysTrap`, `TableRefGetOwnPropertyDescriptorTrap`, and since December 2026 `TableRefDeletePropertyTrap` and `TableRefDefinePropertyTrap`) each receive `LuaTableRefData*` via N-API function data
 - `NapiToCoreInstance` round-trip: detects `_tableRef` external on incoming objects (before the existing `_userdata` check) and reconstructs the `LuaTableRef`
 
 ### Design Decisions
@@ -998,18 +998,17 @@ Three capabilities for controlling how a Lua context talks to the outside world:
   **skip the handler while `async_mode_` is active** (the worker-thread path)
   since JS calls are only safe on the main thread.
 - `SetAllowBytecode(false)` records the flag (checked at the top of
-  `LoadBytecode`) and wraps the global `load` with `SafeLoad`, a closure over the
-  original `load` that forces the `mode` argument to `"t"` — so binary chunks
-  fail regardless of the caller's arguments. `InstallBytecodeFileGuards` does the
-  same for the file doors: `SafeLoadFile` forwards a forced `"t"`, `SafeDoFile`
-  rebuilds `dofile` on top of the original `loadfile` (`dofile` takes no mode
-  argument, so there is nothing to force), and `SafeLuaSearcher` replaces
-  `package.searchers[2]`, resolving through `package.searchpath` and loading with
-  `luaL_loadfilex(..., "t")`. `ExecuteFile` and `CompileFile` pass `"t"` directly.
-  The two globals are wrapped **only if they are not already text-only by
-  construction**: a file reader owns the same two names and removes its overrides
-  by identity, so wrapping `LuaDoFile` would leave a reader that could never be
-  uninstalled.
+  `LoadBytecode`) and replaces the four functions through which a script can
+  load a chunk: `load` with `SafeLoad`, `loadfile` with `SafeLoadFile`, `dofile`
+  with `SafeDoFile`, and `package.searchers[2]` with `SafeLuaSearcher`. Each
+  loads with mode `"t"` itself. `ExecuteFile` and `CompileFile` pass `"t"`
+  directly. Until December 2026 the first two were closures over the originals,
+  and `debug.getupvalue(load, 1)` handed the original back; now nothing a script
+  can reach refers to one. The originals' C pointers are noted when the libraries
+  are opened (`CaptureStockLoaders`), and a door is swapped **only while it holds
+  its original**: a file reader owns two of the same names and removes its
+  overrides by identity, `SetFilesystemAccess` may have closed one, and a global
+  the host or script replaced is not ours to touch.
 - `AddJsSearcher` appends `JsSearcher` (carrying the host function name as an
   upvalue) to `package.searchers`. `JsSearcher` calls the host function with the
   module name; a returned string is compiled with `luaL_loadbufferx(..., "t")`
@@ -1085,8 +1084,8 @@ state is observable as `ref == LUA_NOREF`, which every consumer checks:
 - `resume()` throws `"coroutine has been released"` (a released `LuaThreadRef`
   carries a null thread pointer, so this check also prevents resuming a freed
   thread).
-- The table-handle methods and all five Proxy traps (get/set/has/ownKeys/
-  getOwnPropertyDescriptor) throw `"table handle has been released"`, as does
+- The table-handle methods and all seven Proxy traps (get/set/has/ownKeys/
+  getOwnPropertyDescriptor/deleteProperty/defineProperty) throw `"table handle has been released"`, as does
   passing a released table reference back into Lua.
 
 ### Design Decisions
@@ -1311,7 +1310,7 @@ The environment is returned as an ordinary `LuaTableHandle`, not a distinct opaq
 
 **Core layer:**
 - `CreateEnvironment(whitelist, inherit)`: Creates a table inside a `RunProtected` frame, seeds it by reading each whitelisted name from `_G` with `lua_gettable` (metamethod-capable) and storing it with `lua_rawset`, optionally attaches a metatable whose `__index` is the globals table, then `luaL_ref`s the result and returns the registry reference. The whole build is in one protected frame: the table and metatable allocations can hit an exhausted `maxMemory` (M5) and a whitelist read can fire a hostile `__index` on `_G` (M4). On any failure the pcall unwinds the half-built table, so nothing needs a `StackGuard` — nothing is committed until `luaL_ref` succeeds.
-- `ExecuteScriptInEnvironment(env_ref, script)`: `luaL_loadbuffer`s the chunk (size-aware, same as `ExecuteScript`), pushes the environment from the registry, and installs it with `lua_setupvalue(L_, -2, 1)`. Then the identical `ProtectedCall` / result-conversion / error-capture tail as `ExecuteScript`, so instruction limits, memory limits, tracebacks, and structured JS-error round-tripping all apply unchanged.
+- `ExecuteScriptInEnvironment(env_ref, script)`: `luaL_loadbuffer`s the chunk (size-aware, same as `ExecuteScript`), pushes the environment from the registry, and installs it with `lua_setupvalue(L_, -2, 1)`. Then the same `CallAndCollect` tail as `ExecuteScript` (`ProtectedCall`, error capture, result conversion), so instruction limits, memory limits, tracebacks, and structured JS-error round-tripping all apply unchanged.
 
 **N-API layer:**
 - `CreateEnvironment`: Validates the options object (`whitelist` must be an array of strings; `inherit` is coerced to boolean), calls the core, and wraps the ref with the existing `CreateTableHandle` — so environments get the table-handle methods, the `_tableRef` round-trip marker, and the finalizer-owned `LuaTableRefData` for free.
@@ -1872,6 +1871,11 @@ is what lets a caller close defensively.
 
 **A failing `__close` still leaves the thread dead**, and the status is updated
 before the error is raised: a failed close still closed everything it reached.
+
+**A coroutine with live frames is refused** (December 2026), as Lua's own
+`coroutine.close` refuses one. `lua_closethread` resets the thread's call stack,
+so closing a coroutine from a host function it had called pulled that function's
+frame out from under it and corrupted memory.
 
 ---
 

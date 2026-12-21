@@ -123,6 +123,13 @@ val Get(const val& object, const val& key);
 val GetIndex(const val& object, uint32_t index);
 bool Has(const val& object, const char* key);
 void Set(const val& object, const std::string& key, const val& value);
+// Native: GetField and SetField. For a field named by a Lua or JS string: the
+// whole key counts, a NUL included, and storing `__proto__` makes an own
+// property instead of changing the prototype.
+val GetField(const val& object, const std::string& key);
+void SetField(const val& object, const std::string& key, const val& value);
+// `Reflect.deleteProperty`.
+bool Delete(const val& object, const char* key);
 // Enumerable string keys including inherited ones — napi_get_property_names.
 val Keys(const val& object);
 val Call(const val& function, const std::vector<val>& args);

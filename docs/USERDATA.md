@@ -112,6 +112,12 @@ lua.execute_script(`
 
 Without `__gc`, the JS-side reference map would grow indefinitely. Every JS object passed into Lua would stay alive forever unless manually released.
 
+The metatable itself is not a script's to touch. `getmetatable(u)` answers
+`"userdata"`, or the class name for a `register_class` instance, because the
+metatable is shared by every object of its kind: a script holding it could run
+`__gc` by hand and detach a live object. (`debug.getmetatable` still returns it,
+as it does for any locked metatable; `'safe'` and `'sandbox'` leave `debug` out.)
+
 ### Property Access from Lua
 
 With `__index` and `__newindex` metamethods, Lua code can read and write properties on JS objects directly, as if they were Lua tables.

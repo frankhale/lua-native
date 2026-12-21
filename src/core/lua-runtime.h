@@ -306,6 +306,8 @@ enum class CoroutineStatus {
 };
 
 struct CoroutineResult {
+  // What the coroutine is *now*, which an `error` does not settle: one refused
+  // before it ran (an argument that would not convert) is still Suspended.
   CoroutineStatus status = CoroutineStatus::Dead;
   std::vector<LuaPtr> values;
   std::optional<std::string> error;
@@ -500,6 +502,9 @@ public:
   /// Closing an already-dead or already-closed coroutine is a no-op that
   /// succeeds — a close is a statement about the end state, so making it
   /// idempotent is what lets a caller close defensively.
+  ///
+  /// Throws std::runtime_error if the coroutine is running, or is waiting on
+  /// one it resumed: it has live frames and is not closed.
   [[nodiscard]] std::optional<std::string> CloseCoroutine(const LuaThreadRef& thread_ref) const;
 
   void SetAwaitDriverMode(bool enabled);
@@ -1053,7 +1058,8 @@ public:
   //     three host bridges, LuaPrint/LuaIoWrite, JsSearcher, the userdata and
   //     class metamethods, MessageHandler, AsyncContinuation, the debug hook;
   //     everything inside a RunProtected thunk; PushLuaValueProtected
-  //     (documented static precondition); the constructor's InitState and
+  //     (documented static precondition); StageArguments and LoadFileProtected
+  //     (their callers open it); the constructor's InitState and
   //     library opening, where the state is fresh and no finalizable object can
   //     exist yet; and the non-allocating reads (lua_rawgeti, lua_next,
   //     lua_sethook, luaL_unref, lua_setupvalue).
@@ -1516,6 +1522,13 @@ private:
   }
 
   void InitState();
+  // Opens the libraries and runs InitState under a pcall; see the definition.
+  struct StateSetup {
+    LuaRuntime* runtime;
+    int library_mask;
+  };
+  void OpenState(int library_mask);
+  static int StateSetupRunner(lua_State* L);
   // Starts a fresh per-execution budget: clears the instruction tally and, when
   // a timeout is configured, sets the wall-clock deadline. Called only by
   // ExecutionScope, at the outermost entry into Lua, so the two limits stay in
@@ -1595,6 +1608,9 @@ private:
   // string.
   static int MessageHandler(lua_State* L);
   int ProtectedCall(int nargs, int nresults) const;
+  // Calls the function and `nargs` arguments on top of the stack, and returns its
+  // results or its error message. Pops all of it either way.
+  [[nodiscard]] ScriptResult CallAndCollect(int nargs) const;
   std::string CaptureError(lua_State* L) const;
   // CaptureError's display-string half, without the side effect of recording
   // the structured value. See the definition.
@@ -1673,6 +1689,38 @@ private:
   static int PushLuaValueProtected(lua_State* L, const LuaPtr& value);
   static int ProtectedPushRunner(lua_State* L);
 
+  // Pushes a call's arguments onto the main state inside a lua_pcall frame.
+  // CallFunction and both resumes stage their arguments at depth 0, with no
+  // pcall anywhere below them, so an argument larger than what `maxMemory` had
+  // left was an unprotected LUA_ERRMEM: the panic handler aborted the process.
+  // A script could arrange that by filling its memory and waiting for the host
+  // to pass it anything. Throws std::runtime_error, having pushed nothing.
+  //
+  // Arguments that cannot allocate are pushed directly, which keeps the pcall
+  // off the common path — and keeps a `call` debug hook from seeing a C frame
+  // the script did not make. The caller holds the ExecutionScope and has
+  // reserved the stack.
+  struct ProtectedStage {
+    const std::vector<LuaPtr>* args;
+    std::exception_ptr error;
+  };
+  void StageArguments(const std::vector<LuaPtr>& args) const;
+  void StageResumeValues(lua_State* thread, const std::vector<LuaPtr>& args) const;
+  static bool PushAllocates(const LuaPtr& value);
+  static int ProtectedStageRunner(lua_State* L);
+
+  // Keeps a coroutine alive while it runs, whatever happens to its ref.
+  [[nodiscard]] bool AnchorThread(const LuaThreadRef& thread_ref) const;
+
+  // luaL_loadfilex under protection; see the definition.
+  struct ProtectedLoadFile {
+    const char* path;
+    const char* mode;
+    int status;
+  };
+  [[nodiscard]] int LoadFileProtected(const std::string& filepath) const;
+  static int ProtectedLoadFileRunner(lua_State* L);
+
   // Reads _G[name] inside a lua_pcall frame — so both an __index metamethod
   // installed via setmetatable(_G, ...) (M4) and the allocation of the key
   // string (M5) surface as a std::runtime_error instead of an unprotected panic
@@ -1709,12 +1757,10 @@ private:
                                                           const std::string& path) const;
   // Shared body of both overrides; a member so it can reach DispatchFileRead.
   static int LoadFromReader(lua_State* L, const LuaRuntime* runtime, const char* path);
+  // Text-only stand-ins for the standard library's four routes to the undumper
+  // (E3). Each loads with mode "t" itself; none can reach the function it
+  // replaces, so neither can a script holding `debug`.
   static int SafeLoad(lua_State* L);
-  // The file half of the E3 guard. `load` alone leaves four doors into the
-  // undumper open — `loadfile`, `dofile`, and `require` through either search
-  // path — because those are stock Lua C functions that pass mode NULL ("bt").
-  // Each wrapper forces "t" the way SafeLoad does; see InstallBytecodeFileGuards
-  // for why they are installed conditionally rather than unconditionally.
   static int SafeLoadFile(lua_State* L);
   static int SafeDoFile(lua_State* L);
   static int SafeLuaSearcher(lua_State* L);
@@ -1735,10 +1781,17 @@ private:
   static int DeniedFileDoor(lua_State* L);
   static int DeniedFileDoorNil(lua_State* L);
   static int DeniedSearcher(lua_State* L);
-  void InstallBytecodeFileGuards() const;
-  static bool IsTextOnlyFileLoader(lua_State* L, int idx);
-  void InstallDofileBytecodeGuard() const;
-  void InstallSearcherBytecodeGuard() const;
+  // The stock functions those replace, noted when the libraries are opened. Null
+  // for one whose library was not loaded.
+  struct StockLoaders {
+    lua_CFunction load = nullptr;
+    lua_CFunction loadfile = nullptr;
+    lua_CFunction dofile = nullptr;
+    lua_CFunction lua_searcher = nullptr;  // package.searchers[2]
+  };
+  StockLoaders stock_loaders_;
+  void CaptureStockLoaders(lua_State* L);
+  void SwapLuaSearcher(bool allow) const;
   // SetFilesystemAccess's three ways of closing a door.
   void DenyFileGlobal(const char* name, bool raises) const;
   void DenyFileField(int table_idx, const char* table, const char* field,
@@ -1746,7 +1799,6 @@ private:
   void DenyFileSearchers(int pkg) const;
   // RegisterClass's copy of the base class's metamethods (C4).
   void InheritClassMetamethods(int mt_idx, const char* parent_mt_name) const;
-  void RemoveBytecodeFileGuards() const;
   static int JsSearcher(lua_State* L);
 };
 

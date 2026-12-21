@@ -19,6 +19,12 @@
  * Represents a Lua table that has a metatable, returned as a JS Proxy object.
  * Property access flows through Lua metamethods (__index, __newindex, etc.).
  * When passed back to Lua, the original metatabled table is restored.
+ *
+ * `delete proxy.key` assigns `nil` to the field, and
+ * `Object.defineProperty(proxy, key, { value })` assigns the value. A Lua field
+ * cannot be an accessor, read-only, non-enumerable or non-configurable, so
+ * asking for one of those is refused with a `TypeError`. Where a table holds
+ * both `1` and `"1"`, `Object.keys` lists the name once.
  */
 export interface LuaTableRef {
   [key: string]: LuaValue;
@@ -190,7 +196,12 @@ export type PcallResult =
  * Result of resuming a coroutine
  */
 export interface CoroutineResult {
-  /** The status after resuming */
+  /**
+   * The status after resuming. An `error` does not always mean `'dead'`: a
+   * resume refused before the coroutine ran — an argument that would not
+   * convert, or did not fit in `maxMemory` — leaves it `'suspended'`, and it can
+   * be resumed again. Resuming one that is already running answers `'running'`.
+   */
   status: 'suspended' | 'running' | 'dead';
   /** Values yielded or returned by the coroutine */
   values: LuaValue[];
@@ -1133,6 +1144,9 @@ export interface LuaContext {
    * thread is dead either way, since a failed close still closed everything it
    * reached before failing.
    *
+   * Throws, and closes nothing, if the coroutine is running — a host function
+   * called from inside it — or is waiting on another coroutine it resumed.
+   *
    * **{@link release} deliberately does not close.** Folding a close into it
    * would make a "free this slot" call run arbitrary Lua — and from there
    * JavaScript — re-entrantly, and give it a way to throw; `release` is called
@@ -1324,6 +1338,11 @@ export interface LuaContext {
    * The first `abort()` of a run wins; later ones in the same run are ignored.
    * Return from the callback after calling it — running more Lua from the same
    * callback would be stopped too.
+   *
+   * **One exception to the `pcall` rule**: with coroutines nested, one that sits
+   * between the main script and the coroutine the request came from can catch
+   * the error and run on until it next yields or returns. Set
+   * `maxInstructions` or `timeout` where a script may try that.
    *
    * Not for asynchronous runs: refused like every synchronous method while one
    * is in flight. {@link cancel} stops those.
@@ -1783,7 +1802,8 @@ export interface LuaContext {
    * The reader returns Lua **source** for a path, or `null`/`undefined` for
    * "no such file", which `loadfile` reports as `nil, message` and `dofile`
    * raises — the shapes the real ones use. (From untyped JS, a boolean return
-   * is also treated as "no such file" rather than coerced to text.) An empty
+   * is also treated as "no such file" rather than coerced to text.) A
+   * `Uint8Array`/`Buffer` is taken as the file's exact bytes. An empty
    * string is a valid empty file. Source is loaded in text-only mode, so a reader cannot hand back
    * bytecode and route around {@link LuaInitOptions.allowBytecode}.
    *
@@ -1802,7 +1822,7 @@ export interface LuaContext {
    * lua.execute_script('return dofile("/lib/util.lua").add(2, 3)');   // 5
    */
   set_file_reader(
-    reader?: ((path: string) => string | null | undefined) | null): void;
+    reader?: ((path: string) => string | Uint8Array | null | undefined) | null): void;
 
   /**
    * Installs a debug hook (`lua_sethook`) that reports execution events to a
@@ -1900,7 +1920,7 @@ export interface LuaContext {
    * coroutine you get the coroutine's frames, ending at its body function —
    * not the frames of whoever resumed it. Outside execution it is `[]`.
    *
-   * @param options `maxLevels` caps how deep to walk (default 200)
+   * @param options `maxLevels` caps how deep to walk (default 200; `Infinity` for all)
    * @example
    * lua.set_hook((event, line) => {
    *   if (line === breakpoint) {
@@ -2481,7 +2501,7 @@ export interface LuaInitOptions {
    * | JS → Lua | `null`/`undefined` as an **object value** (a nil removes the key rather than storing one) |
    * | Lua → JS | a table key that is neither string nor number (dropped — JS cannot key an object by boolean, table or function) |
    * | Lua → JS | a string key and a number key with the same text (`"1"` and `1` collapse to one property, and *which* value survives depends on table order) |
-   * | Lua → JS | a table key whose **bytes** are not valid UTF-8, or contain a NUL — each bad byte becomes U+FFFD and a NUL truncates the name, so two distinct Lua keys can collapse into one JS property |
+   * | Lua → JS | a table key whose **bytes** are not valid UTF-8 — each bad byte becomes U+FFFD, so two distinct Lua keys can collapse into one JS property |
    *
    * Everything else is untouched. The two §5 entries that were already loud — a
    * circular reference and nesting past 100 levels — still throw their own
@@ -2590,7 +2610,12 @@ export interface LuaInitOptions {
    *
    * Text loading is unaffected: `require`, `dofile` and `loadfile` keep working
    * normally, including their error contracts (`loadfile` returns `nil, msg`;
-   * `dofile` raises), and a `dofile` the script replaced is left alone.
+   * `dofile` raises), and a `dofile` the script replaced is left alone. The
+   * `debug` library cannot recover the originals. (It is still not a library to
+   * give untrusted code: it can break Lua's own internals in other ways.)
+   *
+   * Anything but a boolean is rejected with a `TypeError`; `undefined` and `null`
+   * mean the default.
    *
    * @example
    * const lua = new lua_native.init({}, { libraries: 'safe', allowBytecode: false });

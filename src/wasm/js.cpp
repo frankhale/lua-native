@@ -53,12 +53,10 @@ std::string CopyOut(const val& bytes) {
   return out;
 }
 
-// A std::string naming a property stops at its first NUL. That is not a choice
-// made here: the native binding names a property through
-// `napi_get/set_named_property`, which take a C string, so a Lua key "a\0b"
-// has always addressed the JS property "a" — a documented loss (LIMITATIONS
-// §5) that `strictConversion` refuses and the suite pins. Keeping the whole
-// key would be a different API.
+// A std::string naming a property stops at its first NUL, as it does natively
+// through `napi_get/set_named_property`, which take a C string. For the names
+// this binding writes itself, where the difference cannot arise; a key out of a
+// script or a caller's object goes through GetField and SetField.
 std::string PropertyName(const std::string& key) {
   return key.substr(0, key.find('\0'));
 }
@@ -148,6 +146,16 @@ bool Has(const val& object, const char* key) {
 
 void Set(const val& object, const std::string& key, const val& value) {
   Guard(Host().call<val>("set", object, String(PropertyName(key)), value));
+}
+
+val GetField(const val& object, const std::string& key) { return Get(object, String(key)); }
+
+void SetField(const val& object, const std::string& key, const val& value) {
+  Guard(Host().call<val>("setField", object, String(key), value));
+}
+
+bool Delete(const val& object, const char* key) {
+  return Guard(Host().call<val>("deleteProperty", object, val(key))).as<bool>();
 }
 
 val Keys(const val& object) { return Guard(Host().call<val>("keys", object)); }

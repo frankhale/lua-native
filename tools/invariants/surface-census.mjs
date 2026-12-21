@@ -524,6 +524,13 @@ export const FRAME_LEDGER = {
     + 'lambda body can call, and an over-approximation with a stated reason is '
     + 'worth more than a tighter scan nobody can check. `userdata_gc_callback_` '
     + 'is the same shape but its frame (`UserdataGC`) is covered anyway.',
+  StateSetupRunner:
+    'Runs the constructor\'s `luaL_openselectedlibs` and `InitState` under a '
+    + 'pcall. The predicate reaches it because InitState calls '
+    + 'InstallExecutionHook, which reads `debug_hook_` — but only to compute a '
+    + 'hook mask, and the member is still null: no handler can be installed on a '
+    + 'runtime whose constructor has not returned. So no user code can run, or '
+    + 'throw, inside this frame.',
 };
 
 // ---------------------------------------------------------------------------
