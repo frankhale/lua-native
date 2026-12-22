@@ -128,6 +128,14 @@ load(string.dump(f))                   -> nil      (bytecode off by default)
 > caller that uses `require` under it. `'safe'` keeps its documented meaning
 > (all but `io`/`os`/`debug`) and its documented caveat.
 
+**Two things outlast `maxInstructions` and `timeout`, even here.** Lua checks
+them between instructions and not inside a C function, so one long library call
+(a `string.find` whose pattern backtracks heavily) runs to its end. And it runs
+`__gc` finalizers with hooks switched off, so one that never returns cannot be
+stopped. Everything else a script can do to dodge a limit, `pcall` included, is
+stopped (December 2026). Where the author may be hostile and a hang is not
+acceptable, run the script in a separate process that you can kill.
+
 Omitting `libraries` entirely gives a **bare state** with no standard library at
 all, which is sealed by construction and is the right choice when the script
 needs nothing but arithmetic. An explicit array still works too, if you want a

@@ -303,6 +303,7 @@ export const KEY_LEDGER = {
   native: {
     Array: 'a global, for `Array.from`', Map: 'a global, for `tableAs: "map"`',
     Object: 'a global, for `Object.defineProperty`', Proxy: 'a global', Symbol: 'a global',
+    Reflect: 'a global, for `Reflect.set`; the shell has its own',
     asyncIterator: '`Symbol.asyncIterator`', iterator: '`Symbol.iterator`',
     defineProperty: '`Object.defineProperty`', from: '`Array.from`',
     init: 'the module export, read back to brand a context',

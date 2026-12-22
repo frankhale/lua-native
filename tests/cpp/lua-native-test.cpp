@@ -5392,6 +5392,90 @@ TEST(LuaRuntimeBytecode, GuardLeavesADeniedFileDoorClosed) {
   EXPECT_TRUE(std::get<bool>(std::get<std::vector<LuaPtr>>(r)[0]->value));
 }
 
+// An error a script catches is spent once; carrying on ends the run.
+TEST(LuaRuntimeLimits, CatchingTheErrorDoesNotOutrunTheLimit) {
+  for (const char* script : {
+           "while true do pcall(function() while true do end end) end",
+           "while true do xpcall(function() while true do end end, function() while true do end end) end",
+           "local function f() while true do coroutine.resume(coroutine.create(f)) end end f()",
+       }) {
+    LuaRuntime rt = MakeTimedRuntime(0, 20000);
+    const auto stopped = rt.ExecuteScript(script);
+    ASSERT_TRUE(std::holds_alternative<std::string>(stopped)) << script;
+    EXPECT_NE(std::get<std::string>(stopped).find("instruction limit exceeded"), std::string::npos)
+        << std::get<std::string>(stopped);
+    const auto after = rt.ExecuteScript("return pcall(function() return 1 end)");
+    EXPECT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(after));
+  }
+}
+
+namespace {
+// Counts its live instances, so a test can see one that was never destroyed.
+class CountedError : public std::exception {
+ public:
+  explicit CountedError(std::string text) : text_(std::move(text)) { ++live; }
+  CountedError(const CountedError& other) : std::exception(other), text_(other.text_) { ++live; }
+  CountedError& operator=(const CountedError&) = delete;
+  ~CountedError() override { --live; }
+  [[nodiscard]] const char* what() const noexcept override { return text_.c_str(); }
+  static int live;
+
+ private:
+  std::string text_;
+};
+int CountedError::live = 0;
+}  // namespace
+
+// A host error too long for what `maxMemory` has left is still destroyed: the
+// out-of-memory error used to longjmp out of the catch block holding it.
+TEST(LuaRuntimeMemory, HostErrorsAreFreedWhenTheirTextDoesNotFit) {
+  RuntimeConfig config;
+  config.libraries = LuaRuntime::AllLibraries();
+  config.max_memory = 200000;
+  LuaRuntime rt(config);
+  const auto fail = []() { throw CountedError(std::string(400000, 'E')); };
+  rt.StoreHostFunction("fail", [&](const std::vector<LuaPtr>&) -> LuaPtr { fail(); return nullptr; });
+  rt.RegisterFunction("host", [&](const std::vector<LuaPtr>&) -> LuaPtr { fail(); return nullptr; });
+  rt.SetPropertyHandlers(
+      [&](int, const std::string&) -> LuaPtr { fail(); return nullptr; },
+      [&](int, const std::string&, const LuaPtr&) { fail(); });
+  rt.SetFileReader([&](const std::string&) -> std::optional<std::string> { fail(); return std::nullopt; });
+  rt.SetInputHandler([&](const LuaPtr&) -> std::optional<std::string> { fail(); return std::nullopt; });
+  rt.CreateProxyUserdataGlobal("ud", 1);
+  rt.AddJsSearcher("fail");
+  for (const char* door : {"host()", "local x = ud.p", "ud.p = 1", "dofile('x')", "require('x')", "io.read()"}) {
+    const auto r = rt.ExecuteScript(std::string("return select(2, pcall(function() ") + door + " end))");
+    ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(r)) << door << ": " << std::get<std::string>(r);
+    EXPECT_NE(std::get<std::string>(std::get<std::vector<LuaPtr>>(r)[0]->value).find("not enough memory"),
+              std::string::npos) << door;
+    EXPECT_EQ(CountedError::live, 0) << door;
+  }
+}
+
+// lua_dump allocates, and was called with no protected frame below it.
+TEST(LuaRuntimeMemory, CompileReportsRunningOutWhileSerializing) {
+  std::string source;
+  for (int i = 0; i < 60; ++i) {
+    source += "local v" + std::to_string(i) + " = 'a string constant, number " + std::to_string(i) + "'\n";
+  }
+  int refused = 0;
+  int compiled = 0;
+  for (size_t limit = 18000; limit < 60000; limit += 100) {
+    RuntimeConfig config;
+    config.libraries = LuaRuntime::AllLibraries();
+    config.max_memory = limit;
+    try {
+      const LuaRuntime rt(config);
+      const auto r = rt.CompileScript(source, false, "chunk");
+      (std::holds_alternative<std::string>(r) ? refused : compiled)++;
+    } catch (const std::exception&) {
+      // Too small for the libraries themselves.
+    }
+  }
+  EXPECT_GT(refused, 0);
+  EXPECT_GT(compiled, 0);
+}
+
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

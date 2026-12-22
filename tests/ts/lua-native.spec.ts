@@ -14557,4 +14557,230 @@ describe('lua-native Node adapter', () => {
       }
     });
   });
+
+  describe('wrong answers found by the second December 2026 pass', () => {
+    const ALL = { libraries: 'all' as const };
+    const make = (options: any = ALL, callbacks: any = {}): any => new lua_native.init(callbacks, options);
+
+    describe('a script cannot outrun its limits by catching the error', () => {
+      const ESCAPES: Record<string, string> = {
+        'pcall in a loop': 'while true do pcall(function() while true do end end) end',
+        'recursion through pcall': 'local function f() while true do pcall(f) end end f()',
+        'a pcall of a library function': 'while true do pcall(string.rep) end',
+        'xpcall with a handler that loops': 'while true do xpcall(function() while true do end end, function() while true do end end) end',
+        'an ordinary error under a handler that loops':
+          'local function f() while true do xpcall(function() error("x") end, function() while true do end end) end end f()',
+        'a close handler that loops':
+          'while true do local t <close> = setmetatable({}, { __close = function() while true do end end }) error() end',
+        'a new coroutine per attempt':
+          'while true do coroutine.resume(coroutine.create(function() while true do end end)) end',
+        'coroutines nested in coroutines': 'local function f() while true do coroutine.resume(coroutine.create(f)) end end f()',
+        'coroutines nested through wrap and pcall':
+          'local function f() while true do pcall(coroutine.wrap, f) pcall(function() coroutine.wrap(f)() end) end end f()',
+        'coroutines too short to reach the hook':
+          'local function f(d) if d < 100 then for i = 1, 50 do coroutine.wrap(f)(d + 1) end end end f(1)',
+        'a looping handler under a deep stack':
+          'local function deep(n) if n == 0 then while true do end end return 1 + deep(n - 1) end ' +
+          'while true do xpcall(deep, function() while true do end end, 15000) end',
+      };
+      for (const [name, script] of Object.entries(ESCAPES)) {
+        it(`maxInstructions: ${name}`, () => {
+          const lua = make({ ...ALL, maxInstructions: 50_000 });
+          expect(() => lua.execute_script(script)).toThrow(/instruction limit exceeded/);
+          expect(lua.execute_script('return 1 + 1')).toBe(2);
+        });
+        it(`timeout: ${name}`, () => {
+          const lua = make({ ...ALL, timeout: 20 });
+          expect(() => lua.execute_script(script)).toThrow(/execution timeout/);
+          expect(lua.execute_script('return 1 + 1')).toBe(2);
+        });
+      }
+
+      it('the error can still be caught once, and answered with', () => {
+        const lua = make({ ...ALL, maxInstructions: 50_000 });
+        const [ok, message, after] = lua.execute_script(
+          'local ok, message = pcall(function() while true do end end) return ok, message, 6 * 7');
+        expect(ok).toBe(false);
+        expect(message).toMatch(/instruction limit exceeded/);
+        expect(after).toBe(42);
+      });
+
+      it('debug.traceback still works as the handler', () => {
+        const lua = make({ ...ALL, maxInstructions: 50_000 });
+        const [ok, message] = lua.execute_script(
+          'return xpcall(function() while true do end end, debug.traceback)');
+        expect(ok).toBe(false);
+        expect(message).toMatch(/instruction limit exceeded\nstack traceback:/);
+      });
+
+      it('through call, a coroutine and an async run', async () => {
+        const lua = make({ ...ALL, maxInstructions: 50_000 });
+        lua.execute_script('function spin() while true do pcall(function() while true do end end) end end');
+        expect(() => lua.call('spin')).toThrow(/instruction limit exceeded/);
+        const result = lua.resume(lua.create_coroutine(lua.get_global('spin')));
+        expect(result.status).toBe('dead');
+        expect(result.error).toMatch(/instruction limit exceeded/);
+        await expect(lua.execute_async('spin()')).rejects.toThrow(/instruction limit exceeded/);
+        await expect(lua.execute_script_async('spin()')).rejects.toThrow(/instruction limit exceeded/);
+        expect(lua.execute_script('return 1 + 1')).toBe(2);
+      });
+
+      it('a coroutine that yields while being stopped is charged normally later', () => {
+        const lua = make({ ...ALL, maxInstructions: 50_000 });
+        lua.execute_script(`co = coroutine.create(function()
+          pcall(function()
+            local t <close> = setmetatable({}, { __close = coroutine.yield })
+            while true do pcall(function() while true do end end) end
+          end)
+          local n = 0
+          for i = 1, 2000 do n = n + i end
+          return n
+        end)`);
+        expect(() => lua.execute_script('coroutine.resume(co) while true do end')).toThrow(/instruction limit exceeded/);
+        expect(lua.execute_script('return coroutine.status(co)')).toBe('suspended');
+        expect(lua.execute_script('return select(2, coroutine.resume(co))')).toBe(2001000);
+      });
+
+      it('a host function that catches the error of Lua it ran', () => {
+        const lua = make({ ...ALL, maxInstructions: 50_000 }, {
+          run: () => { try { lua.execute_script('while true do pcall(function() while true do end end) end'); } catch { /* ignored */ } },
+        });
+        expect(() => lua.execute_script('while true do pcall(run) end')).toThrow(/instruction limit exceeded/);
+      });
+
+      it('abort() reaches past nested coroutines when a limit is set', () => {
+        const lua = make({ ...ALL, timeout: 5000 }, { stop: () => lua.abort('stopped') });
+        const start = Date.now();
+        expect(() => lua.execute_script(`
+          local inner = coroutine.wrap(function() stop() end)
+          coroutine.wrap(function() pcall(inner) while true do pcall(function() while true do end end) end end)()
+        `)).toThrow(/^stopped$/);
+        expect(Date.now() - start).toBeLessThan(2000);
+      });
+    });
+
+    it('compile() reports running out of memory, at every distance from the limit', () => {
+      const source = Array.from({ length: 60 }, (_, i) => `local v${i} = "a string constant number ${i}"`).join('\n');
+      let refused = 0;
+      let compiled = 0;
+      for (let maxMemory = 22_000; maxMemory < 46_000; maxMemory += 100) {
+        const lua = make({ libraries: 'all', maxMemory });
+        try {
+          lua.compile(source);
+          ++compiled;
+        } catch (e: any) {
+          expect(e.message).toMatch(/not enough memory|out of memory/);
+          ++refused;
+        }
+      }
+      expect(refused).toBeGreaterThan(0);
+      expect(compiled).toBeGreaterThan(0);
+    });
+
+    it('a float key with an integer value names the integer property', () => {
+      const lua = make();
+      const list: any = ['a', 'b', 'c'];
+      lua.set_userdata('u', list, { readable: true, writable: true });
+      expect(lua.execute_script('u[2/2] = "B" return u[2], u[4/2], u[-0.0], u[1]')).toEqual(['c', 'c', 'a', 'B']);
+      expect(Object.keys(list)).toEqual(['0', '1', '2']);
+      const other: any = { '1000000000000000': 'big', '0.5': 'half' };
+      lua.set_userdata('o', other, { readable: true });
+      expect(lua.execute_script('return o[1e15], o[0.5], o[1.5]')).toEqual(['big', 'half', null]);
+      lua.register_class('Row', { construct: () => ({ 2: 'two' }), readable: true });
+      expect(lua.execute_script('return Row.new()[4/2]')).toBe('two');
+    });
+
+    it('a table Proxy refuses to be frozen and keeps working', () => {
+      const proxy: any = make().execute_script('return setmetatable({ a = 1 }, {})');
+      for (const close of [Object.freeze, Object.seal, Object.preventExtensions]) {
+        expect(() => close(proxy)).toThrow(/preventExtensions/);
+      }
+      expect(Reflect.preventExtensions(proxy)).toBe(false);
+      expect(Object.keys(proxy)).toEqual(['a']);
+      proxy.b = 2;
+      expect(Object.keys(proxy).sort()).toEqual(['a', 'b']);
+    });
+
+    it('a shared table stores __proto__ and names with a NUL as fields', () => {
+      const backing: any = { a: 1 };
+      const shared: any = lua_native.createSharedTable(backing);
+      const lua = make({ ...ALL, shared: { s: shared } });
+      shared.set('__proto__', { admin: true });
+      shared.set('a\0b', 2);
+      expect(Object.getPrototypeOf(backing)).toBe(Object.prototype);
+      expect(shared.get('admin')).toBeUndefined();
+      expect(shared.get('__proto__')).toEqual({ admin: true });
+      expect(lua.execute_script('return s.a, s["a\\0b"], s.admin, s.__proto__.admin')).toEqual([1, 2, null, true]);
+    });
+
+    it('a method or static named with a NUL is not cut short', () => {
+      const lua = make();
+      lua.set_userdata('u', {}, { readable: true, methods: { m: () => 1, 'm\0x': () => 2 } });
+      expect(lua.execute_script('return u:m(), u["m\\0x"](u), u["m\\0y"]')).toEqual([1, 2, null]);
+      lua.register_class('P', {
+        construct: () => ({}),
+        methods: { m: () => 1, 'm\0x': () => 2 },
+        statics: { s: 1, 's\0x': 2 },
+      });
+      expect(lua.execute_script('local p = P.new() return p:m(), p["m\\0x"](p), P.s, P["s\\0x"]')).toEqual([1, 2, 1, 2]);
+    });
+
+    it('a module or class name with a NUL is refused', () => {
+      const lua = make();
+      lua.register_module('real', { v: 1 });
+      expect(() => lua.register_module('real\0x', { v: 2 })).toThrow(/module name cannot contain a NUL/);
+      expect(lua.execute_script('return require("real").v')).toBe(1);
+      lua.register_class('Point', { construct: () => ({}), methods: { m: () => 'point' } });
+      expect(() => lua.register_class('Point\0x', { construct: () => ({}) })).toThrow(/class name cannot contain a NUL/);
+      expect(lua.execute_script('return Point.new():m()')).toBe('point');
+    });
+
+    it('a file reader may serve a shebang line or a byte order mark', () => {
+      const lua = make();
+      const files: Record<string, string | Uint8Array> = {
+        shebang: '#!/usr/bin/lua\nreturn 3',
+        bom: '\uFEFFreturn 4',
+        both: '\uFEFF#!/usr/bin/lua\nreturn 5',
+        bytes: new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode('return 6')]),
+        only: '#!/usr/bin/lua',
+        broken: '#!/usr/bin/lua\nlocal x = = 1',
+        binary: '#!/usr/bin/lua\n\x1bLua',
+      };
+      lua.set_file_reader((path: string) => files[path] ?? null);
+      expect(['shebang', 'bom', 'both', 'bytes'].map((f) => lua.execute_script(`return dofile("${f}")`))).toEqual([3, 4, 5, 6]);
+      expect(lua.execute_script('return type(loadfile("only"))')).toBe('function');
+      expect(lua.execute_script('return select(2, loadfile("broken"))')).toMatch(/^broken:2:/);
+      expect(lua.execute_script('return select(2, loadfile("binary"))')).toMatch(/attempt to load a binary chunk/);
+    });
+
+    it('a DataView is bytes at every door that takes them', () => {
+      const lua = make();
+      const view = new DataView(new Uint8Array([1, 65, 0, 66, 9]).buffer, 1, 3);
+      lua.set_global('d', view);
+      expect(lua.execute_script('return d == "A\\0B"')).toBe(true);
+      lua.set_global('e', new DataView(new ArrayBuffer(4), 4));
+      expect(lua.execute_script('return e')).toBe('');
+      lua.set_read_handler(() => view);
+      expect(lua.execute_script('return io.read() == "A\\0B"')).toBe(true);
+      const code: Uint8Array = lua.compile('return 7');
+      expect(lua.load_bytecode(new DataView(code.buffer, code.byteOffset, code.byteLength))).toBe(7);
+    });
+
+    it('a write the host object refuses raises an error', () => {
+      const lua = make();
+      const frozen = Object.freeze({ a: 1 });
+      const partly: any = Object.defineProperties({ free: 1 }, {
+        fixed: { value: 1, enumerable: true },
+        computed: { get: () => 5, enumerable: true },
+      });
+      lua.set_userdata('frozen', frozen, { readable: true, writable: true });
+      lua.set_userdata('partly', partly, { readable: true, writable: true });
+      for (const [write, name] of [['frozen.a = 2', 'a'], ['frozen.b = 2', 'b'], ['frozen.__proto__ = {}', '__proto__'],
+        ['partly.fixed = 2', 'fixed'], ['partly.computed = 2', 'computed']]) {
+        expect(() => lua.execute_script(write), write).toThrow(new RegExp(`Error writing property '${name}': the object refused it`));
+      }
+      lua.execute_script('partly.free = 2');
+      expect([partly.free, partly.fixed, partly.computed, frozen.a]).toEqual([2, 1, 5, 1]);
+    });
+  });
 });

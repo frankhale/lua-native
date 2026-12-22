@@ -531,6 +531,16 @@ export const FRAME_LEDGER = {
     + 'hook mask, and the member is still null: no handler can be installed on a '
     + 'runtime whose constructor has not returned. So no user code can run, or '
     + 'throw, inside this frame.',
+  LuaCoroutineCreate:
+    'Checks the limits, then runs the library\'s own `coroutine.create`. The '
+    + 'predicate reaches it as it does StateSetupRunner: EnforceLimits calls '
+    + 'InstallExecutionHook, which reads `debug_hook_` to compute a mask and '
+    + 'never calls it. An abort\'s error value may be pushed here, and '
+    + 'PushAbortError contains any C++ throw from that. No user JS runs in it. '
+    + 'That its answers match the stock function is what the oracle\'s coroutine '
+    + 'cases compare.',
+  LuaCoroutineWrap:
+    'As LuaCoroutineCreate, for `coroutine.wrap`.',
 };
 
 // ---------------------------------------------------------------------------

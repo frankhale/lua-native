@@ -111,9 +111,15 @@ bool IsInstanceOfGlobal(const Napi::Value& value, const char* ctor_name) {
   return result;
 }
 
-// Copies the raw bytes of a Buffer/TypedArray/ArrayBuffer into a std::string
+// Copies the raw bytes of a Buffer/TypedArray/DataView/ArrayBuffer into a std::string
 // (binary-safe). Guards zero-length views to avoid constructing from nullptr.
 std::string BinaryBytesToString(const Napi::Value& value) {
+  // First: `IsBuffer()` is true of a DataView, which then cannot be read as one.
+  if (value.IsDataView()) {
+    const auto view = value.As<Napi::DataView>();
+    const size_t len = view.ByteLength();
+    return len ? std::string(static_cast<const char*>(view.Data()), len) : std::string();
+  }
   if (value.IsBuffer()) {
     const auto buf = value.As<Napi::Buffer<char>>();
     return buf.Length() ? std::string(buf.Data(), buf.Length()) : std::string();
@@ -222,24 +228,44 @@ Napi::Value GetField(const Napi::Object& object, const std::string& key) {
   return object.Get(Napi::String::New(object.Env(), key));
 }
 
+// Defines `key` as an ordinary own property, whatever it is called. False if the
+// object refused it.
+bool DefineField(const Napi::Object& object, const std::string& key, const Napi::Value& value) {
+  const Napi::Env env = object.Env();
+  napi_property_descriptor field{};
+  field.name = Napi::String::New(env, key);
+  field.value = value;
+  field.attributes = static_cast<napi_property_attributes>(
+      napi_writable | napi_enumerable | napi_configurable);
+  const napi_status status = napi_define_properties(env, object, 1, &field);
+  if (status == napi_ok) return true;
+  if (env.IsExceptionPending()) throw Napi::Error::New(env);  // a Proxy's trap
+  return false;
+}
+
 // Stores a field that Lua named. Two names need care: one with a NUL (see
 // GetField), and `__proto__`, which an ordinary assignment turns into a change
 // of prototype — a script could give the object it returned any inherited
 // property it liked. Defined instead, it is an own property like the rest.
 void SetField(const Napi::Object& object, const std::string& key, const Napi::Value& value) {
   if (key == "__proto__") {
-    const Napi::Env env = object.Env();
-    napi_property_descriptor field{};
-    field.name = Napi::String::New(env, key);
-    field.value = value;
-    field.attributes = static_cast<napi_property_attributes>(
-        napi_writable | napi_enumerable | napi_configurable);
-    if (napi_define_properties(env, object, 1, &field) != napi_ok) throw Napi::Error::New(env);
+    (void)DefineField(object, key, value);
   } else if (key.find('\0') != std::string::npos) {
     (void)object.Set(Napi::String::New(object.Env(), key), value);
   } else {
     (void)object.Set(key, value);  // the common case, and the fast one
   }
+}
+
+// SetField on an object the caller owns, which may refuse: it is frozen, the
+// property is read-only, or has a getter and no setter. N-API's own set does
+// not report that, so the write goes through `Reflect.set`, which does.
+bool TrySetField(const Napi::Object& object, const std::string& key, const Napi::Value& value) {
+  if (key == "__proto__") return DefineField(object, key, value);
+  const Napi::Env env = object.Env();
+  const auto* data = env.GetInstanceData<AddonData>();
+  return data->reflect_set.Value()
+      .Call({object, Napi::String::New(env, key), value}).ToBoolean().Value();
 }
 
 // --- Proxy trap functions for LuaTableRef ---
@@ -434,6 +460,14 @@ Napi::Value TableRefGetOwnPropertyDescriptorTrap(const Napi::CallbackInfo& info)
     Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
   }
   return env.Undefined();
+}
+
+// A Lua table cannot be frozen, so `Object.freeze`, `seal` and
+// `preventExtensions` are refused. Without the trap they closed the Proxy's own
+// target, and from then on every key listing broke the rule that a closed
+// target's keys are all there are.
+Napi::Value TableRefPreventExtensionsTrap(const Napi::CallbackInfo& info) {
+  return Napi::Boolean::New(info.Env(), false);
 }
 
 // `delete proxy.key` is Lua's own way of removing a field, `t[key] = nil`, so a
@@ -1253,7 +1287,7 @@ Napi::Value SharedTable::Set(const Napi::CallbackInfo& info) {
       .ThrowAsJavaScriptException();
     return env.Undefined();
   }
-  (void)value_.Value().Set(info[0].As<Napi::String>(), info[1]);
+  SetField(value_.Value(), info[0].As<Napi::String>().Utf8Value(), info[1]);
   Propagate(env);  // a failed push throws after every other context is updated
   return env.Undefined();
 }
@@ -1653,7 +1687,7 @@ void LuaContext::SubscribeSharedTables(const Napi::Object& self, const Napi::Obj
   const Napi::Array names = shared_obj.GetPropertyNames();
   for (uint32_t i = 0; i < names.Length(); ++i) {
     const std::string name = names.Get(i).As<Napi::String>().Utf8Value();
-    const Napi::Value entry = shared_obj.Get(name);
+    const Napi::Value entry = GetField(shared_obj, name);
     SharedTable* table = AsSharedTable(env_, entry);
     if (!table) {
       Napi::TypeError::New(env_,
@@ -1835,10 +1869,14 @@ void LuaContext::WriteUserdataProperty(const int ref_id, const std::string& key,
   // argument beside it, the order would be unspecified (CR-13's "verified and
   // rejected", CR-14 F5).
   const Napi::Object self = it->second.object.Value();
+  bool stored = false;
   try {
-    SetField(self, key, CoreToNapi(*value));
+    stored = TrySetField(self, key, CoreToNapi(*value));
   } catch (const Napi::Error& e) {
     throw Napi::Error::New(env_, JsThrowMessage(e));  // see the getter (CR-18 F2)
+  }
+  if (!stored) {
+    throw std::runtime_error("the object refused it (frozen, or a read-only property)");
   }
 }
 
@@ -2139,7 +2177,7 @@ void ReadUserdataOptions(const Napi::Object& options, bool& readable, bool& writ
   const Napi::Array method_keys = methods_obj.GetPropertyNames();
   for (uint32_t i = 0; i < method_keys.Length(); i++) {
     std::string method_name = method_keys.Get(i).As<Napi::String>().Utf8Value();
-    const Napi::Value method_val = methods_obj.Get(method_name);
+    const Napi::Value method_val = GetField(methods_obj, method_name);
     if (method_val.IsFunction()) {
       method_funcs.emplace_back(method_name, method_val.As<Napi::Function>());
     }
@@ -2332,7 +2370,7 @@ bool ReadClassMetamethods(const Napi::Env env, const Napi::Object& def,
           .ThrowAsJavaScriptException();
         return false;
       }
-      const Napi::Value val = mms.Get(key);
+      const Napi::Value val = GetField(mms, key);
       if (val.IsFunction()) {
         mm_snapshot.emplace_back(std::move(key), val.As<Napi::Function>());
       }
@@ -2361,7 +2399,7 @@ bool ReadClassStatics(const Napi::Env env, const Napi::Object& def,
           .ThrowAsJavaScriptException();
         return false;
       }
-      Napi::Value val = statics.Get(key);
+      Napi::Value val = GetField(statics, key);
       if (val.IsFunction()) {
         static_fn_snapshot.emplace_back(std::move(key), val.As<Napi::Function>());
       } else {
@@ -2382,7 +2420,7 @@ bool ReadClassProperties(const Napi::Env env, const Napi::Object& def,
     const Napi::Array keys = props.GetPropertyNames();
     for (uint32_t i = 0; i < keys.Length(); ++i) {
       std::string key = keys.Get(i).As<Napi::String>().Utf8Value();
-      const Napi::Value entry_val = props.Get(key);
+      const Napi::Value entry_val = GetField(props, key);
       if (!entry_val.IsObject() || entry_val.IsFunction()) {
         Napi::TypeError::New(env,
           "register_class(): property '" + key + "' must be an object with "
@@ -2423,7 +2461,7 @@ void ReadClassMethods(const Napi::Object& def, const uint64_t class_id,
   const Napi::Array keys = methods.GetPropertyNames();
   for (uint32_t i = 0; i < keys.Length(); ++i) {
     const std::string name = keys.Get(i).As<Napi::String>().Utf8Value();
-    const Napi::Value val = methods.Get(name);
+    const Napi::Value val = GetField(methods, name);
     if (val.IsFunction()) {
       std::string func_name = "__class_method_" + std::to_string(class_id) + "_" + name;
       deferred_fns.emplace_back(func_name, val.As<Napi::Function>());
@@ -3000,8 +3038,17 @@ Napi::Value LuaContext::LoadBytecode(const Napi::CallbackInfo& info) {
     return env_.Undefined();
   }
 
-  const auto buffer = info[0].As<Napi::Buffer<uint8_t>>();
-  const std::vector<uint8_t> bytecode(buffer.Data(), buffer.Data() + buffer.Length());
+  // A DataView passes the check above but cannot be read as a Buffer (see
+  // BinaryBytesToString). Copied once either way: this door exists to be fast.
+  std::vector<uint8_t> bytecode;
+  if (info[0].IsDataView()) {
+    const auto view = info[0].As<Napi::DataView>();
+    const auto* const data = static_cast<const uint8_t*>(view.Data());
+    bytecode.assign(data, data + view.ByteLength());
+  } else {
+    const auto buffer = info[0].As<Napi::Buffer<uint8_t>>();
+    bytecode.assign(buffer.Data(), buffer.Data() + buffer.Length());
+  }
 
   std::string chunk_name = "bytecode";
   if (info.Length() >= 2 && info[1].IsString()) {
@@ -6058,11 +6105,13 @@ Napi::Value CreateSharedTable(const Napi::CallbackInfo& info) {
 Napi::Object InitModule(const Napi::Env env, const Napi::Object exports) {
   const auto result = LuaContext::Init(env, exports);
   const Napi::Function shared_ctor = SharedTable::DefineSharedTable(env);
-  // Both constructors are kept alive here for the life of the addon instance;
+  // The constructors are kept alive here for the life of the addon instance;
   // the SharedTable one is also what AsSharedTable checks against.
   env.SetInstanceData(new AddonData{
     Napi::Persistent(exports.Get("init").As<Napi::Function>()),
-    Napi::Persistent(shared_ctor)
+    Napi::Persistent(shared_ctor),
+    Napi::Persistent(
+      env.Global().Get("Reflect").As<Napi::Object>().Get("set").As<Napi::Function>())
   });
   (void)result.Set("createSharedTable",
     Napi::Function::New(env, CreateSharedTable, "createSharedTable"));
@@ -6863,6 +6912,7 @@ Napi::Value LuaContext::TableRefToNapi(const lua_core::LuaTableRef& v) {
   add_trap("getOwnPropertyDescriptor", TableRefGetOwnPropertyDescriptorTrap);
   add_trap("deleteProperty", TableRefDeletePropertyTrap);
   add_trap("defineProperty", TableRefDefinePropertyTrap);
+  add_trap("preventExtensions", TableRefPreventExtensionsTrap);
 
   // Create Proxy
   const auto proxy_ctor = env_.Global().Get("Proxy").As<Napi::Function>();

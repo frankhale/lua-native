@@ -180,6 +180,11 @@ lua.execute_script(`
 `);
 ```
 
+A `writable` userdata whose object refuses a write (it is frozen, or that one
+property is read-only) raises an error in the script too, naming the property.
+A number used as a key names the same property however Lua holds it: `u[2]` and
+`u[4/2]` are both `"2"`.
+
 ## Use Cases for lua-native
 
 ### Scripting Engine for Applications

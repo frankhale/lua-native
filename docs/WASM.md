@@ -356,6 +356,3 @@ link flags. Update this section with the date and the versions when you do.
   can tell. The choices are to accept that, as this paragraph now documents
   it, or to refuse every context after any such event and give the caller a
   way to start a fresh module instance, which is new API.
-- **`DataView`.** Refused as a value, as bytecode and as a read handler's
-  result on both targets, with "Invalid argument" natively. Whether that is
-  intended is undecided; the two targets agree, so it is not a difference.

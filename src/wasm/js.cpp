@@ -150,8 +150,8 @@ void Set(const val& object, const std::string& key, const val& value) {
 
 val GetField(const val& object, const std::string& key) { return Get(object, String(key)); }
 
-void SetField(const val& object, const std::string& key, const val& value) {
-  Guard(Host().call<val>("setField", object, String(key), value));
+bool SetField(const val& object, const std::string& key, const val& value) {
+  return Guard(Host().call<val>("setField", object, String(key), value)).as<bool>();
 }
 
 bool Delete(const val& object, const char* key) {

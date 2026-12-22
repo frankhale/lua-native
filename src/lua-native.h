@@ -497,6 +497,7 @@ private:
 struct AddonData {
   Napi::FunctionReference context_constructor;
   Napi::FunctionReference shared_table_constructor;
+  Napi::FunctionReference reflect_set;  // `Reflect.set` as the module found it
 };
 
 class LuaContext final : public Napi::ObjectWrap<LuaContext> {

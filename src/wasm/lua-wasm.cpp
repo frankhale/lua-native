@@ -290,6 +290,11 @@ val TableRefGetOwnPropertyDescriptorTrap(const LuaTableRefData& data, const Args
   return val::undefined();
 }
 
+// Native: TableRefPreventExtensionsTrap.
+val TableRefPreventExtensionsTrap(const LuaTableRefData& /*data*/, const Args& /*info*/) {
+  return val(false);
+}
+
 // Native: TableRefDeletePropertyTrap.
 val TableRefDeletePropertyTrap(const LuaTableRefData& data, const Args& info) {
   if (RejectIfWorkerBusy(data)) return val::undefined();
@@ -1037,7 +1042,7 @@ void ReadUserdataOptions(const val& options, bool& readable, bool& writable,
   const uint32_t count = js::Length(method_keys);
   for (uint32_t i = 0; i < count; i++) {
     std::string method_name = js::Utf8(method_keys[i]);
-    const val method_val = js::Get(methods_obj, method_name);
+    const val method_val = js::GetField(methods_obj, method_name);
     if (js::IsFunction(method_val)) {
       method_funcs.emplace_back(std::move(method_name), method_val);
     }
@@ -1082,7 +1087,7 @@ bool ReadClassMetamethods(const val& def, ClassFunctionList& mm_snapshot) {
           "register_class(): metamethod '" + key + "' is reserved and cannot be overridden");
         return false;
       }
-      const val value = js::Get(mms_val, key);
+      const val value = js::GetField(mms_val, key);
       if (js::IsFunction(value)) {
         mm_snapshot.emplace_back(std::move(key), value);
       }
@@ -1105,7 +1110,7 @@ bool ReadClassStatics(const val& def, ClassFunctionList& static_fn_snapshot,
         js::ThrowTypeError("register_class(): static 'new' is reserved — it is the constructor");
         return false;
       }
-      const val value = js::Get(statics_val, key);
+      const val value = js::GetField(statics_val, key);
       if (js::IsFunction(value)) {
         static_fn_snapshot.emplace_back(std::move(key), value);
       } else {
@@ -1124,7 +1129,7 @@ bool ReadClassProperties(const val& def, ClassAccessorTable& accessors) {
     const uint32_t count = js::Length(keys);
     for (uint32_t i = 0; i < count; ++i) {
       std::string key = js::Utf8(keys[i]);
-      const val entry = js::Get(props_val, key);
+      const val entry = js::GetField(props_val, key);
       if (js::KindOf(entry) != js::Kind::Object) {
         js::ThrowTypeError(
           "register_class(): property '" + key + "' must be an object with "
@@ -1159,7 +1164,7 @@ void ReadClassMethods(const val& def, const uint64_t class_id,
   const uint32_t count = js::Length(keys);
   for (uint32_t i = 0; i < count; ++i) {
     const std::string name = js::Utf8(keys[i]);
-    const val value = js::Get(methods_val, name);
+    const val value = js::GetField(methods_val, name);
     if (js::IsFunction(value)) {
       std::string func_name = "__class_method_" + std::to_string(class_id) + "_" + name;
       deferred_fns.emplace_back(func_name, value);
@@ -1767,7 +1772,7 @@ void LuaContext::SubscribeSharedTables(const val& self, const val& options) {
   const uint32_t count = js::Length(names);
   for (uint32_t i = 0; i < count; ++i) {
     const std::string name = js::Utf8(names[i]);
-    const val entry = js::Get(shared_val, name);
+    const val entry = js::GetField(shared_val, name);
     if (!IsSharedTable(entry)) {
       js::ThrowTypeError(
         "shared." + name + " must be a shared table created with createSharedTable()");
@@ -1893,10 +1898,14 @@ void LuaContext::WriteUserdataProperty(const int ref_id, const std::string& key,
   // Natively that ordering rests on C++17's sequencing of a member call; a
   // named local says it outright.
   const val self = it->second.object;
+  bool stored = false;
   try {
-    js::SetField(self, key, CoreToNapi(*value));
+    stored = js::SetField(self, key, CoreToNapi(*value));
   } catch (const js::JsError& e) {
     throw js::MakeError(js::ThrowMessage(e));  // see the getter (CR-18 F2)
+  }
+  if (!stored) {
+    throw std::runtime_error("the object refused it (frozen, or a read-only property)");
   }
 }
 
@@ -5656,7 +5665,9 @@ EMSCRIPTEN_BINDINGS(lua_native) {
     .function("trapDeleteProperty",
               &HandleEntry<&lua_wasm::TableRefDeletePropertyTrap, const LuaTableRefData>)
     .function("trapDefineProperty",
-              &HandleEntry<&lua_wasm::TableRefDefinePropertyTrap, const LuaTableRefData>);
+              &HandleEntry<&lua_wasm::TableRefDefinePropertyTrap, const LuaTableRefData>)
+    .function("trapPreventExtensions",
+              &HandleEntry<&lua_wasm::TableRefPreventExtensionsTrap, const LuaTableRefData>);
   // No methods: the handle for a Lua-created userdata only round-trips.
   emscripten::class_<lua_wasm::LuaUserdataData>("LuaUserdataHandle");
   emscripten::class_<lua_wasm::LuaThreadData>("LuaThreadHandle");

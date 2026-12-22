@@ -24,7 +24,9 @@
  * `Object.defineProperty(proxy, key, { value })` assigns the value. A Lua field
  * cannot be an accessor, read-only, non-enumerable or non-configurable, so
  * asking for one of those is refused with a `TypeError`. Where a table holds
- * both `1` and `"1"`, `Object.keys` lists the name once.
+ * both `1` and `"1"`, `Object.keys` lists the name once. A Lua table cannot be
+ * frozen either: `Object.freeze`, `Object.seal` and `Object.preventExtensions`
+ * throw a `TypeError`.
  */
 export interface LuaTableRef {
   [key: string]: LuaValue;
@@ -334,7 +336,10 @@ export interface UserdataMethod {
 export interface UserdataOptions {
   /** Allow Lua to read properties via __index */
   readable?: boolean;
-  /** Allow Lua to write properties via __newindex */
+  /**
+   * Allow Lua to write properties via __newindex. A write the object refuses
+   * (it is frozen, or the property is read-only) raises an error in the script.
+   */
   writable?: boolean;
   /**
    * Methods callable from Lua via `obj:method()` syntax.
@@ -1310,7 +1315,8 @@ export interface LuaContext {
    * is installed, which happens when **any** of `maxInstructions`, `timeout`,
    * or a {@link set_hook} with a `count` interval is configured. With none of
    * them set there is no hook, and a worker run cannot be interrupted at all —
-   * set `timeout` if you want `cancel()` to be able to reach it.
+   * set `timeout` if you want `cancel()` to be able to reach it. A script that
+   * catches the error is stopped anyway if it carries on, as it is for a limit.
    *
    * Not reachable from inside a *synchronous* `execute_script`: a host callback
    * that calls `cancel()` during one is a silent no-op, since neither async
@@ -1804,7 +1810,8 @@ export interface LuaContext {
    * raises — the shapes the real ones use. (From untyped JS, a boolean return
    * is also treated as "no such file" rather than coerced to text.) A
    * `Uint8Array`/`Buffer` is taken as the file's exact bytes. An empty
-   * string is a valid empty file. Source is loaded in text-only mode, so a reader cannot hand back
+   * string is a valid empty file. A UTF-8 byte order mark and a first line
+   * starting with `#` are skipped, as the real ones do. Source is loaded in text-only mode, so a reader cannot hand back
    * bytecode and route around {@link LuaInitOptions.allowBytecode}.
    *
    * Pass `null` to remove the reader; the overrides are cleared back to `nil`
@@ -2380,6 +2387,13 @@ export interface LuaInitOptions {
    * infinite loop (`while true do end`) from hanging the process — the second
    * half of sandboxing alongside `maxMemory`. Set to 0 or omit for unlimited.
    *
+   * **A `pcall` gets one chance.** The first time the limit is reached the
+   * script may catch the error and finish, for instance by returning it. If it
+   * is still running ~1000 instructions later the run is stopped for good, the
+   * way {@link LuaContext.abort} stops one, and no `pcall` helps. The one thing
+   * no limit can stop is a `__gc` finalizer that never returns: Lua runs
+   * finalizers with hooks switched off.
+   *
    * The limit applies **per execution call**: each `execute_script`,
    * `execute_file`, `load_bytecode`, Lua-function call from JS, and each
    * coroutine `resume` gets a fresh budget — as does any other operation that
@@ -2423,6 +2437,9 @@ export interface LuaInitOptions {
    * enclosing deadline rather than starting a new one. Time a script spends
    * suspended awaiting a JS Promise under `execute_async` is not counted — the
    * timeout bounds Lua compute per step, not the round trip.
+   *
+   * A script can catch the error once, as described under
+   * {@link maxInstructions}; it cannot use that to keep running.
    *
    * Enforcement is hook-driven, with two consequences: the deadline is checked
    * between VM instructions (so a single long-running C call — a huge

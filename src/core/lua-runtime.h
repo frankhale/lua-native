@@ -526,10 +526,12 @@ public:
   // traceback appended — exactly as a throwing host function's is delivered.
   //
   // The request is raised at the first of: the end of the hook dispatch it was
-  // made from, the return of the host callable it was made from, or the next
-  // hook event on the main state or on the thread it was made on. It is
-  // **re-raised** at every later event on those threads — both are armed with a
-  // count hook at interval 1 — so a `pcall` in the script cannot swallow it.
+  // made from, the return of the host callable it was made from, the next
+  // coroutine created, or the next hook event on the main state or on the
+  // thread it was made on. It is **re-raised** at every later event on those
+  // threads — both are armed with a count hook at interval 1 — so a `pcall` in
+  // the script cannot swallow it. A limit and cancel() stop a run the same way
+  // (EnforceLimits).
   // It ends when the outermost ExecutionScope exits, which is when the run the
   // caller made has fully unwound; the hooks are then restored. The first
   // request of a run wins; later ones are ignored.
@@ -1412,11 +1414,10 @@ private:
 
   // Execution time limits (see SetMaxInstructions). instruction_count_ tallies
   // the VM instructions run in the current execution and resets at each entry
-  // point; the hook increments it by instruction_hook_interval_ each time it
-  // fires (LUA_MASKCOUNT granularity) and raises once max_instructions_ is hit.
+  // point; the hook adds the firing thread's own interval to it, and a new
+  // coroutine adds one (GuardThreadCreation). See EnforceLimits.
   std::uint64_t max_instructions_ = 0;           // 0 = unlimited
   mutable std::uint64_t instruction_count_ = 0;  // instructions run this execution
-  mutable int instruction_hook_interval_ = 1000;  // count-hook firing granularity
 
   // Wall-clock timeout (see SetTimeout). deadline_ is the instant the current
   // execution must finish by; it is only read when timeout_ms_ > 0.
@@ -1475,8 +1476,41 @@ private:
   int abort_saved_mask_ = 0;
   int abort_saved_count_ = 0;
 
-  // Run by the outermost ExecutionScope on exit: ends an abort and restores
-  // the hooks it armed, and drops the debug-thread record, which can only be
+  // A limit's or cancel()'s state (see EnforceLimits). `limit_raised_` is
+  // the one catchable error this run has been given, or nullptr. `stop_reason_` is set
+  // when it carried on regardless: raised again at every event until the
+  // outermost ExecutionScope exits, like an abort. A literal, because it is
+  // raised from frames that may hold nothing with a destructor.
+  mutable const char* limit_raised_ = nullptr;
+  mutable const char* stop_reason_ = nullptr;
+  // The error in flight is DisarmMessageHandler's out-of-memory stand-in.
+  mutable bool raised_as_oom_ = false;
+  void RaiseIfStopping(lua_State* L) const;
+  void EnforceLimits(lua_State* L, std::uint64_t instructions) const;
+  void ArmForStop(lua_State* L) const;
+  void DisarmMessageHandler(lua_State* L) const;
+  void RestoreStopError(lua_State* L) const;
+  void RestoreThreadHook(lua_State* L) const;
+
+  // The coroutine library's own create and wrap, behind LuaCoroutineCreate and
+  // LuaCoroutineWrap. nullptr when that library is not loaded.
+  lua_CFunction coroutine_create_ = nullptr;
+  lua_CFunction coroutine_wrap_ = nullptr;
+  void InstallLimitGuards(lua_State* L);
+  static void GuardThreadCreation(lua_State* L);
+  static int LuaCoroutineCreate(lua_State* L);
+  static int LuaCoroutineWrap(lua_State* L);
+
+  // The base library's xpcall, behind LuaXpcall, and whether a script has
+  // called it since this state was made (DisarmMessageHandler).
+  static constexpr int kMaxHandlerSearch = 10000;
+  lua_CFunction stock_xpcall_ = nullptr;
+  lua_CFunction stock_traceback_ = nullptr;
+  bool xpcall_used_ = false;
+  static int LuaXpcall(lua_State* L);
+
+  // Run by the outermost ExecutionScope on exit: ends an abort or a limit's
+  // stop, and restores the hooks it armed, and drops the debug-thread record, which can only be
   // stale once no Lua is running. Allocation-free and non-raising.
   void OnOutermostExit() const noexcept;
   // Pushes the abort's error value onto L, protected; falls back to a fixed
@@ -1594,11 +1628,9 @@ private:
 
   // The two halves of `__index`: a method (own table, or the class chain), then
   // a host property. Each returns having destroyed its own C++ locals.
-  static bool PushUserdataMethod(lua_State* L, int ref_id, const char* key,
-                                 bool& has_method_table);
-  static bool PushMethodClosure(lua_State* L, int methods_idx, const char* key);
-  static bool PushClassMethod(lua_State* L, const char* class_name, const char* key,
-                              bool& has_methods);
+  static bool PushUserdataMethod(lua_State* L, int ref_id, bool& has_method_table);
+  static bool PushMethodClosure(lua_State* L, int methods_idx);
+  static bool PushClassMethod(lua_State* L, const char* class_name, bool& has_methods);
   static bool StagePropertyRead(lua_State* L, const LuaRuntime* runtime, int ref_id,
                                 const char* key, bool has_methods, bool with_position);
 

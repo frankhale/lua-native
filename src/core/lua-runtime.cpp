@@ -53,13 +53,70 @@ void WriteStdout(const char* data, const size_t len) {
   (void)std::fwrite(data, 1, len, stdout);
 }
 
+// The message handler DisarmMessageHandler installs: [message] -> [message].
+int PassMessage(lua_State* /*L*/) { return 1; }
+
+// The property name at argument 2 of a userdata metamethod, or nullptr for a key
+// that names none. A float with an integer value is spelled as the integer:
+// `u[4/2]` is `u[2]` in Lua, and was the property "2.0" here.
+const char* PropertyKey(lua_State* L) {
+  if (lua_type(L, 2) == LUA_TNUMBER) {
+    int exact = 0;
+    const lua_Integer integer = lua_tointegerx(L, 2, &exact);
+    if (exact != 0) {
+      lua_pushinteger(L, integer);
+      lua_replace(L, 2);
+    }
+  }
+  return lua_tostring(L, 2);
+}
+
+// Runs `push` — which leaves exactly one value on the stack it is given — inside
+// a lua_pcall frame. On a failure the pcall's message is there instead, so the
+// caller has something to raise either way. Returns the pcall's status.
+//
+// For staging an error while C++ objects are alive. The text is often a host
+// exception's, of any length, and pushing it raises LUA_ERRMEM when `maxMemory`
+// has less than that left: a longjmp out of a `catch` block, which freed neither
+// the exception nor anything else the frame held. A script could repeat that at
+// will, and none of it counted against its limit.
+template <typename Push>
+int StageProtected(lua_State* L, Push push) {
+  lua_pushcfunction(L, [](lua_State* inner) -> int {  // light: never raises
+    (*static_cast<Push*>(lua_touserdata(inner, 1)))(inner);
+    return 1;
+  });
+  lua_pushlightuserdata(L, &push);  // a value, not an allocation
+  return lua_pcall(L, 1, 1, 0);
+}
+
+// lua_pushfstring, protected. The arguments must be trivially destructible.
+template <typename... Args>
+void StageMessage(lua_State* L, const char* format, Args... args) {
+  StageProtected(L, [&](lua_State* inner) { lua_pushfstring(inner, format, args...); });
+}
+
+// The same behind luaL_error's "chunk:line: " prefix. Level 2 from inside the
+// protected frame is the level 1 its caller would have named.
+template <typename... Args>
+void StageLocatedMessage(lua_State* L, const char* format, Args... args) {
+  StageProtected(L, [&](lua_State* inner) {
+    luaL_where(inner, 2);
+    lua_pushfstring(inner, format, args...);
+    lua_concat(inner, 2);
+  });
+}
+
 // Stages an "Error reading property" message on the Lua stack. `with_position`
 // reproduces luaL_error's "chunk:line: " location prefix.
 void StagePropertyReadError(lua_State* L, const bool with_position, const char* key,
                             const char* what) {
-  if (with_position) luaL_where(L, 1);
-  lua_pushfstring(L, "Error reading property '%s': %s", key, what);
-  if (with_position) lua_concat(L, 2);
+  constexpr const char* kFormat = "Error reading property '%s': %s";
+  if (with_position) {
+    StageLocatedMessage(L, kFormat, key, what);
+  } else {
+    StageMessage(L, kFormat, key, what);
+  }
 }
 
 // True if a table is a dense 1..n integer-keyed sequence. Order-independent:
@@ -331,6 +388,19 @@ bool KeySurvivesCrossing(const std::string& key) {
   return true;
 }
 
+// Where a source file's Lua begins: after a UTF-8 byte order mark, and at the
+// end of a first line that starts with '#' (a Unix shebang). What the real
+// `dofile` and `loadfile` skip. The newline stays, so line numbers are right —
+// except before a binary chunk, which must open with its signature.
+size_t SourceStart(const std::string& source) {
+  size_t start = source.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+  if (start >= source.size() || source[start] != '#') return start;
+  start = source.find('\n', start);
+  if (start == std::string::npos) return source.size();
+  const bool binary = source.compare(start + 1, 1, LUA_SIGNATURE, 1) == 0;
+  return binary ? start + 1 : start;
+}
+
 // The `load` reader: calls the function at stack index 1 for the next piece of
 // the chunk. The base library's own, which it does not export.
 const char* ReadLoadPiece(lua_State* L, void* first_call, size_t* size) {
@@ -490,57 +560,199 @@ void LuaRuntime::ExecutionHook(lua_State* L, lua_Debug* ar) {
   lua_pop(L, 1);
   if (!runtime) return;
 
-  // An abort in progress is raised again at every event, ahead of everything
-  // else — the user's hook does not fire while the run unwinds. PushAbortError
-  // returns before the raise, so nothing here is skipped by the longjmp.
-  if (runtime->abort_requested_ && !runtime->raising_abort_) {
-    runtime->PushAbortError(L);
-    lua_error(L);
-    return;  // unreachable: lua_error longjmps
-  }
+  // A run being stopped is stopped again at every event, ahead of everything
+  // else — the user's hook does not fire while it unwinds.
+  runtime->RaiseIfStopping(L);
 
   // Cancellation and the instruction budget are both counted in VM
   // instructions, so they only consult the count event. A debug hook that asks
   // for line/call/return events alone therefore does not change when a cancel
   // is observed — matching the behavior before debug hooks existed.
   if (ar->event == LUA_HOOKCOUNT) {
+    const int counted = lua_gethookcount(L);  // this thread's own interval
+    runtime->RestoreThreadHook(L);
     // Before the checks: a cancel made while this was paused is seen at once.
     if (runtime->pause_hook_ != nullptr) runtime->pause_hook_();
     if (runtime->count_for_pause_only_) return;
-
-    // Cooperative cancellation of a compute-bound loop.
-    if (runtime->cancel_requested_.load(std::memory_order_relaxed)) {
-      luaL_error(L, "execution cancelled");
-      return;  // unreachable: luaL_error longjmps
-    }
-
-    if (runtime->max_instructions_ > 0) {
-      runtime->instruction_count_ +=
-          static_cast<std::uint64_t>(runtime->instruction_hook_interval_);
-      if (runtime->instruction_count_ >= runtime->max_instructions_) {
-        luaL_error(L, "instruction limit exceeded");
-        return;  // unreachable
-      }
-    }
-
-    // Wall-clock deadline for this execution. steady_clock is monotonic, so a
-    // system clock adjustment can't shorten or extend a running script.
-    if (runtime->timeout_ms_ > 0 &&
-        std::chrono::steady_clock::now() >= runtime->deadline_) {
-      luaL_error(L, "execution timeout");
-      return;  // unreachable
-    }
+    runtime->EnforceLimits(L, static_cast<std::uint64_t>(counted));
   }
 
   runtime->DispatchDebugHook(L, ar);
 
-  // abort() called from the callback just dispatched: raise now, on the event
-  // that asked for it. DispatchDebugHook has returned, so its C++ locals are
-  // gone before this longjmps.
-  if (runtime->abort_requested_ && !runtime->raising_abort_) {
-    runtime->PushAbortError(L);
+  // abort() called from the callback just dispatched, or a limit reached in
+  // Lua it called: raise now, on the event that asked for it. DispatchDebugHook
+  // has returned, so its C++ locals are gone before this longjmps.
+  runtime->RaiseIfStopping(L);
+}
+
+// Raises again if this run is being stopped, by abort() or by a limit; returns
+// otherwise. Holds no non-trivial C++ local: PushAbortError returns before the
+// raise, and a limit's text is a literal.
+void LuaRuntime::RaiseIfStopping(lua_State* L) const {
+  if (abort_requested_) {
+    if (raising_abort_) return;
+    ArmForStop(L);
+    DisarmMessageHandler(L);
+    PushAbortError(L);
     lua_error(L);
   }
+  if (stop_reason_ != nullptr) {
+    ArmForStop(L);
+    DisarmMessageHandler(L);
+    luaL_error(L, "%s", stop_reason_);
+  }
+}
+
+// Replaces the message handler of the innermost live `xpcall` on this thread
+// with one that returns the message as it came.
+//
+// Lua runs a message handler at the point of the error, and for an error raised
+// from a hook that is inside the hook, where no further hook fires. A handler
+// that looped there could not be stopped by anything. Slot 2 of an xpcall frame
+// is where Lua looks the handler up, and it does so when the error is raised.
+//
+// lua_getstack counts from the top each time, so the search is quadratic in the
+// depth. It is made only in a state whose script has used xpcall, and past
+// kMaxHandlerSearch the raise is an out-of-memory error, the one kind Lua gives
+// to no handler; RestoreStopError puts the reason back.
+void LuaRuntime::DisarmMessageHandler(lua_State* L) const {
+  if (!xpcall_used_) return;
+  lua_Debug ar;
+  for (int level = 0; level < kMaxHandlerSearch; ++level) {
+    if (lua_getstack(L, level, &ar) == 0) return;
+    lua_getinfo(L, "f", &ar);
+    const bool found = lua_tocfunction(L, -1) == LuaXpcall;
+    lua_pop(L, 1);
+    if (!found) continue;
+    // debug.traceback is the usual handler and runs no Lua: it may stay.
+    lua_getlocal(L, &ar, 2);
+    const lua_CFunction handler = lua_tocfunction(L, -1);
+    lua_pop(L, 1);
+    if (handler == nullptr || handler != stock_traceback_) {
+      lua_pushcfunction(L, PassMessage);
+      lua_setlocal(L, &ar, 2);
+    }
+    return;
+  }
+  raised_as_oom_ = true;
+  lua_pushliteral(L, "not enough memory");
+  lua_error(L);
+}
+
+// xpcall, noting that there is now a message handler to look for. A tail of the
+// same frame: the library's own function runs on these arguments and slots.
+int LuaRuntime::LuaXpcall(lua_State* L) {
+  auto* runtime = *static_cast<LuaRuntime**>(lua_getextraspace(L));
+  runtime->xpcall_used_ = true;
+  return runtime->stock_xpcall_(L);
+}
+
+// Charges `instructions` to the run, and raises if a limit has been reached or
+// a cancel requested. Returns having allocated nothing otherwise.
+//
+// The first raise is an ordinary error that a `pcall` may catch and act on: the
+// script has until its next hook event to finish. If it is still running then,
+// the run is stopped the way abort() stops one, and catching no longer helps.
+// Raising the ordinary error every time let a script run forever, since `pcall`
+// in a loop needs fewer instructions than there are between two events.
+void LuaRuntime::EnforceLimits(lua_State* L, const std::uint64_t instructions) const {
+  if (max_instructions_ > 0) instruction_count_ += instructions;
+
+  const char* reason = nullptr;
+  if (cancel_requested_.load(std::memory_order_relaxed)) {
+    // Cooperative cancellation of a compute-bound loop.
+    reason = "execution cancelled";
+  } else if (max_instructions_ > 0 && instruction_count_ >= max_instructions_) {
+    reason = "instruction limit exceeded";
+  } else if (timeout_ms_ > 0 && std::chrono::steady_clock::now() >= deadline_) {
+    // Wall-clock deadline for this execution. steady_clock is monotonic, so a
+    // system clock adjustment can't shorten or extend a running script.
+    reason = "execution timeout";
+  }
+  if (reason == nullptr) return;
+
+  if (limit_raised_ != nullptr) {
+    stop_reason_ = reason;
+    InstallExecutionHook();  // arms L_ (count, interval 1)
+    RaiseIfStopping(L);
+  }
+  limit_raised_ = reason;
+  DisarmMessageHandler(L);
+  luaL_error(L, "%s", reason);
+}
+
+// Gives the running thread a hook event after every instruction, so a pcall
+// that caught the stop is raised out of before the script's next step. A
+// coroutine carries its own copy of the hook, so arming L_ does not reach it.
+void LuaRuntime::ArmForStop(lua_State* L) const {
+  if (L == L_ || lua_gethookcount(L) == 1) return;
+  lua_sethook(L, ExecutionHook, lua_gethookmask(L) | LUA_MASKCOUNT, 1);
+}
+
+// Gives a thread ArmForStop left armed the main state's hook again, as a newly
+// created coroutine has it. Such a thread is normally dead — it was raised out
+// of until nothing was left — but a `__close` handler can yield on the way out.
+void LuaRuntime::RestoreThreadHook(lua_State* L) const {
+  if (L == L_ || lua_gethookcount(L) != 1) return;
+  const int count = lua_gethookcount(L_);
+  if (count != 1) lua_sethook(L, lua_gethook(L_), lua_gethookmask(L_), count);
+}
+
+// coroutine.create and coroutine.wrap, with the limits checked first.
+//
+// The count hook fires every so many instructions *of one thread*, and a new
+// coroutine starts its own count. A script that nests coroutines, each running
+// fewer instructions than that before creating the next, therefore reached no
+// hook event at all, and no limit; and one being stopped could start another
+// tree of them from every level it was unwound through.
+void LuaRuntime::GuardThreadCreation(lua_State* L) {
+  // The extra space of every thread starts as a copy of the main state's.
+  const auto* runtime = *static_cast<LuaRuntime**>(lua_getextraspace(L));
+  if (runtime == nullptr) return;
+  runtime->RaiseIfStopping(L);
+  runtime->EnforceLimits(L, 1);
+}
+
+int LuaRuntime::LuaCoroutineCreate(lua_State* L) {
+  GuardThreadCreation(L);
+  return (*static_cast<LuaRuntime**>(lua_getextraspace(L)))->coroutine_create_(L);
+}
+
+int LuaRuntime::LuaCoroutineWrap(lua_State* L) {
+  GuardThreadCreation(L);
+  return (*static_cast<LuaRuntime**>(lua_getextraspace(L)))->coroutine_wrap_(L);
+}
+
+// Swaps xpcall and the coroutine library's two creators for the ones above.
+// Light C functions, like the originals. Called once, while the state is fresh.
+void LuaRuntime::InstallLimitGuards(lua_State* L) {
+  lua_getglobal(L, "xpcall");
+  stock_xpcall_ = lua_tocfunction(L, -1);
+  lua_pop(L, 1);
+  if (stock_xpcall_ != nullptr) {
+    lua_pushcfunction(L, LuaXpcall);
+    lua_setglobal(L, "xpcall");
+  }
+  if (lua_getglobal(L, "debug") == LUA_TTABLE) {
+    lua_getfield(L, -1, "traceback");
+    stock_traceback_ = lua_tocfunction(L, -1);
+    lua_pop(L, 1);
+  }
+  lua_pop(L, 1);
+  if (lua_getglobal(L, "coroutine") == LUA_TTABLE) {
+    lua_getfield(L, -1, "create");
+    coroutine_create_ = lua_tocfunction(L, -1);
+    lua_getfield(L, -2, "wrap");
+    coroutine_wrap_ = lua_tocfunction(L, -1);
+    lua_pop(L, 2);
+    if (coroutine_create_ != nullptr && coroutine_wrap_ != nullptr) {
+      lua_pushcfunction(L, LuaCoroutineCreate);
+      lua_setfield(L, -2, "create");
+      lua_pushcfunction(L, LuaCoroutineWrap);
+      lua_setfield(L, -2, "wrap");
+    }
+  }
+  lua_pop(L, 1);
 }
 
 // Reports one hook event to the host callback. Never raises: this runs with
@@ -573,7 +785,7 @@ void LuaRuntime::DispatchDebugHook(lua_State* L, lua_Debug* ar) const {
     // (an instruction limit shares this hook and may need a tighter one), so
     // tally the firings up to the requested granularity.
     if (debug_count_interval_ <= 0) return;
-    debug_count_tally_ += static_cast<size_t>(instruction_hook_interval_);
+    debug_count_tally_ += static_cast<size_t>(lua_gethookcount(L));
     if (debug_count_tally_ < static_cast<size_t>(debug_count_interval_)) return;
     debug_count_tally_ = 0;
   }
@@ -804,8 +1016,11 @@ void LuaRuntime::PushAbortError(lua_State* L) const {
 
 void LuaRuntime::OnOutermostExit() const noexcept {
   debug_thread_ = nullptr;
-  if (!abort_requested_) return;
+  limit_raised_ = nullptr;
+  raised_as_oom_ = false;
+  if (!abort_requested_ && stop_reason_ == nullptr) return;
   abort_requested_ = false;
+  stop_reason_ = nullptr;
   abort_error_.reset();
   if (!L_) return;
   if (abort_thread_ref_ != LUA_NOREF) {
@@ -866,9 +1081,10 @@ void LuaRuntime::InstallExecutionHook() const {
     interval = interval > 0 ? std::min(interval, debug_count_interval_)
                             : debug_count_interval_;
   }
-  // An abort in progress needs an event after every instruction, so a pcall
-  // that caught it is re-raised before the script's next step (RequestAbort).
-  if (abort_requested_) {
+  // A run being stopped needs an event after every instruction, so a pcall
+  // that caught the error is raised out of before the script's next step
+  // (RequestAbort, EnforceLimits).
+  if (abort_requested_ || stop_reason_ != nullptr) {
     mask |= LUA_MASKCOUNT;
     interval = 1;
     count_for_pause_only_ = false;
@@ -876,8 +1092,6 @@ void LuaRuntime::InstallExecutionHook() const {
   // A count hook with no interval would never fire; drop the bit rather than
   // hand lua_sethook a zero count.
   if (interval <= 0) mask &= ~LUA_MASKCOUNT;
-
-  instruction_hook_interval_ = interval;  // instructions each firing represents
 
   if (mask == 0) {
     lua_sethook(L_, nullptr, 0, 0);
@@ -1160,6 +1374,7 @@ int LuaRuntime::StateSetupRunner(lua_State* L) {
   LuaRuntime* runtime = setup->runtime;
   if (!runtime->config_.libraries.empty()) {
     luaL_openselectedlibs(L, setup->library_mask, 0);
+    runtime->InstallLimitGuards(L);
     runtime->CaptureStockLoaders(L);
     // The second half of the `sandbox` preset (see SandboxLibraries): `dofile`
     // and `loadfile` are filesystem doors that ship inside `base`, so they have
@@ -1299,8 +1514,7 @@ int LuaRuntime::UserdataGC(lua_State* L) {
 // closure on the stack and returns true; otherwise it leaves the stack as it
 // found it. `has_method_table` reports whether the userdata has methods at all,
 // which decides how a refused property read is reported (see StagePropertyRead).
-bool LuaRuntime::PushUserdataMethod(lua_State* L, const int ref_id, const char* key,
-                                    bool& has_method_table) {
+bool LuaRuntime::PushUserdataMethod(lua_State* L, const int ref_id, bool& has_method_table) {
   std::string registry_key = kUserdataMethodsPrefix;
   registry_key += std::to_string(ref_id);
   lua_getfield(L, LUA_REGISTRYINDEX, registry_key.c_str());
@@ -1309,7 +1523,9 @@ bool LuaRuntime::PushUserdataMethod(lua_State* L, const int ref_id, const char* 
     return false;
   }
   has_method_table = true;
-  lua_getfield(L, -1, key);
+  // By the key itself, argument 2: a name may contain a NUL.
+  lua_pushvalue(L, 2);
+  lua_rawget(L, -2);
   if (lua_isfunction(L, -1)) {
     // Cached closure from a previous access: return it (so obj.m == obj.m).
     lua_remove(L, -2);  // remove method table
@@ -1319,8 +1535,9 @@ bool LuaRuntime::PushUserdataMethod(lua_State* L, const int ref_id, const char* 
     // First access: the value is the host function name. Build a closure
     // (upvalue 1: name), cache it back into the method table, and return it.
     lua_pushcclosure(L, UserdataMethodCall, 1);  // consumes the name string
-    lua_pushvalue(L, -1);       // dup the closure
-    lua_setfield(L, -3, key);   // method_table[key] = closure
+    lua_pushvalue(L, 2);
+    lua_pushvalue(L, -2);       // dup the closure
+    lua_rawset(L, -4);          // method_table[key] = closure
     lua_remove(L, -2);          // remove method table
     return true;
   }
@@ -1385,7 +1602,7 @@ int LuaRuntime::UserdataIndex(lua_State* L) {
   const auto* block = static_cast<int*>(lua_touserdata(L, 1));
   if (!block) return 0;
 
-  const char* key = lua_tostring(L, 2);
+  const char* key = PropertyKey(L);
   if (!key) return 0;
 
   lua_getfield(L, LUA_REGISTRYINDEX, kRuntimeRegistryKey);
@@ -1403,7 +1620,7 @@ int LuaRuntime::UserdataIndex(lua_State* L) {
   // getter's result, the caught exception — and stage any error on the Lua
   // stack, so those locals are gone before this frame longjmps (lua_error).
   bool has_method_table = false;
-  if (PushUserdataMethod(L, *block, key, has_method_table)) return 1;
+  if (PushUserdataMethod(L, *block, has_method_table)) return 1;
   if (StagePropertyRead(L, runtime, *block, key, has_method_table,
                         /*with_position=*/false)) {
     return lua_error(L);
@@ -1415,7 +1632,7 @@ int LuaRuntime::UserdataNewIndex(lua_State* L) {
   const auto* block = static_cast<int*>(lua_touserdata(L, 1));
   if (!block) return 0;
 
-  const char* key = lua_tostring(L, 2);
+  const char* key = PropertyKey(L);
   if (!key) return 0;
 
   lua_getfield(L, LUA_REGISTRYINDEX, kRuntimeRegistryKey);
@@ -1437,7 +1654,7 @@ int LuaRuntime::UserdataNewIndex(lua_State* L) {
         const DebugThreadScope debug_thread(runtime, L);
         runtime->property_setter_(*block, std::string(key, lua_rawlen(L, 2)), value);
       } catch (const std::exception& e) {
-        lua_pushfstring(L, "Error writing property '%s': %s", key, e.what());
+        StageMessage(L, "Error writing property '%s': %s", key, e.what());
         raise = true;
       }
     }
@@ -1632,8 +1849,8 @@ void LuaRuntime::SetUserdataMethodTable(
     // Create a table: { method_name = "host_func_name", ... }
     lua_newtable(L_);
     for (const auto& [name, func_name] : method_map) {
-      lua_pushstring(L_, func_name.c_str());
-      lua_setfield(L_, -2, name.c_str());
+      lua_pushlstring(L_, func_name.data(), func_name.size());
+      SetFieldSized(L_, name);
     }
     // Store in registry: _ud_methods_<ref_id> = table (consumes the table)
     lua_setfield(L_, LUA_REGISTRYINDEX, registry_key.c_str());
@@ -1655,7 +1872,9 @@ struct LuaRuntime::HostCallMessages {
 int LuaRuntime::UserdataMethodCall(lua_State* L) {
   // upvalue 1: host function name (string)
   // When called as obj:method(a, b), the stack has: obj, a, b
-  const char* func_name = lua_tostring(L, lua_upvalueindex(1));
+  // Sized, as in LuaCallHostFunction: it ends in the method's own name.
+  size_t name_size = 0;
+  const char* func_name = lua_tolstring(L, lua_upvalueindex(1), &name_size);
 
   lua_getfield(L, LUA_REGISTRYINDEX, kRuntimeRegistryKey);
   auto* runtime = static_cast<LuaRuntime*>(lua_touserdata(L, -1));
@@ -1666,7 +1885,8 @@ int LuaRuntime::UserdataMethodCall(lua_State* L) {
     return lua_error(L);
   }
 
-  const auto it = runtime->host_functions_.find(func_name ? func_name : "");
+  const auto it = runtime->host_functions_.find(
+      func_name ? std::string(func_name, name_size) : std::string());
   if (it == runtime->host_functions_.end()) {
     lua_pushfstring(L, "Method '%s' not found", func_name ? func_name : "");
     return lua_error(L);
@@ -1736,6 +1956,15 @@ void LuaRuntime::RegisterClass(
     const std::vector<MetatableEntry>& metamethods,
     const std::string& parent_class_name,
     const std::vector<MetatableEntry>& statics) const {
+  // A class is named by C strings throughout: its metatable, its registry
+  // entries, its global. A NUL would end each of them early, and "Point\0x"
+  // would take over the parts of a class called "Point".
+  for (const std::string& name : {class_name, parent_class_name}) {
+    if (name.find('\0') != std::string::npos) {
+      throw std::runtime_error("a class name cannot contain a NUL character");
+    }
+  }
+
   // The whole build (metatable, method table, class global) runs in one
   // protected frame so an OOM under maxMemory, or a raising __newindex on a _G
   // metatable at the final lua_setglobal, throws instead of aborting (M3). Every
@@ -1797,7 +2026,7 @@ void LuaRuntime::RegisterClass(
   // "single place" claim true (CR-12 F2).
   for (const auto& mm : metamethods) {
     PushHostFunctionClosure(L_, mm.func_name);
-    lua_setfield(L_, mt_idx, mm.key.c_str());
+    SetFieldSized(L_, mm.key);  // the metatable is at mt_idx, the top
   }
 
   if (!parent_class_name.empty()) {
@@ -1813,8 +2042,8 @@ void LuaRuntime::RegisterClass(
   // 2. Store the shared method table in the registry: { name = host_func_name }.
   lua_newtable(L_);
   for (const auto& [name, func_name] : method_map) {
-    lua_pushstring(L_, func_name.c_str());
-    lua_setfield(L_, -2, name.c_str());
+    lua_pushlstring(L_, func_name.data(), func_name.size());
+    SetFieldSized(L_, name);
   }
   lua_setfield(L_, LUA_REGISTRYINDEX, methods_key.c_str());
 
@@ -1834,16 +2063,17 @@ void LuaRuntime::RegisterClass(
       // on the stack, so re-raise it rather than inventing one.
       lua_error(L_);
     }
-    lua_setfield(L_, class_idx, s.key.c_str());
+    SetFieldSized(L_, s.key);  // the class table is at class_idx, the top
   }
   lua_setglobal(L_, class_name.c_str());
   });
 }
 
-// With a class method table at `methods_idx`, pushes the method closure for
-// `key` and returns true, or pushes nothing and returns false.
-bool LuaRuntime::PushMethodClosure(lua_State* L, const int methods_idx, const char* key) {
-  lua_getfield(L, methods_idx, key);
+// With a class method table at `methods_idx`, pushes the method closure for the
+// key at argument 2 and returns true, or pushes nothing and returns false.
+bool LuaRuntime::PushMethodClosure(lua_State* L, const int methods_idx) {
+  lua_pushvalue(L, 2);
+  lua_rawget(L, methods_idx);
   const int found = lua_type(L, -1);
   // Cached closure (shared across instances of this class).
   if (found == LUA_TFUNCTION) return true;
@@ -1857,13 +2087,12 @@ bool LuaRuntime::PushMethodClosure(lua_State* L, const int methods_idx, const ch
   return false;
 }
 
-// Looks `key` up in the shared class method table, walking up the inheritance
+// Looks argument 2 up in the shared class method table, walking up the inheritance
 // chain (C4) until it is found or the chain ends. On a hit it leaves the method
 // closure on the stack and returns true; otherwise it leaves the stack as it
 // found it. `has_methods` reports whether any class on the chain has a method
 // table.
-bool LuaRuntime::PushClassMethod(lua_State* L, const char* class_name, const char* key,
-                                 bool& has_methods) {
+bool LuaRuntime::PushClassMethod(lua_State* L, const char* class_name, bool& has_methods) {
   std::string scratch_key;  // registry key for the class being examined
   std::string current = class_name ? class_name : "";
 
@@ -1886,10 +2115,11 @@ bool LuaRuntime::PushClassMethod(lua_State* L, const char* class_name, const cha
     const int methods_idx = lua_gettop(L);
     if (lua_istable(L, methods_idx)) {
       has_methods = true;
-      if (PushMethodClosure(L, methods_idx, key)) {
+      if (PushMethodClosure(L, methods_idx)) {
         if (lua_istable(L, own_idx)) {
-          lua_pushvalue(L, -1);        // dup the closure
-          lua_setfield(L, own_idx, key);  // own_methods[key] = closure
+          lua_pushvalue(L, 2);
+          lua_pushvalue(L, -2);        // dup the closure
+          lua_rawset(L, own_idx);      // own_methods[key] = closure
         }
         // Collapse [.., own, methods, closure] down to just the closure.
         lua_remove(L, own_idx + 1);
@@ -1916,7 +2146,7 @@ int LuaRuntime::ClassIndex(lua_State* L) {
   const auto* block = static_cast<int*>(lua_touserdata(L, 1));
   if (!block) { lua_pushnil(L); return 1; }
 
-  const char* key = lua_tostring(L, 2);
+  const char* key = PropertyKey(L);
   if (!key) { lua_pushnil(L); return 1; }
 
   const char* class_name = lua_tostring(L, lua_upvalueindex(1));
@@ -1930,7 +2160,7 @@ int LuaRuntime::ClassIndex(lua_State* L) {
   // access. See UserdataIndex: both helpers own their C++ locals and stage any
   // error on the Lua stack, so nothing is live across the lua_error below.
   bool has_methods = false;
-  if (PushClassMethod(L, class_name, key, has_methods)) return 1;
+  if (PushClassMethod(L, class_name, has_methods)) return 1;
   if (StagePropertyRead(L, runtime, *block, key, has_methods,
                         /*with_position=*/true)) {
     return lua_error(L);
@@ -2170,6 +2400,12 @@ void LuaRuntime::RegisterModuleTable(const std::string& name,
       "Include 'package' in the libraries option.");
   }
 
+  // `require` reads its argument as a C string, so such a module could never be
+  // asked for by name, and used to replace the one its name was cut down to.
+  if (name.find('\0') != std::string::npos) {
+    throw std::runtime_error("a module name cannot contain a NUL character");
+  }
+
   // Protected so the table build (M3) and the reads/writes on package.loaded
   // can't abort; validation throws propagate out of RunProtected unchanged.
   RunProtected([&]() {
@@ -2195,7 +2431,7 @@ void LuaRuntime::RegisterModuleTable(const std::string& name,
     }
 
     // package.loaded[name] = module_table
-    lua_setfield(L_, -2, name.c_str());
+    SetFieldSized(L_, name);
   });
 }
 
@@ -2525,7 +2761,7 @@ bool LuaRuntime::ReadThroughInputHandler(lua_State* L, const LuaRuntime* runtime
       text = runtime->DispatchInput(L, fmt);
     } catch (const std::exception& e) {
       // Contained here rather than allowed to unwind through Lua's C frames.
-      lua_pushfstring(L, "io.read handler failed: %s", e.what());
+      StageMessage(L, "io.read handler failed: %s", e.what());
       return true;
     } catch (...) {
       lua_pushliteral(L, "io.read handler failed");
@@ -2541,8 +2777,10 @@ bool LuaRuntime::ReadThroughInputHandler(lua_State* L, const LuaRuntime* runtime
     if (wants_number) {
       // "n" yields a number or nil (fail), exactly as the real io.read does.
       if (lua_stringtonumber(L, text->c_str()) == 0) lua_pushnil(L);
-    } else {
-      lua_pushlstring(L, text->data(), text->size());
+    } else if (StageProtected(L, [&](lua_State* inner) {
+                 lua_pushlstring(inner, text->data(), text->size());
+               }) != LUA_OK) {
+      return true;  // the reply does not fit in what maxMemory has left
     }
     ++pushed;
   }
@@ -2660,19 +2898,21 @@ int LuaRuntime::LoadFromReader(lua_State* L, const LuaRuntime* runtime,
     source = runtime->DispatchFileRead(L, path);
     chunkname = "@" + std::string(path);
   } catch (const std::exception& e) {
-    lua_pushfstring(L, "file reader failed for '%s': %s", path, e.what());
+    StageMessage(L, "file reader failed for '%s': %s", path, e.what());
     return LUA_ERRRUN;
   } catch (...) {
-    lua_pushfstring(L, "file reader failed for '%s'", path);
+    StageMessage(L, "file reader failed for '%s'", path);
     return LUA_ERRRUN;
   }
   if (!source) {
-    lua_pushfstring(L, "cannot open %s", path);
+    StageMessage(L, "cannot open %s", path);
     return LUA_ERRFILE;
   }
   // "t": the reader serves source text. A reader handing back bytecode would
   // otherwise route around the allowBytecode guard (E3) entirely.
-  return luaL_loadbufferx(L, source->data(), source->size(), chunkname.c_str(), "t");
+  const size_t start = SourceStart(*source);
+  return luaL_loadbufferx(L, source->data() + start, source->size() - start,
+                          chunkname.c_str(), "t");
 }
 
 int LuaRuntime::LuaLoadFile(lua_State* L) {
@@ -3032,9 +3272,7 @@ int LuaRuntime::JsSearcher(lua_State* L) {
       const DebugThreadScope debug_thread(runtime, L);
       result = (*fn)(args);
     } catch (const std::exception& e) {
-      luaL_where(L, 1);
-      lua_pushfstring(L, "searcher for '%s' failed: %s", modname, e.what());
-      lua_concat(L, 2);
+      StageLocatedMessage(L, "searcher for '%s' failed: %s", modname, e.what());
       raise = true;
       ok = false;
     }
@@ -3042,9 +3280,7 @@ int LuaRuntime::JsSearcher(lua_State* L) {
     // Searchers must be synchronous — a Promise result is not supported.
     if (ok && runtime->await_pending_) {
       runtime->await_pending_ = false;
-      luaL_where(L, 1);
-      lua_pushfstring(L, "JS searcher for '%s' must be synchronous", modname);
-      lua_concat(L, 2);
+      StageLocatedMessage(L, "JS searcher for '%s' must be synchronous", modname);
       raise = true;
       ok = false;
     }
@@ -3052,12 +3288,10 @@ int LuaRuntime::JsSearcher(lua_State* L) {
     if (ok) {
       if (!result || std::holds_alternative<std::monostate>(result->value)) {
         // nil/absent -> not found by this searcher (try the next one).
-        lua_pushfstring(L, "\n\tno JS module '%s'", modname);
+        StageMessage(L, "\n\tno JS module '%s'", modname);
       } else if (!std::holds_alternative<std::string>(result->value)) {
-        luaL_where(L, 1);
-        lua_pushfstring(L,
+        StageLocatedMessage(L,
           "JS searcher for '%s' must return a Lua source string or nil", modname);
-        lua_concat(L, 2);
         raise = true;
       } else {
         const std::string& source = std::get<std::string>(result->value);
@@ -3067,15 +3301,13 @@ int LuaRuntime::JsSearcher(lua_State* L) {
         if (luaL_loadbufferx(L, source.c_str(), source.size(),
                              chunkname.c_str(), "t") != LUA_OK) {
           const char* loaderr = lua_tostring(L, -1);
-          luaL_where(L, 1);
-          lua_pushfstring(L, "error loading JS module '%s': %s",
-                          modname, loaderr ? loaderr : "?");
-          lua_concat(L, 2);
+          StageLocatedMessage(L, "error loading JS module '%s': %s",
+                              modname, loaderr ? loaderr : "?");
           lua_remove(L, -2);  // drop the raw loader error beneath the staged one
           raise = true;
         } else {
           // Return loader + modname (searcher data), per Lua's convention.
-          lua_pushstring(L, modname);
+          lua_pushvalue(L, 1);
           nresults = 2;
         }
       }
@@ -3105,7 +3337,7 @@ bool LuaRuntime::CollectHostCallArgs(lua_State* L, const char* func_name,
   try {
     for (int i = 1; i <= argc; ++i) args.push_back(ToLuaValue(L, i));
   } catch (const std::exception& e) {
-    lua_pushfstring(L, msgs.bad_args, func_name, e.what());
+    StageMessage(L, msgs.bad_args, func_name, e.what());
     return false;
   }
   return true;
@@ -3132,6 +3364,12 @@ bool LuaRuntime::InvokeHostCallable(lua_State* L, LuaRuntime* runtime, const Fun
       runtime->PushAbortError(L);
       return false;
     }
+    // The same for a limit reached in Lua the callable ran, whose error it
+    // caught: this thread may be a coroutine whose next event is far off.
+    if (runtime->stop_reason_ != nullptr) {
+      StageLocatedMessage(L, "%s", runtime->stop_reason_);
+      return false;
+    }
     return true;
   } catch (const std::exception& e) {
     // If the wrapper staged a structured error (a JS Error object), raise
@@ -3140,12 +3378,12 @@ bool LuaRuntime::InvokeHostCallable(lua_State* L, LuaRuntime* runtime, const Fun
       const LuaPtr err_val = runtime->TakePendingErrorValue();
       // Protected (F6): an ERRMEM here must not longjmp over err_val/args.
       // On failure the pcall's message is on top and is raised instead.
-      try { PushLuaValueProtected(L, err_val); } catch (...) { lua_pushstring(L, e.what()); }
+      try { PushLuaValueProtected(L, err_val); } catch (...) { StageMessage(L, "%s", e.what()); }
     } else {
-      lua_pushfstring(L, msgs.threw, func_name, e.what());
+      StageMessage(L, msgs.threw, func_name, e.what());
     }
   } catch (...) {
-    lua_pushfstring(L, msgs.threw_unknown, func_name);
+    StageMessage(L, msgs.threw_unknown, func_name);
   }
   return false;
 }
@@ -3166,7 +3404,7 @@ LuaRuntime::HostCallOutcome LuaRuntime::DeliverHostCallResult(
       // (M1). resume_async makes the *caller's* coroutine the driven
       // thread, which is how a user coroutine gets to await at all; one
       // nested inside it still lands here.
-      lua_pushfstring(L, msgs.foreign_await, func_name);
+      StageMessage(L, msgs.foreign_await, func_name);
       return HostCallOutcome::Raise;
     }
     // Record that *this* resume step suspended for a Promise, so the
@@ -3181,7 +3419,7 @@ LuaRuntime::HostCallOutcome LuaRuntime::DeliverHostCallResult(
       return HostCallOutcome::Raise;
     }
   } catch (const std::exception& e) {
-    lua_pushfstring(L, msgs.bad_result, func_name, e.what());
+    StageMessage(L, msgs.bad_result, func_name, e.what());
     return HostCallOutcome::Raise;
   }
   return HostCallOutcome::Return1;
@@ -3205,14 +3443,9 @@ LuaRuntime::HostCallOutcome LuaRuntime::DeliverHostCallResult(
 //     *inserts* into host_functions_ — which rehashes it and invalidates the
 //     iterator (CR-12 F1).
 //
-// The owner is, however, live across the lua_pushfstring calls that *stage*
-// the error messages, and those allocate — so an LUA_ERRMEM under an exhausted
-// maxMemory longjmps past ~shared_ptr and leaks a reference (CR-13 F3). That
-// window is not new: `args` has always been in it, and the whole
-// HostCallOutcome dance exists because staging is the one thing that must
-// happen before the locals die. One more object in a known window; recorded
-// rather than fixed, because the alternatives (a second lookup, or staging
-// into C++ storage first) each reintroduce a hazard this file already closed.
+// Every message staged while these locals are alive goes through StageMessage,
+// so an exhausted maxMemory cannot longjmp past their destructors (this was
+// CR-13 F3's recorded window).
 LuaRuntime::HostCallOutcome LuaRuntime::RunHostCall(
     lua_State* L, LuaRuntime* runtime,
     // NOLINTNEXTLINE(performance-unnecessary-value-param): see above.
@@ -3291,10 +3524,19 @@ int LuaRuntime::LuaCallHostFunction(lua_State* L) {
 }
 
 namespace {
-// Serializes the function on top of the stack, which stays there.
-CompileResult DumpFunction(lua_State* L, const bool strip_debug) {
-  std::vector<uint8_t> bytecode;
-  const int status = lua_dump(L, [](lua_State*, const void* p, size_t sz, void* ud) -> int {
+// lua_dump's arguments, carried through the pcall. Plain data: the vector lives
+// in DumpFunction, so an ERRMEM longjmp skips no destructor.
+struct ProtectedDump {
+  std::vector<uint8_t>* bytecode;
+  int strip_debug;
+  int status;
+};
+
+// Trampoline for DumpFunction: [function, dump] -> [].
+int ProtectedDumpRunner(lua_State* L) {
+  auto* dump = static_cast<ProtectedDump*>(lua_touserdata(L, 2));
+  lua_settop(L, 1);  // lua_dump reads the function off the top
+  dump->status = lua_dump(L, [](lua_State*, const void* p, size_t sz, void* ud) -> int {
     auto* bc = static_cast<std::vector<uint8_t>*>(ud);
     const auto* bytes = static_cast<const uint8_t*>(p);
     // A std::bad_alloc here must not unwind across lua_dump's C frame; trap it
@@ -3305,8 +3547,32 @@ CompileResult DumpFunction(lua_State* L, const bool strip_debug) {
       return 1;
     }
     return 0;
-  }, &bytecode, strip_debug ? 1 : 0);
-  if (status != 0) {
+  }, dump->bytecode, dump->strip_debug);
+  return 0;
+}
+
+// Serializes the function on top of the stack, which stays there.
+//
+// Protected: lua_dump keeps a table of the strings it has written, and at depth
+// 0 there is no other pcall below it, so running out of `maxMemory` while that
+// table grew aborted the process.
+CompileResult DumpFunction(lua_State* L, const bool strip_debug) {
+  std::vector<uint8_t> bytecode;
+  ProtectedDump dump{&bytecode, strip_debug ? 1 : 0, 0};
+  if (!lua_checkstack(L, 3)) {
+    return std::string("Lua stack overflow while serializing bytecode");
+  }
+  const int function = lua_gettop(L);
+  lua_pushcfunction(L, ProtectedDumpRunner);  // light C function: never raises
+  lua_pushvalue(L, function);
+  lua_pushlightuserdata(L, &dump);            // a value, not an allocation
+  if (lua_pcall(L, 2, 0, 0) != LUA_OK) {
+    const char* message = lua_tostring(L, -1);
+    std::string error = message ? message : "failed to serialize bytecode";
+    lua_pop(L, 1);
+    return error;
+  }
+  if (dump.status != 0) {
     return std::string("failed to serialize bytecode (out of memory?)");
   }
   return bytecode;
@@ -3420,6 +3686,8 @@ int LuaRuntime::ProtectedCall(int nargs, int nresults) const {
   lua_pushcfunction(L_, MessageHandler);
   lua_insert(L_, base);  // move handler below the function
   const int status = lua_pcall(L_, nargs, nresults, base);
+  // While the scope is open: its exit forgets why the run was stopped.
+  if (status != LUA_OK) RestoreStopError(L_);
   lua_remove(L_, base);  // remove handler
   return status;
 }
@@ -3713,6 +3981,22 @@ void LuaRuntime::StageResumeValues(lua_State* thread,
   }
   StageArguments(args);
   lua_xmove(L_, thread, count);  // the caller reserved `count` slots on `thread`
+}
+
+// Undoes the stand-in DisarmMessageHandler raises for a stop it met too deep in
+// the stack: puts the stop's own error back in place of the one on top.
+void LuaRuntime::RestoreStopError(lua_State* L) const {
+  if (!raised_as_oom_) return;
+  if (lua_type(L, -1) != LUA_TSTRING ||
+      std::strcmp(lua_tostring(L, -1), "not enough memory") != 0) {
+    return;
+  }
+  lua_pop(L, 1);
+  if (abort_requested_) {
+    PushAbortError(L);
+  } else {
+    StageMessage(L, "%s", stop_reason_ != nullptr ? stop_reason_ : limit_raised_);
+  }
 }
 
 // Captures the error object at the top of L's stack: records the structured
@@ -5021,6 +5305,7 @@ std::optional<std::string> LuaRuntime::CloseCoroutine(const LuaThreadRef& thread
   {
     const ExecutionScope exec(this);
     close_status = lua_closethread(thread, L_);
+    if (close_status != LUA_OK) RestoreStopError(thread);
   }
 
   if (close_status == LUA_OK) return std::nullopt;
@@ -5110,6 +5395,7 @@ CoroutineResult LuaRuntime::ResumeCoroutine(const LuaThreadRef& thread_ref,
     const ExecutionScope exec(this);
     resume_status =
       lua_resume(thread, L_, static_cast<int>(args.size()), &nresults);
+    if (resume_status > LUA_YIELD) RestoreStopError(thread);
   }
 
   if (resume_status == LUA_YIELD) {
@@ -5331,6 +5617,7 @@ AsyncStepResult LuaRuntime::ResumeAsyncStep(const LuaThreadRef& thread_ref,
     const ExecutionScope exec(this);
     status = lua_resume(thread, L_,
                         static_cast<int>(args.size()), &nresults);
+    if (status > LUA_YIELD) RestoreStopError(thread);
   }
 
   if (status == LUA_YIELD) {

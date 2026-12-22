@@ -340,8 +340,8 @@ Metatabled Lua tables are kept as Lua registry references and wrapped in JS Prox
 
 **N-API layer:**
 - `LuaTableRefData` struct: holds `shared_ptr<LuaRuntime>`, `LuaTableRef`, and `LuaContext*` pointer
-- `CoreToNapi` handler for `LuaTableRef`: creates a JS Proxy with a target object, a non-enumerable `_tableRef` external for round-trip detection, and a handler with seven traps
-- Seven static trap functions (`TableRefGetTrap`, `TableRefSetTrap`, `TableRefHasTrap`, `TableRefOwnKeysTrap`, `TableRefGetOwnPropertyDescriptorTrap`, and since December 2026 `TableRefDeletePropertyTrap` and `TableRefDefinePropertyTrap`) each receive `LuaTableRefData*` via N-API function data
+- `CoreToNapi` handler for `LuaTableRef`: creates a JS Proxy with a target object, a non-enumerable `_tableRef` external for round-trip detection, and a handler with eight traps
+- Eight static trap functions (`TableRefGetTrap`, `TableRefSetTrap`, `TableRefHasTrap`, `TableRefOwnKeysTrap`, `TableRefGetOwnPropertyDescriptorTrap`, and since December 2026 `TableRefDeletePropertyTrap`, `TableRefDefinePropertyTrap` and `TableRefPreventExtensionsTrap`) each receive `LuaTableRefData*` via N-API function data
 - `NapiToCoreInstance` round-trip: detects `_tableRef` external on incoming objects (before the existing `_userdata` check) and reconstructs the `LuaTableRef`
 
 ### Design Decisions
@@ -635,7 +635,7 @@ degraded — `BigInt`/`Symbol` became `nil`, and `Date`/`Map`/`Set`/`Buffer`/
 | `BigInt` | integer | Throws if outside signed 64-bit range |
 | `Symbol` | — | Rejected with a descriptive error (cannot cross) |
 | `Buffer` | string | Binary-safe (embedded nulls preserved) |
-| `TypedArray` (any) | string | Raw bytes, honoring `byteOffset`/`byteLength` |
+| `TypedArray` (any), `DataView` | string | Raw bytes, honoring `byteOffset`/`byteLength` |
 | `ArrayBuffer` | string | Raw bytes |
 | `Date` | number | Epoch milliseconds (`getTime()`) |
 | `Map` | table | Keys stringified, matching plain-object behavior; values recurse |
@@ -653,7 +653,7 @@ integers round-trip exactly. Smaller integers remain `Number`.
 - Two free helpers: `IsInstanceOfGlobal` (uses `napi_instanceof` against a named
   global constructor — robust for `Map`/`Set`/`RegExp`, which have no dedicated
   N-API predicate) and `BinaryBytesToString` (copies Buffer/TypedArray/
-  ArrayBuffer bytes into a binary-safe `std::string`, guarding zero-length
+  DataView/ArrayBuffer bytes into a binary-safe `std::string`, guarding zero-length
   views).
 - `ConvertBuiltinType(value, depth, recurse)` centralizes the built-in
   conversions and takes a `recurse` callback so nested `Map`/`Set` elements pass
@@ -1360,7 +1360,9 @@ The environment is returned as an ordinary `LuaTableHandle`, not a distinct opaq
 
 **The hook-driven limitation is documented, not worked around.** Because the deadline is only examined between VM instructions, a single long-running C call — a huge `string.rep`, a blocking host callback — is not interrupted. Interrupting those would need a watchdog thread that can't safely touch the `lua_State`, or signal-based interruption; both are out of proportion to a Tier 3 convenience over an existing limit that already prevents true hangs.
 
-**Raised as an ordinary Lua error.** Like the instruction limit, `luaL_error` from the hook means a script's own `pcall` can observe the timeout. That is intentional: the budget is not refreshed by being caught, so the next loop aborts immediately and the script still terminates.
+**Raised once as an ordinary Lua error, then enforced.** A script's own `pcall` can observe the timeout, or the instruction limit, or a cancel, and return what it has. The budget is not refreshed by being caught: at the next count event the run is stopped the way `abort()` stops one, raised again at every instruction until the outermost call has unwound (`EnforceLimits`, `RaiseIfStopping`; December 2026). Until then each event raised one more catchable error, and `while true do pcall(f) end` needed fewer instructions than an interval to carry on, so it ran forever.
+
+**Three routes around the count hook are closed.** The hook counts per coroutine, so a script nesting short-lived coroutines reached no event at all: `coroutine.create` and `coroutine.wrap` check the limits themselves. Lua runs an `xpcall` handler inside the hook that raised, where no further hook fires, so a handler that loops could not be stopped: the innermost `xpcall`'s handler is replaced before the raise (`DisarmMessageHandler`), unless it is `debug.traceback`. And a coroutine that carries its own copy of the hook is armed when the error is raised in it. A `__gc` finalizer that never returns stays out of reach: Lua disables hooks for the whole of it.
 
 ---
 

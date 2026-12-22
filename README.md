@@ -566,7 +566,7 @@ lua.execute_script("return math.type(big)"); // "integer"
 lua.set_global("when", new Date(1234));
 lua.execute_script("return when"); // 1234
 
-// Buffer / TypedArray / ArrayBuffer -> binary-safe Lua string
+// Buffer / TypedArray / DataView / ArrayBuffer -> binary-safe Lua string
 lua.set_global("buf", Buffer.from("hello"));
 lua.execute_script("return #buf"); // 5
 
@@ -586,7 +586,7 @@ Full JavaScript → Lua mapping for built-in types:
 | JavaScript type                         | Lua result       | Notes                                             |
 | --------------------------------------- | ---------------- | ------------------------------------------------- |
 | `BigInt`                                | `integer`        | Throws if outside signed 64-bit range             |
-| `Buffer` / `TypedArray` / `ArrayBuffer` | `string`         | Raw bytes, binary-safe (honors `byteOffset`)      |
+| `Buffer` / `TypedArray` / `DataView` / `ArrayBuffer` | `string` | Raw bytes, binary-safe (honors `byteOffset`) |
 | `Date`                                  | `number`         | Epoch milliseconds                                |
 | `Map`                                   | `table`          | Keys stringified; values convert recursively      |
 | `Set`                                   | `table` (array)  | Values convert recursively                        |
@@ -1069,6 +1069,13 @@ limit bounds the whole call tree. Coroutines created inside a script (including
 via `coroutine.create`) inherit the limit. Enforcement is approximate to within
 ~1000 instructions (the sampling granularity of the hook). Set to `0` or omit
 for unlimited execution.
+
+A script can catch the error with `pcall`, once: it then has about another 1000
+instructions to finish. If it is still running after that, the run is stopped
+for good and catching no longer helps, so `while true do pcall(work) end` ends
+like any other runaway loop. The same goes for `timeout` and `cancel()`. The
+exception is a `__gc` finalizer that never returns, which Lua gives no way to
+interrupt.
 
 #### Wall-Clock Timeout
 

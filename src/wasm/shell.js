@@ -32,7 +32,8 @@ const core = await createCore();
 // Intrinsics, captured before any user code can run. The brand checks below
 // call these directly so that a patched global, a `Symbol.hasInstance` or a
 // shadowing own property cannot change what a value is taken to be.
-const { apply: reflectApply, construct: reflectConstruct, set: reflectSet, deleteProperty: reflectDelete } = Reflect;
+const { apply: reflectApply, construct: reflectConstruct, set: reflectSet, deleteProperty: reflectDelete,
+  defineProperty: reflectDefine } = Reflect;
 const defineProperty = Object.defineProperty;
 const freeze = Object.freeze;
 const ProxyCtor = Proxy;
@@ -52,6 +53,10 @@ const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
 const typedArrayBuffer = getter(typedArrayProto, 'buffer');
 const typedArrayOffset = getter(typedArrayProto, 'byteOffset');
 const typedArrayLength = getter(typedArrayProto, 'byteLength');
+const dataViewProto = DataView.prototype;
+const dataViewBuffer = getter(dataViewProto, 'buffer');
+const dataViewOffset = getter(dataViewProto, 'byteOffset');
+const dataViewLength = getter(dataViewProto, 'byteLength');
 const arrayBufferLength = getter(ArrayBuffer.prototype, 'byteLength');
 const isView = ArrayBuffer.isView;
 const isArray = Array.isArray;
@@ -491,6 +496,12 @@ const handleFunction = (name, rootKey, owner, body) =>
   nativeFunction(rootedFunction(name, rootKey, owner, body));
 
 const TABLE_METHODS = ['get', 'get_ref', 'set', 'has', 'length', 'pairs', 'ipairs', 'keys', 'release'];
+// Native: SetField's rule. Storing `__proto__` makes an own property instead of
+// changing the prototype.
+const storeField = (object, key, value) => (key === '__proto__'
+  ? reflectDefine(object, key, { value, writable: true, enumerable: true, configurable: true })
+  : reflectSet(object, key, value));
+
 const TABLE_TRAPS = {
   get: 'trapGet',
   set: 'trapSet',
@@ -499,6 +510,7 @@ const TABLE_TRAPS = {
   getOwnPropertyDescriptor: 'trapGetOwnPropertyDescriptor',
   deleteProperty: 'trapDeleteProperty',
   defineProperty: 'trapDefineProperty',
+  preventExtensions: 'trapPreventExtensions',
 };
 
 const host = {
@@ -843,12 +855,8 @@ const host = {
         return new U8(reflectApply(typedArrayBuffer, value, []),
           reflectApply(typedArrayOffset, value, []), reflectApply(typedArrayLength, value, []));
       }
-      // A DataView. The native binding asks N-API for it as a Buffer, which
-      // N-API first agrees it is and then refuses to read, so every door that
-      // takes bytes fails on one with this message. Kept, not improved on: a
-      // program must meet the same answer on both targets (plan, D2). In place
-      // as a silent conversion from slice 1 until slice 6's diff found it.
-      throw host.newError(0, 'Invalid argument');
+      return new U8(reflectApply(dataViewBuffer, value, []),
+        reflectApply(dataViewOffset, value, []), reflectApply(dataViewLength, value, []));
     } catch (error) {
       thrown = { value: error };
       return FAILED;
@@ -870,12 +878,10 @@ const host = {
   set(object, key, value) {
     try { return reflectSet(object, key, value); } catch (error) { thrown = { value: error }; return FAILED; }
   },
-  // Native: SetField.
+  // Native: SetField and TrySetField. False if the object refused it.
   setField(object, key, value) {
     try {
-      if (key !== '__proto__') return reflectSet(object, key, value);
-      defineProperty(object, key, { value, writable: true, enumerable: true, configurable: true });
-      return true;
+      return storeField(object, key, value);
     } catch (error) {
       thrown = { value: error };
       return FAILED;
@@ -1188,7 +1194,7 @@ class SharedTableImpl {
         if (args.length < 2 || typeof args[0] !== 'string') {
           throw makeError(TypeError, 'set(key, value) requires a string key and a value', door);
         }
-        reflectSet(this.#value, args[0], args[1]);
+        storeField(this.#value, args[0], args[1]);
         this.#propagate(door);  // a failed push throws after every other context is updated
         return undefined;
       },
