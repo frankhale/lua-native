@@ -256,6 +256,12 @@ export const NOT_COUNTED = {
   context_constructor: 'A member of AddonData: one reference for the life of the '
     + 'addon instance, by design, so the exported class survives.',
   shared_table_constructor: 'As above.',
+  reflect_set: 'As above: the built-in `Reflect.set`, taken once at load.',
+  object_prototype: 'As above: `Object.prototype`.',
+  object_to_string: 'As above: `Object.prototype.toString`.',
+  map_size: 'As above: the getter behind `Map.prototype.size`.',
+  set_size: 'As above: the getter behind `Set.prototype.size`.',
+  regexp_source: 'As above: the getter behind `RegExp.prototype.source`.',
   object: 'A field of UserdataEntry, counted through `userdata` rather than on its '
     + 'own — one entry holds exactly one, so a second column would always equal '
     + 'the first.',

@@ -59,6 +59,8 @@ import {
   callScopeClassification, occupancyPolicySites, coreCallGuarding, scannerCoverage,
 } from './invariants.mjs';
 import { livenessGuarding } from './liveness-guarding.mjs';
+import { functionsOf } from './guarded-paths.mjs';
+import { reentryGuarding, NATIVE_REENTRY_RULINGS } from './root-causes.mjs';
 import { stripTsComments, interfaceBody, optionKeys, methodSignatures } from './surface-census.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -85,6 +87,7 @@ const SPLIT_HELPERS = [
   'ReadEnvironmentOptions', 'ResolveAsyncCallTarget', 'AttachToAwaitedPromise',
   'ReleaseObjectHandle', 'ObjectToCore',
   'ArrayToNapi', 'TableToNapi', 'FunctionRefToNapi', 'TableRefToNapi',
+  'ReadTableSource', 'BuiltinKindOf', 'ResultsToPromiseValue',
 ];
 const USER_JS = new RegExp(
   'js::Get\\(|js::GetIndex\\(|js::Call\\(|js::CallWithThis\\(|js::Has\\(|js::Keys\\(|'
@@ -141,6 +144,45 @@ export const WASM_JUSTIFIED_ESCAPES = {
 
 export function wasmCoreCallGuarding() {
   return coreCallGuarding({ path: WASM, justified: WASM_JUSTIFIED_ESCAPES, foreign: JS_LAYER_CALL });
+}
+
+// The host's JavaScript, as this binding reaches it: the functions of js.h that
+// run some. `ObjectKindOf` and `BuiltinKindOf` read a prototype, `Length` and
+// `IsArray` a property, and a Proxy can answer all four.
+const JS_LAYER_RUNS = /js::(?:Get|GetField|GetIndex|Call|CallWithThis|Has|Keys|Construct|ToString|Length|IsArray|ObjectKindOf|BuiltinKindOf|HasOwn|ArrayFrom)\(|\.Resolve\(/;
+
+const LIFECYCLE = 'construction: no operation can be under way';
+const WASM_COVERED = {
+  CreateJsCallbackWrapper: 'Lua is executing: it is the body of a host function call',
+  CreateConstructorWrapper: 'Lua is executing: it is the body of a class constructor call',
+  InstallRuntimeHandlers: 'Lua is executing: the handlers it defines are called from Lua',
+  StageJsError: 'called only from inside a host function call, or under a claim',
+  Create: LIFECYCLE, Construct: LIFECYCLE, SubscribeShared: LIFECYCLE,
+};
+
+const native = (site) => `As the native binding's. ${NATIVE_REENTRY_RULINGS[site]}`;
+const WASM_REENTRY_RULINGS = {
+  'LuaContext::AttachToAwaitedPromise -> js::CallWithThis': native('LuaContext::AttachToAwaitedPromise -> Call'),
+  'LuaContext::SettleFinishedRun -> Resolve': native('LuaContext::SettleFinishedRun -> Resolve'),
+  'LuaContext::SettlePlainYield -> Resolve': native('LuaContext::SettlePlainYield -> Resolve'),
+  'ResolvedPromise -> Resolve': native('CoroAsyncIteratorNext -> Resolve'),
+  'CoroAsyncIteratorNext -> js::Get': native('CoroAsyncIteratorNext -> Get'),
+  'CoroAsyncIteratorNext -> js::CallWithThis': native('CoroAsyncIteratorNext -> Call'),
+  'CoroStepToIterResult -> js::Get': native('CoroAsyncNextMap -> Get'),
+  'CoroStepToIterResult -> js::GetIndex': native('CoroAsyncNextMap -> Get'),
+  'CoroStepToIterResult -> js::Has': native('CoroAsyncNextMap -> Get'),
+  'CoroStepToIterResult -> js::Length': native('CoroAsyncNextMap -> Get'),
+  'CoroStepToIterResult -> js::ToString': native('CoroAsyncNextMap -> Get'),
+  'LuaContext::Pcall -> js::Call': native('LuaContext::Pcall -> Call'),
+  'TableRefGetTrap -> js::Get': native('TableRefGetTrap -> Get'),
+  'Args::Args -> js::Length': 'The array of arguments, which the shell made for this call.',
+};
+
+export function wasmReentry() {
+  return reentryGuarding({
+    fns: functionsOf(WASM), hazard: JS_LAYER_RUNS, foreign: /(?:\bjs::|\.)$/,
+    covered: WASM_COVERED, rulings: WASM_REENTRY_RULINGS,
+  });
 }
 
 export function wasmScannerCoverage() {
@@ -303,14 +345,18 @@ export const KEY_LEDGER = {
   native: {
     Array: 'a global, for `Array.from`', Map: 'a global, for `tableAs: "map"`',
     Object: 'a global, for `Object.defineProperty`', Proxy: 'a global', Symbol: 'a global',
+    Reflect: 'a global, for `Reflect.set`; the shell has its own',
     asyncIterator: '`Symbol.asyncIterator`', iterator: '`Symbol.iterator`',
     defineProperty: '`Object.defineProperty`', from: '`Array.from`',
+    prototype: '`Object.prototype` and three others, taken at load; the shell has its own',
+    getOwnPropertyDescriptor: 'as `prototype`: how a getter is taken off one',
+    toString: '`Object.prototype.toString`, likewise',
+    buffer: 'a view\'s, to tell a detached one from an empty one; the shell is told by the engine',
+    length: 'a proxied array\'s, which N-API will not measure; `js::Length` reads every array\'s',
     init: 'the module export, read back to brand a context',
     set_global: 'the context\'s own public method, called by a shared table',
   },
-  wasm: {
-    length: 'an array\'s length, read through `js::Get` in one place; natively `Array::Length()`',
-  },
+  wasm: {},
 };
 
 const sortedKeys = (iterable) => [...new Set(iterable)].sort();
@@ -500,6 +546,12 @@ export const WASM_INVARIANTS = [
     title: 'WASM binding paths that reach the core without establishing the state is still there',
     compute: wasmLiveness,
     note: 'As liveness-guarding. An UNCHECKED row is not a defect today; a NEW one is a review item. Compare the native row of the same name first.',
+  },
+  {
+    id: 'wasm:reentry-guarding',
+    title: 'Every place the host\'s JavaScript can run inside an operation of the WASM binding holds a claim on the state',
+    compute: wasmReentry,
+    note: 'As reentry-guarding. A site that is guarded natively and EXPOSED here is a fix that was made to one binding.',
   },
   {
     id: 'wasm:brand-rule',

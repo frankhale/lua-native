@@ -59,7 +59,8 @@ mention either. The doors
 were found by deriving them from the source rather than from this list (T2), and
 the list is now: `dofile`, `loadfile`, `searchers[2]`, `searchers[3]`,
 `searchers[4]`, `loadlib`, `searchpath` — plus `io`'s and `os`'s file functions
-where those libraries are loaded.
+where those libraries are loaded. (`io.tmpfile` was missing from it until
+December 2026.)
 
 None of this changes what `'safe'` *claims*: it says it is not a sandbox, and it
 is not. What changed is that the worst case is now stated accurately.
@@ -127,6 +128,32 @@ load(string.dump(f))                   -> nil      (bytecode off by default)
 > **`'safe'` was not tightened in place**, deliberately: it would break every
 > caller that uses `require` under it. `'safe'` keeps its documented meaning
 > (all but `io`/`os`/`debug`) and its documented caveat.
+
+**Two things outlast `maxInstructions` and `timeout`, even here.** Lua checks
+them between instructions and not inside a C function, so one long library call
+(a `string.find` whose pattern backtracks heavily) runs to its end. And it runs
+`__gc` finalizers with hooks switched off, so one that never returns cannot be
+stopped. Everything else a script can do to dodge a limit, `pcall` included, is
+stopped (December 2026). Where the author may be hostile and a hang is not
+acceptable, run the script in a separate process that you can kill.
+
+**What a script hands you is counted as well (December 2026).** Lua holds a
+table once however many places refer to it, and the copy made for JavaScript has
+one for each. Until then a script could return, yield or pass to a callback a
+value that cost it a kilobyte and the host a gigabyte, inside every limit. Each
+limit now covers the copy, with its usual message:
+
+- `maxInstructions` also bounds the number of values copied: the limit, plus one
+  for every 8 bytes the state holds.
+- `maxMemory` also bounds the size of the copy, priced as Lua would price it: the
+  limit, or what the state holds if that is more.
+- `timeout` and `cancel()` are looked at while the copy is made.
+
+A value that shares nothing is never refused by the first two, because the script
+had to build it. Copies passed to a callback draw on the run they are part of; a
+result is copied under a budget of its own. Set `maxMemory` where the script is
+not yours: `maxInstructions` alone counts one long string in a thousand places as
+a thousand values and does not look at how long it is.
 
 Omitting `libraries` entirely gives a **bare state** with no standard library at
 all, which is sealed by construction and is the right choice when the script
@@ -274,11 +301,12 @@ document is a complete answer to "what should I not rely on". Full detail is on
 |---|---|---|
 | JS → Lua | `null`/`undefined` in an **array** truncates the Lua sequence at that index | **yes** |
 | JS → Lua | `null` as an object value removes the key | **yes** |
-| JS → Lua | a **`Map`**'s keys are stringified, so `1` and `"1"` collide and `true` becomes `"true"` | **yes** |
+| JS → Lua | a **`Map`**'s keys are stringified, so `1` and `"1"` collide and `true` becomes `"true"` | **yes**; strict conversion refuses a collision, not a key that is only renamed |
 | JS → Lua | a circular reference is refused; nesting past 100 levels is refused | no — throws |
 | Lua → JS | a table key that is neither string nor number is dropped | **yes** |
 | Lua → JS | a string key and an integer key with the same text collide | **yes** |
-| Lua → JS | a table key whose **bytes** are not valid UTF-8, or contain a NUL, cannot become a JS property name | **yes** |
+| Lua → JS | a table key whose **bytes** are not valid UTF-8 cannot become a JS property name | **yes** |
+| Lua → JS | a string longer than a JavaScript string can be is refused: about 512 MB in Node, less if the context runs out of memory first (`binaryStrings` has no such limit for a value; a key is always text) | no — throws |
 | Lua → JS | an integer outside ±(2^53−1) arrives as a `BigInt`, so `typeof` is not stable | no — a type change, visible |
 
 **The byte-key row was added August 6, 2026 (CR-23 F1)**, and it is the nastiest
@@ -288,16 +316,14 @@ unusual:
 ```js
 lua.execute_script('return {["\xFF"]="a", ["\xFE"]="b"}')
 // → { "�": "a" }   — two distinct Lua keys, one JS property, one value gone
-
-lua.execute_script('return {["a\0b"]="v1", ["a"]="v2"}')
-// → { "a": "v1" }       — the NUL key truncates onto the plain one
 ```
 
 A JS property name is *text*; a Lua key is *bytes*. Anything not strictly valid
 UTF-8 has each bad byte replaced with U+FFFD (including overlong encodings and
 lone surrogates — `"\xED\xA0\x80"` comes back as three replacement characters),
-and an embedded NUL truncates the name there. Either way two keys can land on
-one property, and which value survives depends on table order.
+so two keys can land on one property, and which value survives depends on table
+order. (A key holding a NUL used to be cut short there as well. Since December
+2026 it arrives whole.)
 
 **`binaryStrings` does not help here, and §2's "table keys are unaffected" is
 about the mode, not about safety** — a key is decoded as text in every mode,

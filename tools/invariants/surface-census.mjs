@@ -482,6 +482,12 @@ export const TRIGGER_DISPOSITION = [
   { match: /new performance claim in shipped docs/i,
     verdict: 'FAILS-CLOSED: perf-claims reports UNCLAIMED and the suite goes red' },
   { match: /new occupancy policy/i, verdict: 'FAILS-CLOSED: the generative assert in RejectIfOccupied' },
+  { match: /reads from or calls the host's JavaScript/i,
+    verdict: 'FAILS-CLOSED: reentry-guarding reports EXPOSED, in both bindings' },
+  { match: /new Lua API call in the core that can raise/i,
+    verdict: 'FAILS-CLOSED: raising-calls reports EXPOSED or UNRESERVED' },
+  { match: /new way for a value to be copied out of Lua/i,
+    verdict: 'FAILS-CLOSED: conversion-metering reports EXPOSED' },
   { match: /Lua version bump/i,
     verdict: 'MANUAL: the reference moves; nothing in this repository can detect '
       + 'that the vcpkg port changed underneath it' },
@@ -524,6 +530,30 @@ export const FRAME_LEDGER = {
     + 'lambda body can call, and an over-approximation with a stated reason is '
     + 'worth more than a tighter scan nobody can check. `userdata_gc_callback_` '
     + 'is the same shape but its frame (`UserdataGC`) is covered anyway.',
+  StateSetupRunner:
+    'Runs the constructor\'s `luaL_openselectedlibs` and `InitState` under a '
+    + 'pcall. The predicate reaches it because InitState calls '
+    + 'InstallExecutionHook, which reads `debug_hook_` — but only to compute a '
+    + 'hook mask, and the member is still null: no handler can be installed on a '
+    + 'runtime whose constructor has not returned. So no user code can run, or '
+    + 'throw, inside this frame.',
+  LuaCoroutineCreate:
+    'Checks the limits, then runs the library\'s own `coroutine.create`. The '
+    + 'predicate reaches it as it does StateSetupRunner: EnforceLimits calls '
+    + 'InstallExecutionHook, which reads `debug_hook_` to compute a mask and '
+    + 'never calls it. An abort\'s error value may be pushed here, and '
+    + 'PushAbortError contains any C++ throw from that. No user JS runs in it. '
+    + 'That its answers match the stock function is what the oracle\'s coroutine '
+    + 'cases compare.',
+  LuaCoroutineWrap:
+    'As LuaCoroutineCreate, for `coroutine.wrap`.',
+  ProtectedConvertRunner:
+    'Copies one value out of Lua under a pcall. Reached as StateSetupRunner is: '
+    + 'the conversion is counted, a limit met there calls StopConversion, and that '
+    + 'installs the hook that ends the run, which reads `debug_hook_` to compute a '
+    + 'mask and never calls it. No user JS runs in it: the converters see the '
+    + 'value after this frame has returned. The C++ throws that do cross it are '
+    + 'the limits\' own, caught in its `try`, and `conversion-limits` drives them.',
 };
 
 // ---------------------------------------------------------------------------

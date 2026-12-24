@@ -20,6 +20,11 @@ namespace lua_core {
 
 struct LuaValue;
 using LuaPtr = std::shared_ptr<LuaValue>;
+
+// `e.what()` for a message: running out of memory in C++ reads as it does in
+// Lua, and not as the name of a C++ class.
+const char* FailureText(const std::exception& e) noexcept;
+
 using LuaArray = std::vector<LuaPtr>;
 // Ordered, so that a converted table's keys arrive in one order on every target:
 // a hash map's order is the platform's string hash, which is not the same on a
@@ -299,6 +304,16 @@ class PropertyAccessDenied : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+/// A Lua error that stands for a JavaScript one, thrown by the operations that
+/// report failure as an exception. `id` is the `kJsErrorIdField` the binding
+/// stamped on the error value when it raised it.
+class RaisedJsError : public std::runtime_error {
+ public:
+  RaisedJsError(const std::string& message, const std::int64_t error_id)
+      : std::runtime_error(message), id(error_id) {}
+  std::int64_t id;
+};
+
 enum class CoroutineStatus {
   Suspended,
   Running,
@@ -306,6 +321,8 @@ enum class CoroutineStatus {
 };
 
 struct CoroutineResult {
+  // What the coroutine is *now*, which an `error` does not settle: one refused
+  // before it ran (an argument that would not convert) is still Suspended.
   CoroutineStatus status = CoroutineStatus::Dead;
   std::vector<LuaPtr> values;
   std::optional<std::string> error;
@@ -434,12 +451,20 @@ public:
                                              bool strip_debug = false,
                                              const std::string& chunk_name = "") const;
   [[nodiscard]] CompileResult CompileFile(const std::string& filepath,
-                                           bool strip_debug = false) const;
+                                           bool strip_debug = false,
+                                           const std::string& chunk_name = "") const;
   [[nodiscard]] ScriptResult LoadBytecode(const std::vector<uint8_t>& bytecode,
                                            const std::string& chunk_name = "bytecode") const;
 
   void SetGlobal(const std::string& name, const LuaPtr& value) const;
   void RegisterFunction(const std::string& name, Function fn);
+  // The same, for a function that answers to `key` rather than to its global's
+  // name, so that registering the name again leaves references to the earlier
+  // function calling the earlier function. Messages show `key` up to a NUL. The
+  // entry goes when Lua collects the last reference; false if that has happened
+  // already, because a `__newindex` on `_G` did not keep the closure.
+  [[nodiscard]] bool RegisterFunction(const std::string& name, const std::string& key,
+                                      Function fn);
 
   [[nodiscard]] LuaPtr GetGlobal(const std::string& name) const;
 
@@ -479,9 +504,12 @@ public:
   // value" attributed it to an operation the caller never performed. Every
   // later step really is a resume — the awaited promise's result — so the
   // default is the right answer for all but the opening call.
+  //
+  // `close_on_error` says the thread belongs to this run and dies with it, so a
+  // failure closes its to-be-closed variables, as the pcall doors do.
   [[nodiscard]] AsyncStepResult ResumeAsyncStep(const LuaThreadRef& thread_ref,
       const std::vector<LuaPtr>& args, bool arg_is_error,
-      const char* arg_role = "resume value");
+      const char* arg_role = "resume value", bool close_on_error = false);
   /// Close a coroutine (P3): run its pending to-be-closed variables
   /// (`local x <close> = …`) and mark the thread dead, over `lua_closethread`.
   ///
@@ -499,7 +527,12 @@ public:
   ///
   /// Closing an already-dead or already-closed coroutine is a no-op that
   /// succeeds — a close is a statement about the end state, so making it
-  /// idempotent is what lets a caller close defensively.
+  /// idempotent is what lets a caller close defensively. One that died with an
+  /// error still has handlers to run, and only an error of *theirs* is returned:
+  /// the caller has already been given the coroutine's own.
+  ///
+  /// Throws std::runtime_error if the coroutine is running, or is waiting on
+  /// one it resumed: it has live frames and is not closed.
   [[nodiscard]] std::optional<std::string> CloseCoroutine(const LuaThreadRef& thread_ref) const;
 
   void SetAwaitDriverMode(bool enabled);
@@ -521,10 +554,12 @@ public:
   // traceback appended — exactly as a throwing host function's is delivered.
   //
   // The request is raised at the first of: the end of the hook dispatch it was
-  // made from, the return of the host callable it was made from, or the next
-  // hook event on the main state or on the thread it was made on. It is
-  // **re-raised** at every later event on those threads — both are armed with a
-  // count hook at interval 1 — so a `pcall` in the script cannot swallow it.
+  // made from, the return of the host callable it was made from, the next
+  // coroutine created, or the next hook event on the main state or on the
+  // thread it was made on. It is **re-raised** at every later event on those
+  // threads — both are armed with a count hook at interval 1 — so a `pcall` in
+  // the script cannot swallow it. A limit and cancel() stop a run the same way
+  // (EnforceLimits).
   // It ends when the outermost ExecutionScope exits, which is when the run the
   // caller made has fully unwound; the hooks are then restored. The first
   // request of a run wins; later ones are ignored.
@@ -849,6 +884,23 @@ public:
   // "is this class usable" needs a test that distinguishes that residue from a
   // completed registration; the registry probe alone does not.
 
+  // --- What a copy out of Lua costs ---
+  //
+  // The running cost of one conversion, which the limits are applied to; see
+  // ChargeConversion. Every conversion the core makes keeps its own. The one a
+  // caller sees is for a conversion it assembles itself out of several core
+  // calls, which would otherwise each start again from nothing: take one from
+  // BeginConversion and pass it to each.
+  struct ConversionTally {
+    std::uint64_t values = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t ticks = 0;  // since the clock was last read
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+  };
+  [[nodiscard]] ConversionTally BeginConversion() const;
+  // The least any value occupies in Lua: an array slot.
+  static constexpr size_t kMinValueBytes = 8;
+
   // Table reference operations (for metatabled tables preserved as refs).
   // The plain-string variants coerce a numeric-looking key to an integer key
   // (Proxy path, where JS property keys are always strings); the *Keyed variants
@@ -893,7 +945,10 @@ public:
   // iterator: keys up front (no cursor may outlive the traversal), values read
   // one at a time as the caller advances.
   [[nodiscard]] std::vector<LuaPtr> TableKeys(int registry_ref) const;
-  [[nodiscard]] std::vector<std::pair<LuaPtr, LuaPtr>> TablePairs(int registry_ref) const;
+  // `carried` is for a caller reading a table of tables one level at a time
+  // (tableAs: 'map'): every level's cost goes to the one tally. See ConversionTally.
+  [[nodiscard]] std::vector<std::pair<LuaPtr, LuaPtr>> TablePairs(
+      int registry_ref, ConversionTally* carried = nullptr) const;
   [[nodiscard]] std::vector<std::pair<int64_t, LuaPtr>> TableIPairs(int registry_ref) const;
   void ReleaseTableRef(int registry_ref);
 
@@ -1053,7 +1108,8 @@ public:
   //     three host bridges, LuaPrint/LuaIoWrite, JsSearcher, the userdata and
   //     class metamethods, MessageHandler, AsyncContinuation, the debug hook;
   //     everything inside a RunProtected thunk; PushLuaValueProtected
-  //     (documented static precondition); the constructor's InitState and
+  //     (documented static precondition); StageArguments and LoadFileProtected
+  //     (their callers open it); the constructor's InitState and
   //     library opening, where the state is fresh and no finalizable object can
   //     exist yet; and the non-allocating reads (lua_rawgeti, lua_next,
   //     lua_sethook, luaL_unref, lua_setupvalue).
@@ -1364,6 +1420,8 @@ private:
   // cannot survive a state it does not describe; the ref dies with the registry
   // it indexes.
   int io_synthesized_ref_ = LUA_NOREF;
+  // Classes registered so far, which bounds a walk up any inheritance chain.
+  mutable int class_count_ = 0;
   std::shared_ptr<FileReader> file_reader_;        // null = real filesystem
   bool allow_bytecode_ = true;          // false = reject binary chunks
   bool filesystem_allowed_ = true;      // false = every host file door refuses
@@ -1406,11 +1464,10 @@ private:
 
   // Execution time limits (see SetMaxInstructions). instruction_count_ tallies
   // the VM instructions run in the current execution and resets at each entry
-  // point; the hook increments it by instruction_hook_interval_ each time it
-  // fires (LUA_MASKCOUNT granularity) and raises once max_instructions_ is hit.
+  // point; the hook adds the firing thread's own interval to it, and a new
+  // coroutine adds one (GuardThreadCreation). See EnforceLimits.
   std::uint64_t max_instructions_ = 0;           // 0 = unlimited
   mutable std::uint64_t instruction_count_ = 0;  // instructions run this execution
-  mutable int instruction_hook_interval_ = 1000;  // count-hook firing granularity
 
   // Wall-clock timeout (see SetTimeout). deadline_ is the instant the current
   // execution must finish by; it is only read when timeout_ms_ > 0.
@@ -1469,8 +1526,41 @@ private:
   int abort_saved_mask_ = 0;
   int abort_saved_count_ = 0;
 
-  // Run by the outermost ExecutionScope on exit: ends an abort and restores
-  // the hooks it armed, and drops the debug-thread record, which can only be
+  // A limit's or cancel()'s state (see EnforceLimits). `limit_raised_` is
+  // the one catchable error this run has been given, or nullptr. `stop_reason_` is set
+  // when it carried on regardless: raised again at every event until the
+  // outermost ExecutionScope exits, like an abort. A literal, because it is
+  // raised from frames that may hold nothing with a destructor.
+  mutable const char* limit_raised_ = nullptr;
+  mutable const char* stop_reason_ = nullptr;
+  // The error in flight is DisarmMessageHandler's out-of-memory stand-in.
+  mutable bool raised_as_oom_ = false;
+  void RaiseIfStopping(lua_State* L) const;
+  void EnforceLimits(lua_State* L, std::uint64_t instructions) const;
+  void ArmForStop(lua_State* L) const;
+  void DisarmMessageHandler(lua_State* L) const;
+  void RestoreStopError(lua_State* L) const;
+  void RestoreThreadHook(lua_State* L) const;
+
+  // The coroutine library's own create and wrap, behind LuaCoroutineCreate and
+  // LuaCoroutineWrap. nullptr when that library is not loaded.
+  lua_CFunction coroutine_create_ = nullptr;
+  lua_CFunction coroutine_wrap_ = nullptr;
+  void InstallLimitGuards(lua_State* L);
+  static void GuardThreadCreation(lua_State* L);
+  static int LuaCoroutineCreate(lua_State* L);
+  static int LuaCoroutineWrap(lua_State* L);
+
+  // The base library's xpcall, behind LuaXpcall, and whether a script has
+  // called it since this state was made (DisarmMessageHandler).
+  static constexpr int kMaxHandlerSearch = 10000;
+  lua_CFunction stock_xpcall_ = nullptr;
+  lua_CFunction stock_traceback_ = nullptr;
+  bool xpcall_used_ = false;
+  static int LuaXpcall(lua_State* L);
+
+  // Run by the outermost ExecutionScope on exit: ends an abort or a limit's
+  // stop, and restores the hooks it armed, and drops the debug-thread record, which can only be
   // stale once no Lua is running. Allocation-free and non-raising.
   void OnOutermostExit() const noexcept;
   // Pushes the abort's error value onto L, protected; falls back to a fixed
@@ -1516,6 +1606,13 @@ private:
   }
 
   void InitState();
+  // Opens the libraries and runs InitState under a pcall; see the definition.
+  struct StateSetup {
+    LuaRuntime* runtime;
+    int library_mask;
+  };
+  void OpenState(int library_mask);
+  static int StateSetupRunner(lua_State* L);
   // Starts a fresh per-execution budget: clears the instruction tally and, when
   // a timeout is configured, sets the wall-clock deadline. Called only by
   // ExecutionScope, at the outermost entry into Lua, so the two limits stay in
@@ -1550,6 +1647,9 @@ private:
   static int UserdataMethodCall(lua_State* L);
   static int ClassIndex(lua_State* L);
   static int AsyncContinuation(lua_State* L, int status, lua_KContext ctx);
+  static void ReportThreadError(lua_State* L);
+  bool CloseThreadRaised(lua_State* thread) const;
+  std::string AsyncStepError(lua_State* thread, bool close) const;
 
   // Outcome of a host-function bridge body, decided while C++ objects are still
   // alive and acted on only after they have been destroyed. lua_error/lua_yieldk
@@ -1581,11 +1681,10 @@ private:
 
   // The two halves of `__index`: a method (own table, or the class chain), then
   // a host property. Each returns having destroyed its own C++ locals.
-  static bool PushUserdataMethod(lua_State* L, int ref_id, const char* key,
-                                 bool& has_method_table);
-  static bool PushMethodClosure(lua_State* L, int methods_idx, const char* key);
-  static bool PushClassMethod(lua_State* L, const char* class_name, const char* key,
-                              bool& has_methods);
+  static bool PushUserdataMethod(lua_State* L, int ref_id, bool& has_method_table);
+  static bool PushMethodClosure(lua_State* L, int methods_idx);
+  static bool PushClassMethod(lua_State* L, const LuaRuntime* runtime,
+                              const char* class_name, bool& has_methods);
   static bool StagePropertyRead(lua_State* L, const LuaRuntime* runtime, int ref_id,
                                 const char* key, bool has_methods, bool with_position);
 
@@ -1595,6 +1694,9 @@ private:
   // string.
   static int MessageHandler(lua_State* L);
   int ProtectedCall(int nargs, int nresults) const;
+  // Calls the function and `nargs` arguments on top of the stack, and returns its
+  // results or its error message. Pops all of it either way.
+  [[nodiscard]] ScriptResult CallAndCollect(int nargs) const;
   std::string CaptureError(lua_State* L) const;
   // CaptureError's display-string half, without the side effect of recording
   // the structured value. See the definition.
@@ -1603,6 +1705,7 @@ private:
   // Used by all four protected barriers so none of them can invent a cause
   // again (CR-18 F1).
   [[nodiscard]] std::string ProtectedFailureMessage() const;
+  [[noreturn]] void ThrowProtectedFailure() const;
 
   // Runs a pre-pushed C trampoline (function + nargs already on the stack) under
   // lua_pcall so a raising metamethod becomes a std::runtime_error rather than a
@@ -1637,6 +1740,44 @@ private:
   // called into); a value living on another thread is copied across first, which
   // is equivalent because the registry the refs land in is shared.
   LuaPtr ToLuaValueProtected(lua_State* from, int index) const;
+  LuaPtr ConvertProtected(lua_State* from, int index) const;
+  void CollectValues(lua_State* from, int first, int count, std::vector<LuaPtr>& out) const;
+
+  // The tally of the conversion in progress, and how it is charged.
+  mutable ConversionTally conversion_;
+  static constexpr std::uint64_t kConversionPollTicks = 1024;
+  void ChargeConversion(size_t bytes) const;
+  static void ChargeConversion(lua_State* L, size_t bytes);
+  [[noreturn]] void StopConversion(const char* reason) const;
+
+  // RAII: one conversion's tally. Everything that converts a value, or a list of
+  // them, out of Lua holds one across the whole of it; `conversion-metering` in
+  // tools/invariants checks that. They nest (a finalizer or a metamethod can
+  // start a conversion inside another), so the outer tally is put back.
+  //
+  // Skipping the destructor is harmless, and a longjmp out of a bridge's
+  // argument list does: the next meter starts from nothing whatever it finds.
+  class ConversionMeter {
+   public:
+    explicit ConversionMeter(const LuaRuntime* rt, ConversionTally* carried = nullptr) noexcept
+        : rt_(rt), carried_(carried) {
+      if (rt_ == nullptr) return;
+      outer_ = rt_->conversion_;
+      rt_->conversion_ = carried_ != nullptr ? *carried_ : ConversionTally{};
+    }
+    ~ConversionMeter() {
+      if (rt_ == nullptr) return;
+      if (carried_ != nullptr) *carried_ = rt_->conversion_;
+      rt_->conversion_ = outer_;
+    }
+    ConversionMeter(const ConversionMeter&) = delete;
+    ConversionMeter& operator=(const ConversionMeter&) = delete;
+
+   private:
+    const LuaRuntime* rt_;
+    ConversionTally* carried_;
+    ConversionTally outer_;
+  };
   // The result + captured C++ exception for the active ToLuaValueProtected call.
   struct ProtectedConvert {
     LuaPtr result;
@@ -1673,6 +1814,40 @@ private:
   static int PushLuaValueProtected(lua_State* L, const LuaPtr& value);
   static int ProtectedPushRunner(lua_State* L);
 
+  // Pushes a call's arguments onto the main state inside a lua_pcall frame.
+  // CallFunction and both resumes stage their arguments at depth 0, with no
+  // pcall anywhere below them, so an argument larger than what `maxMemory` had
+  // left was an unprotected LUA_ERRMEM: the panic handler aborted the process.
+  // A script could arrange that by filling its memory and waiting for the host
+  // to pass it anything. Throws std::runtime_error, having pushed nothing.
+  //
+  // Arguments that cannot allocate are pushed directly, which keeps the pcall
+  // off the common path — and keeps a `call` debug hook from seeing a C frame
+  // the script did not make. The caller holds the ExecutionScope and has
+  // reserved the stack.
+  struct ProtectedStage {
+    const std::vector<LuaPtr>* args;
+    std::exception_ptr error;
+  };
+  void StageArguments(const std::vector<LuaPtr>& args) const;
+  void StageResumeValues(lua_State* thread, const std::vector<LuaPtr>& args) const;
+  static bool PushAllocates(const LuaPtr& value);
+  static int ProtectedStageRunner(lua_State* L);
+
+  // Keeps a coroutine alive while it runs, whatever happens to its ref.
+  [[nodiscard]] bool AnchorThread(const LuaThreadRef& thread_ref) const;
+
+  // luaL_loadfilex under protection; see the definition.
+  struct ProtectedLoadFile {
+    const char* path;
+    const char* mode;
+    int status;
+  };
+  [[nodiscard]] int LoadFileProtected(const std::string& filepath) const;
+  [[nodiscard]] int LoadNamedFile(const std::string& filepath,
+                                  const std::string& chunk_name) const;
+  static int ProtectedLoadFileRunner(lua_State* L);
+
   // Reads _G[name] inside a lua_pcall frame — so both an __index metamethod
   // installed via setmetatable(_G, ...) (M4) and the allocation of the key
   // string (M5) surface as a std::runtime_error instead of an unprotected panic
@@ -1708,13 +1883,12 @@ private:
   [[nodiscard]] std::optional<std::string> DispatchFileRead(lua_State* L,
                                                           const std::string& path) const;
   // Shared body of both overrides; a member so it can reach DispatchFileRead.
-  static int LoadFromReader(lua_State* L, const LuaRuntime* runtime, const char* path);
+  static int LoadFromReader(lua_State* L, const LuaRuntime* runtime, const char* path,
+                            const char* mode);
+  // Text-only stand-ins for the standard library's four routes to the undumper
+  // (E3). Each loads with mode "t" itself; none can reach the function it
+  // replaces, so neither can a script holding `debug`.
   static int SafeLoad(lua_State* L);
-  // The file half of the E3 guard. `load` alone leaves four doors into the
-  // undumper open — `loadfile`, `dofile`, and `require` through either search
-  // path — because those are stock Lua C functions that pass mode NULL ("bt").
-  // Each wrapper forces "t" the way SafeLoad does; see InstallBytecodeFileGuards
-  // for why they are installed conditionally rather than unconditionally.
   static int SafeLoadFile(lua_State* L);
   static int SafeDoFile(lua_State* L);
   static int SafeLuaSearcher(lua_State* L);
@@ -1735,10 +1909,17 @@ private:
   static int DeniedFileDoor(lua_State* L);
   static int DeniedFileDoorNil(lua_State* L);
   static int DeniedSearcher(lua_State* L);
-  void InstallBytecodeFileGuards() const;
-  static bool IsTextOnlyFileLoader(lua_State* L, int idx);
-  void InstallDofileBytecodeGuard() const;
-  void InstallSearcherBytecodeGuard() const;
+  // The stock functions those replace, noted when the libraries are opened. Null
+  // for one whose library was not loaded.
+  struct StockLoaders {
+    lua_CFunction load = nullptr;
+    lua_CFunction loadfile = nullptr;
+    lua_CFunction dofile = nullptr;
+    lua_CFunction lua_searcher = nullptr;  // package.searchers[2]
+  };
+  StockLoaders stock_loaders_;
+  void CaptureStockLoaders(lua_State* L);
+  void SwapLuaSearcher(bool allow) const;
   // SetFilesystemAccess's three ways of closing a door.
   void DenyFileGlobal(const char* name, bool raises) const;
   void DenyFileField(int table_idx, const char* table, const char* field,
@@ -1746,7 +1927,6 @@ private:
   void DenyFileSearchers(int pkg) const;
   // RegisterClass's copy of the base class's metamethods (C4).
   void InheritClassMetamethods(int mt_idx, const char* parent_mt_name) const;
-  void RemoveBytecodeFileGuards() const;
   static int JsSearcher(lua_State* L);
 };
 

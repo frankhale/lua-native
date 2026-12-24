@@ -53,12 +53,10 @@ std::string CopyOut(const val& bytes) {
   return out;
 }
 
-// A std::string naming a property stops at its first NUL. That is not a choice
-// made here: the native binding names a property through
-// `napi_get/set_named_property`, which take a C string, so a Lua key "a\0b"
-// has always addressed the JS property "a" — a documented loss (LIMITATIONS
-// §5) that `strictConversion` refuses and the suite pins. Keeping the whole
-// key would be a different API.
+// A std::string naming a property stops at its first NUL, as it does natively
+// through `napi_get/set_named_property`, which take a C string. For the names
+// this binding writes itself, where the difference cannot arise; a key out of a
+// script or a caller's object goes through GetField and SetField.
 std::string PropertyName(const std::string& key) {
   return key.substr(0, key.find('\0'));
 }
@@ -78,8 +76,16 @@ JsError::JsError(val value) : value_(std::move(value)) {
   message_ = Utf8(Host().call<val>("errorMessage", value_));
 }
 
+val ErrorText(const std::string& message) {
+  try {
+    return String(message);
+  } catch (const JsError& e) {
+    return String("the error message is lost: " + e.Message());
+  }
+}
+
 val NewErrorValue(const std::string& message, const ErrorType type) {
-  return Host().call<val>("newError", static_cast<int>(type), String(message));
+  return Host().call<val>("newError", static_cast<int>(type), ErrorText(message));
 }
 
 JsError MakeError(const std::string& message, const ErrorType type) {
@@ -108,10 +114,15 @@ void ThrowRangeError(const std::string& message) { Throw(NewErrorValue(message, 
 bool HasPending() { return PendingFlag(); }
 void ClearPending() { PendingFlag() = false; }
 
+val TakePending() {
+  PendingFlag() = false;
+  return Host().call<val>("takePending");
+}
+
 Kind KindOf(const val& value) { return static_cast<Kind>(Host().call<int>("kind", value)); }
 
 ObjectKind ObjectKindOf(const val& value) {
-  return static_cast<ObjectKind>(Host().call<int>("objectKind", value));
+  return static_cast<ObjectKind>(Guard(Host().call<val>("objectKind", value)).as<int>());
 }
 
 bool IsObject(const val& value) {
@@ -120,7 +131,9 @@ bool IsObject(const val& value) {
 }
 
 bool IsFunction(const val& value) { return KindOf(value) == Kind::Function; }
-bool IsArray(const val& value) { return value.isArray(); }
+bool IsArray(const val& value) {
+  return Guard(Host().call<val>("isArray", value)).as<bool>();
+}
 bool IsString(const val& value) { return value.isString(); }
 bool IsNumber(const val& value) { return value.isNumber(); }
 bool IsBoolean(const val& value) { return value.isTrue() || value.isFalse(); }
@@ -146,8 +159,22 @@ bool Has(const val& object, const char* key) {
   return Guard(Host().call<val>("has", object, val(key))).as<bool>();
 }
 
+bool HasOwn(const val& object, const char* key) {
+  return Guard(Host().call<val>("hasOwn", object, val(key))).as<bool>();
+}
+
 void Set(const val& object, const std::string& key, const val& value) {
   Guard(Host().call<val>("set", object, String(PropertyName(key)), value));
+}
+
+val GetField(const val& object, const std::string& key) { return Get(object, String(key)); }
+
+bool SetField(const val& object, const std::string& key, const val& value) {
+  return Guard(Host().call<val>("setField", object, String(key), value)).as<bool>();
+}
+
+bool Delete(const val& object, const char* key) {
+  return Guard(Host().call<val>("deleteProperty", object, val(key))).as<bool>();
 }
 
 val Keys(const val& object) { return Guard(Host().call<val>("keys", object)); }
@@ -172,8 +199,8 @@ std::string ToString(const val& value) {
   return Utf8(Guard(Host().call<val>("toString", value)));
 }
 
-bool InstanceOfGlobal(const val& value, const char* constructor_name) {
-  return Guard(Host().call<val>("instanceOfGlobal", value, val(constructor_name))).as<bool>();
+BuiltinKind BuiltinKindOf(const val& value) {
+  return static_cast<BuiltinKind>(Guard(Host().call<val>("builtinKind", value)).as<int>());
 }
 
 void SharedSubscribe(const val& table, const val& context, const std::string& name) {
@@ -187,7 +214,9 @@ void SharedPush(const val& table, const val& context, const std::string& name) {
 val ArrayFrom(const val& value) { return Guard(Host().call<val>("arrayFrom", value)); }
 val Global(const char* name) { return Guard(Host().call<val>("global", val(name))); }
 
-uint32_t Length(const val& array_like) { return array_like["length"].as<uint32_t>(); }
+uint32_t Length(const val& array_like) {
+  return Guard(Host().call<val>("length", array_like)).as<uint32_t>();
+}
 
 // The four below run no user code and are guarded all the same: each can be
 // refused by the engine (a string past its longest, an allocation, a detached

@@ -340,8 +340,8 @@ Metatabled Lua tables are kept as Lua registry references and wrapped in JS Prox
 
 **N-API layer:**
 - `LuaTableRefData` struct: holds `shared_ptr<LuaRuntime>`, `LuaTableRef`, and `LuaContext*` pointer
-- `CoreToNapi` handler for `LuaTableRef`: creates a JS Proxy with a target object, a non-enumerable `_tableRef` external for round-trip detection, and a handler with five traps
-- Five static trap functions (`TableRefGetTrap`, `TableRefSetTrap`, `TableRefHasTrap`, `TableRefOwnKeysTrap`, `TableRefGetOwnPropertyDescriptorTrap`) each receive `LuaTableRefData*` via N-API function data
+- `CoreToNapi` handler for `LuaTableRef`: creates a JS Proxy with a target object, a non-enumerable `_tableRef` external for round-trip detection, and a handler with eight traps
+- Eight static trap functions (`TableRefGetTrap`, `TableRefSetTrap`, `TableRefHasTrap`, `TableRefOwnKeysTrap`, `TableRefGetOwnPropertyDescriptorTrap`, and since December 2026 `TableRefDeletePropertyTrap`, `TableRefDefinePropertyTrap` and `TableRefPreventExtensionsTrap`) each receive `LuaTableRefData*` via N-API function data
 - `NapiToCoreInstance` round-trip: detects `_tableRef` external on incoming objects (before the existing `_userdata` check) and reconstructs the `LuaTableRef`
 
 ### Design Decisions
@@ -610,6 +610,8 @@ All methods that touch the Lua stack use `StackGuard` for automatic stack balanc
 
 **OOM recovery:** After an OOM error, the Lua state remains usable — Lua catches the `NULL` return from the allocator and raises a recoverable error via `lua_pcall`. The context can continue running smaller scripts.
 
+**Conversions are counted too (December 2026).** The allocator sees what Lua allocates, and the copy made for JavaScript is not that. A table reached twice is held once and copied twice, so a script could hand the host a value of any size from inside every limit. `ConversionMeter` counts a copy as it is made: values against `maxInstructions`, bytes against `maxMemory`, and the clock and `cancel()` as it goes. Each limit still allows a copy of whatever the state holds, so a value that shares nothing is never refused by it. The rules are in [`LIMITATIONS.md`](LIMITATIONS.md) §1.
+
 ---
 
 ## Type-System Fidelity (July 2026)
@@ -635,7 +637,7 @@ degraded — `BigInt`/`Symbol` became `nil`, and `Date`/`Map`/`Set`/`Buffer`/
 | `BigInt` | integer | Throws if outside signed 64-bit range |
 | `Symbol` | — | Rejected with a descriptive error (cannot cross) |
 | `Buffer` | string | Binary-safe (embedded nulls preserved) |
-| `TypedArray` (any) | string | Raw bytes, honoring `byteOffset`/`byteLength` |
+| `TypedArray` (any), `DataView` | string | Raw bytes, honoring `byteOffset`/`byteLength` |
 | `ArrayBuffer` | string | Raw bytes |
 | `Date` | number | Epoch milliseconds (`getTime()`) |
 | `Map` | table | Keys stringified, matching plain-object behavior; values recurse |
@@ -653,7 +655,7 @@ integers round-trip exactly. Smaller integers remain `Number`.
 - Two free helpers: `IsInstanceOfGlobal` (uses `napi_instanceof` against a named
   global constructor — robust for `Map`/`Set`/`RegExp`, which have no dedicated
   N-API predicate) and `BinaryBytesToString` (copies Buffer/TypedArray/
-  ArrayBuffer bytes into a binary-safe `std::string`, guarding zero-length
+  DataView/ArrayBuffer bytes into a binary-safe `std::string`, guarding zero-length
   views).
 - `ConvertBuiltinType(value, depth, recurse)` centralizes the built-in
   conversions and takes a `recurse` callback so nested `Map`/`Set` elements pass
@@ -998,18 +1000,17 @@ Three capabilities for controlling how a Lua context talks to the outside world:
   **skip the handler while `async_mode_` is active** (the worker-thread path)
   since JS calls are only safe on the main thread.
 - `SetAllowBytecode(false)` records the flag (checked at the top of
-  `LoadBytecode`) and wraps the global `load` with `SafeLoad`, a closure over the
-  original `load` that forces the `mode` argument to `"t"` — so binary chunks
-  fail regardless of the caller's arguments. `InstallBytecodeFileGuards` does the
-  same for the file doors: `SafeLoadFile` forwards a forced `"t"`, `SafeDoFile`
-  rebuilds `dofile` on top of the original `loadfile` (`dofile` takes no mode
-  argument, so there is nothing to force), and `SafeLuaSearcher` replaces
-  `package.searchers[2]`, resolving through `package.searchpath` and loading with
-  `luaL_loadfilex(..., "t")`. `ExecuteFile` and `CompileFile` pass `"t"` directly.
-  The two globals are wrapped **only if they are not already text-only by
-  construction**: a file reader owns the same two names and removes its overrides
-  by identity, so wrapping `LuaDoFile` would leave a reader that could never be
-  uninstalled.
+  `LoadBytecode`) and replaces the four functions through which a script can
+  load a chunk: `load` with `SafeLoad`, `loadfile` with `SafeLoadFile`, `dofile`
+  with `SafeDoFile`, and `package.searchers[2]` with `SafeLuaSearcher`. Each
+  loads with mode `"t"` itself. `ExecuteFile` and `CompileFile` pass `"t"`
+  directly. Until December 2026 the first two were closures over the originals,
+  and `debug.getupvalue(load, 1)` handed the original back; now nothing a script
+  can reach refers to one. The originals' C pointers are noted when the libraries
+  are opened (`CaptureStockLoaders`), and a door is swapped **only while it holds
+  its original**: a file reader owns two of the same names and removes its
+  overrides by identity, `SetFilesystemAccess` may have closed one, and a global
+  the host or script replaced is not ours to touch.
 - `AddJsSearcher` appends `JsSearcher` (carrying the host function name as an
   upvalue) to `package.searchers`. `JsSearcher` calls the host function with the
   module name; a returned string is compiled with `luaL_loadbufferx(..., "t")`
@@ -1085,8 +1086,8 @@ state is observable as `ref == LUA_NOREF`, which every consumer checks:
 - `resume()` throws `"coroutine has been released"` (a released `LuaThreadRef`
   carries a null thread pointer, so this check also prevents resuming a freed
   thread).
-- The table-handle methods and all five Proxy traps (get/set/has/ownKeys/
-  getOwnPropertyDescriptor) throw `"table handle has been released"`, as does
+- The table-handle methods and all seven Proxy traps (get/set/has/ownKeys/
+  getOwnPropertyDescriptor/deleteProperty/defineProperty) throw `"table handle has been released"`, as does
   passing a released table reference back into Lua.
 
 ### Design Decisions
@@ -1192,7 +1193,8 @@ to turn a soft limit into a hard one.
 **`reset()` does not preserve a stopped collector.** A paused collector is a
 transient tuning knob, not context configuration; a fresh state inheriting one
 would be a memory leak waiting to happen. The replacement state starts with
-collection running.
+collection running. The mode and the parameters are configuration, and `reset()`
+does carry those over (December 2026).
 
 ---
 
@@ -1245,6 +1247,9 @@ construction).
    `registered_classes_`).
 7. **Replay** the context-level configuration onto the new state, in the
    constructor's order: `allowBytecode`, search paths, callbacks, print handler.
+   A step that fails does not stop the ones after it, and the first failure is
+   what `reset()` throws. The old state is gone by then, and stopping part way
+   left a context whose scripts printed to the real stdout.
 
 What is replayed versus what must be re-applied:
 
@@ -1255,7 +1260,9 @@ What is replayed versus what must be re-applied:
 | `allowBytecode` guard | `set_metatable` |
 | `add_search_path` paths | `register_module` |
 | Libraries, `maxMemory`, `maxInstructions` | `register_class` |
-| Type converters (JS-side, never touched) | `add_searcher` |
+| Type converters (JS-side, never touched) | |
+| `add_searcher` searchers, shared tables | |
+| `gc()` mode and parameters | a stopped collector |
 
 ### Design Decisions
 
@@ -1311,7 +1318,7 @@ The environment is returned as an ordinary `LuaTableHandle`, not a distinct opaq
 
 **Core layer:**
 - `CreateEnvironment(whitelist, inherit)`: Creates a table inside a `RunProtected` frame, seeds it by reading each whitelisted name from `_G` with `lua_gettable` (metamethod-capable) and storing it with `lua_rawset`, optionally attaches a metatable whose `__index` is the globals table, then `luaL_ref`s the result and returns the registry reference. The whole build is in one protected frame: the table and metatable allocations can hit an exhausted `maxMemory` (M5) and a whitelist read can fire a hostile `__index` on `_G` (M4). On any failure the pcall unwinds the half-built table, so nothing needs a `StackGuard` — nothing is committed until `luaL_ref` succeeds.
-- `ExecuteScriptInEnvironment(env_ref, script)`: `luaL_loadbuffer`s the chunk (size-aware, same as `ExecuteScript`), pushes the environment from the registry, and installs it with `lua_setupvalue(L_, -2, 1)`. Then the identical `ProtectedCall` / result-conversion / error-capture tail as `ExecuteScript`, so instruction limits, memory limits, tracebacks, and structured JS-error round-tripping all apply unchanged.
+- `ExecuteScriptInEnvironment(env_ref, script)`: `luaL_loadbuffer`s the chunk (size-aware, same as `ExecuteScript`), pushes the environment from the registry, and installs it with `lua_setupvalue(L_, -2, 1)`. Then the same `CallAndCollect` tail as `ExecuteScript` (`ProtectedCall`, error capture, result conversion), so instruction limits, memory limits, tracebacks, and structured JS-error round-tripping all apply unchanged.
 
 **N-API layer:**
 - `CreateEnvironment`: Validates the options object (`whitelist` must be an array of strings; `inherit` is coerced to boolean), calls the core, and wraps the ref with the existing `CreateTableHandle` — so environments get the table-handle methods, the `_tableRef` round-trip marker, and the finalizer-owned `LuaTableRefData` for free.
@@ -1361,7 +1368,9 @@ The environment is returned as an ordinary `LuaTableHandle`, not a distinct opaq
 
 **The hook-driven limitation is documented, not worked around.** Because the deadline is only examined between VM instructions, a single long-running C call — a huge `string.rep`, a blocking host callback — is not interrupted. Interrupting those would need a watchdog thread that can't safely touch the `lua_State`, or signal-based interruption; both are out of proportion to a Tier 3 convenience over an existing limit that already prevents true hangs.
 
-**Raised as an ordinary Lua error.** Like the instruction limit, `luaL_error` from the hook means a script's own `pcall` can observe the timeout. That is intentional: the budget is not refreshed by being caught, so the next loop aborts immediately and the script still terminates.
+**Raised once as an ordinary Lua error, then enforced.** A script's own `pcall` can observe the timeout, or the instruction limit, or a cancel, and return what it has. The budget is not refreshed by being caught: at the next count event the run is stopped the way `abort()` stops one, raised again at every instruction until the outermost call has unwound (`EnforceLimits`, `RaiseIfStopping`; December 2026). Until then each event raised one more catchable error, and `while true do pcall(f) end` needed fewer instructions than an interval to carry on, so it ran forever.
+
+**Three routes around the count hook are closed.** The hook counts per coroutine, so a script nesting short-lived coroutines reached no event at all: `coroutine.create` and `coroutine.wrap` check the limits themselves. Lua runs an `xpcall` handler inside the hook that raised, where no further hook fires, so a handler that loops could not be stopped: the innermost `xpcall`'s handler is replaced before the raise (`DisarmMessageHandler`), unless it is `debug.traceback`. And a coroutine that carries its own copy of the hook is armed when the error is raised in it. A `__gc` finalizer that never returns stays out of reach: Lua disables hooks for the whole of it.
 
 ---
 
@@ -1626,8 +1635,10 @@ access surface by accident.
 **The base must already be registered.** Both the method chain and the metamethod
 copy read the base's registry entries, so a forward reference cannot work — and
 since a class name cannot be registered twice, requiring the base first makes
-cycles impossible by construction. `ClassIndex` still caps the walk at 32 levels,
-which only bounds a registry someone edited from Lua via `debug.getregistry()`.
+cycles impossible by construction. The walk visits at most as many classes as are
+registered, which only bounds a registry someone edited from Lua via
+`debug.getregistry()`. (It stopped at 32 until December 2026, and a class deeper
+than that lost its oldest ancestors' methods and accessors without a word.)
 
 ---
 
@@ -1873,6 +1884,15 @@ is what lets a caller close defensively.
 **A failing `__close` still leaves the thread dead**, and the status is updated
 before the error is raised: a failed close still closed everything it reached.
 
+**The error a coroutine died of is not raised again.** `resume()` has reported it
+by then, so closing a failed coroutine succeeds unless a `__close` handler raises
+an error of its own (December 2026).
+
+**A coroutine with live frames is refused** (December 2026), as Lua's own
+`coroutine.close` refuses one. `lua_closethread` resets the thread's call stack,
+so closing a coroutine from a host function it had called pulled that function's
+frame out from under it and corrupted memory.
+
 ---
 
 ## Class Statics and Property Accessors (August 2026)
@@ -2073,7 +2093,7 @@ The door list was derived from the source, and was four longer than
 |---------|--------|
 | `base` | `dofile`, `loadfile` |
 | `package` | `searchers[2]` (path), `searchers[3]`/`[4]` (cpath → **native code**), `loadlib`, `searchpath` |
-| `io` | `open`, `lines`, `input`, `output` |
+| `io` | `open`, `lines`, `input`, `output`, `tmpfile` |
 | `os` | `remove`, `rename`, `tmpname` |
 
 `package.loadlib` and the cpath searchers link an arbitrary shared library into
@@ -2087,8 +2107,8 @@ had no expression before: `'safe'` reaches the disk and `'sandbox'` has no
 
 ### Design Decisions
 
-**Each door refuses in its own idiom.** `loadfile`, `io.open`, `os.remove`,
-`os.rename`, `loadlib` and `searchpath` return `nil, message`; `dofile`,
+**Each door refuses in its own idiom.** `loadfile`, `io.open`, `io.tmpfile`,
+`os.remove`, `os.rename`, `loadlib` and `searchpath` return `nil, message`; `dofile`,
 `io.lines`, `io.input`, `io.output` and `os.tmpname` raise — the shapes the real
 functions use for failure, so a script that already handles a missing file keeps
 working.
@@ -2328,7 +2348,7 @@ on every object including Lua's, because the other mode loses Lua's error
 value when it jumps through a C++ frame.
 
 **How the two are kept the same.** Not by sharing code, and not by review.
-The existing suite and all ten instruments run against the WASM binding under
+The existing suite and every instrument run against the WASM binding under
 Node, judged against a ledger of differences that may cite only a closed list
 (`npm run verify-wasm`); the source invariants are asked of the second binding
 under their own ids; and a census requires the public surface — methods,

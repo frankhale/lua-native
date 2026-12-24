@@ -55,7 +55,7 @@ val Entry(Body&& body) {
   } catch (const js::JsError& e) {
     js::Throw(e.Value());
   } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+    js::ThrowError(lua_core::FailureText(e));
   }
   js::ClearPending();
   return js::FailedSentinel();
@@ -136,8 +136,6 @@ bool RejectIfWorkerBusy(const LuaTableRefData& data) {
 
 // Native: TableRefGetTrap.
 val TableRefGetTrap(const LuaTableRefData& data, const Args& info) {
-  if (RejectIfWorkerBusy(data)) return val::undefined();
-
   const val target = info[0];
   const val prop = info[1];
 
@@ -146,6 +144,9 @@ val TableRefGetTrap(const LuaTableRefData& data, const Args& info) {
 
   const std::string key = js::Utf8(prop);
 
+  // Neither of these two reads Lua, so neither waits for it to be free: an
+  // async run asks both of the table a host function hands back to it.
+  //
   // Round-trip marker
   if (key == "_tableRef") {
     return js::Get(target, "_tableRef");
@@ -153,6 +154,8 @@ val TableRefGetTrap(const LuaTableRefData& data, const Args& info) {
 
   // "then" suppression - prevents Proxy from being treated as a thenable
   if (key == "then") return val::undefined();
+
+  if (RejectIfWorkerBusy(data)) return val::undefined();
 
   // A Proxy released via lua.release() must fail clearly instead of indexing
   // registry slot LUA_NOREF (nil), matching the table-handle methods.
@@ -167,8 +170,8 @@ val TableRefGetTrap(const LuaTableRefData& data, const Args& info) {
     const LuaContext::CallScope scope(data.context);
     const auto result = data.runtime->GetTableField(data.table_ref.ref, key);
     return data.context->CoreToNapi(*result);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val::undefined();
   }
 }
@@ -192,11 +195,12 @@ val TableRefSetTrap(const LuaTableRefData& data, const Args& info) {
 
   try {
     const LuaContext::CallScope scope(data.context);
+    const LuaContext::JsCallbackCollectorScope collector(data.context);
     const auto core_value = std::make_shared<lua_core::LuaValue>(
       data.context->NapiToCoreInstance(value));
     data.runtime->SetTableField(data.table_ref.ref, key, core_value);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
   }
   return val(true);
 }
@@ -223,8 +227,8 @@ val TableRefHasTrap(const LuaTableRefData& data, const Args& info) {
     const LuaContext::CallScope scope(data.context);
     const bool has = data.runtime->HasTableField(data.table_ref.ref, key);
     return val(has);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val(false);
   }
 }
@@ -242,13 +246,18 @@ val TableRefOwnKeysTrap(const LuaTableRefData& data, const Args& /*info*/) {
   try {
     const LuaContext::CallScope scope(data.context);
     auto keys = data.runtime->GetTableKeys(data.table_ref.ref);
+    // Distinct Lua keys can share a property name, and an ownKeys answer that
+    // repeats one is a TypeError; compared as JavaScript will see them.
     val arr = val::array();
-    for (size_t i = 0; i < keys.size(); i++) {
-      js::Set(arr, std::to_string(i), js::String(keys[i]));
+    std::unordered_set<std::string> seen;
+    size_t count = 0;
+    for (const auto& key : keys) {
+      const val name = js::String(key);
+      if (seen.insert(js::Utf8(name)).second) js::Set(arr, std::to_string(count++), name);
     }
     return arr;
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val::array();
   }
 }
@@ -279,10 +288,80 @@ val TableRefGetOwnPropertyDescriptorTrap(const LuaTableRefData& data, const Args
       js::Set(desc, "value", data.context->CoreToNapi(*value));
       return desc;
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
   }
   return val::undefined();
+}
+
+// Native: TableRefPreventExtensionsTrap.
+val TableRefPreventExtensionsTrap(const LuaTableRefData& /*data*/, const Args& /*info*/) {
+  return val(false);
+}
+
+// Native: TableRefDeletePropertyTrap.
+val TableRefDeletePropertyTrap(const LuaTableRefData& data, const Args& info) {
+  if (RejectIfWorkerBusy(data)) return val::undefined();
+
+  if (!js::IsString(info[1])) return val(true);
+  const std::string key = js::Utf8(info[1]);
+
+  // The marker is the target's own, not a field of the table.
+  if (key == "_tableRef") return val(js::Delete(info[0], "_tableRef"));
+
+  // See TableRefGetTrap: a released Proxy fails clearly.
+  if (data.table_ref.ref == LUA_NOREF) {
+    js::ThrowError("table handle has been released");
+    return val(false);
+  }
+
+  try {
+    const LuaContext::CallScope scope(data.context);
+    data.runtime->SetTableField(data.table_ref.ref, key,
+      std::make_shared<lua_core::LuaValue>(lua_core::LuaValue::nil()));
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
+  }
+  return val(true);
+}
+
+// Native: IsUnsupportedDescriptor.
+bool IsUnsupportedDescriptor(const val& descriptor) {
+  if (js::Has(descriptor, "get") || js::Has(descriptor, "set")) return true;
+  for (const char* attribute : {"writable", "enumerable", "configurable"}) {
+    if (js::Has(descriptor, attribute) && !js::Get(descriptor, attribute).as<bool>()) return true;
+  }
+  return false;
+}
+
+// Native: TableRefDefinePropertyTrap.
+val TableRefDefinePropertyTrap(const LuaTableRefData& data, const Args& info) {
+  if (RejectIfWorkerBusy(data)) return val::undefined();
+  // Open from here: the descriptor is a plain object made for this call, but a
+  // read it does not answer itself falls through to Object.prototype.
+  const LuaContext::CallScope scope(data.context);
+
+  const val descriptor = info[2];
+  if (!js::IsString(info[1]) || IsUnsupportedDescriptor(descriptor)) return val(false);
+  const std::string key = js::Utf8(info[1]);
+  if (key == "_tableRef") return val(false);
+
+  // See TableRefGetTrap: a released Proxy fails clearly.
+  if (data.table_ref.ref == LUA_NOREF) {
+    js::ThrowError("table handle has been released");
+    return val(false);
+  }
+
+  if (!js::Has(descriptor, "value")) return val(true);  // nothing to store
+  try {
+    const LuaContext::JsCallbackCollectorScope collector(data.context);
+    data.runtime->SetTableField(data.table_ref.ref, key,
+      std::make_shared<lua_core::LuaValue>(
+        data.context->NapiToCoreInstance(js::Get(descriptor, "value"))));
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
+  }
+  return val(true);
 }
 
 // --- Table handle method functions ---
@@ -311,8 +390,8 @@ val TableHandleGet(const LuaTableRefData& data, const Args& info) {
     const LuaContext::CallScope scope(data.context);
     const auto result = data.runtime->GetTableFieldKeyed(data.table_ref.ref, key);
     return data.context->CoreToNapi(*result);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val::undefined();
   }
 }
@@ -342,8 +421,8 @@ val TableHandleGetRef(const LuaTableRefData& data, const Args& info) {
     // get() (CR-8 F5).
     const LuaContext::CallScope scope(data.context);
     result = data.runtime->GetTableFieldRef(data.table_ref.ref, key);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val::undefined();
   }
 
@@ -376,11 +455,12 @@ val TableHandleSet(const LuaTableRefData& data, const Args& info) {
     // See TableHandleGet: CallScope so a raising __newindex host callback's
     // staged entry can't accumulate (CR-8 F5).
     const LuaContext::CallScope scope(data.context);
+    const LuaContext::JsCallbackCollectorScope collector(data.context);
     const auto value = std::make_shared<lua_core::LuaValue>(
       data.context->NapiToCoreInstance(info[1]));
     data.runtime->SetTableFieldKeyed(data.table_ref.ref, key, value);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
   }
   return val::undefined();
 }
@@ -408,8 +488,8 @@ val TableHandleHas(const LuaTableRefData& data, const Args& info) {
     const LuaContext::CallScope scope(data.context);
     const bool exists = data.runtime->HasTableFieldKeyed(data.table_ref.ref, key);
     return val(exists);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val(false);
   }
 }
@@ -428,8 +508,8 @@ val TableHandleLength(const LuaTableRefData& data, const Args& /*info*/) {
     const LuaContext::CallScope scope(data.context);
     const int64_t len = data.runtime->GetTableLength(data.table_ref.ref);
     return val(static_cast<double>(len));
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val::undefined();
   }
 }
@@ -447,6 +527,7 @@ val TableHandlePairs(const LuaTableRefData& data, const Args& /*info*/) {
     // registered Lua->JS converters, which are user JS that can call reset()
     // (CR-13 F1).
     const LuaContext::CallScope scope(data.context);
+    const LuaContext::MapConversionScope conversion(data.context);
     auto pairs = data.runtime->TablePairs(data.table_ref.ref);
     val result = val::array();
     for (size_t i = 0; i < pairs.size(); ++i) {
@@ -456,8 +537,8 @@ val TableHandlePairs(const LuaTableRefData& data, const Args& /*info*/) {
       js::Set(result, std::to_string(i), entry);
     }
     return result;
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val::undefined();
   }
 }
@@ -479,8 +560,8 @@ val TableHandleKeys(const LuaTableRefData& data, const Args& /*info*/) {
       js::Set(result, std::to_string(i), data.context->CoreToNapi(*keys[i]));
     }
     return result;
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val::undefined();
   }
 }
@@ -515,6 +596,11 @@ val TableIteratorNext(LuaTableIterState& state, const Args& /*info*/) {
     js::ThrowError(std::string("table handle is not usable: ") + state.liveness.DeadReason());
     return val::undefined();
   }
+  // The cursor does not advance, so it works again once the context is free.
+  if (state.data && state.data->context->IsBusy()) {
+    js::ThrowError("Lua context is busy with an async operation");
+    return val::undefined();
+  }
   // Released mid-loop. Ending the iteration is the honest answer: the entries
   // this cursor was walking are no longer reachable.
   if (!state.data || state.data->table_ref.ref == LUA_NOREF) {
@@ -546,8 +632,8 @@ val TableIteratorNext(LuaTableIterState& state, const Args& /*info*/) {
       js::Set(out, "done", val(false));
       return out;
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    state.data->context->ThrowCaught();
     return val::undefined();
   }
 
@@ -576,8 +662,8 @@ val TableHandleSymbolIterator(const LuaTableRefData& data, const Args& info) {
   try {
     const LuaContext::CallScope scope(data.context);
     state->keys = data.runtime->TableKeys(data.table_ref.ref);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val::undefined();
   }
 
@@ -602,6 +688,7 @@ val TableHandleIPairs(const LuaTableRefData& data, const Args& /*info*/) {
     // See TableHandleGet: CallScope — the ipairs collection respects __index
     // (CR-8 F5), and it converts results through user JS (CR-13 F1).
     const LuaContext::CallScope scope(data.context);
+    const LuaContext::MapConversionScope conversion(data.context);
     auto ipairs = data.runtime->TableIPairs(data.table_ref.ref);
     val result = val::array();
     for (size_t i = 0; i < ipairs.size(); ++i) {
@@ -611,8 +698,8 @@ val TableHandleIPairs(const LuaTableRefData& data, const Args& /*info*/) {
       js::Set(result, std::to_string(i), entry);
     }
     return result;
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val::undefined();
   }
 }
@@ -667,8 +754,8 @@ val LuaFunctionCallbackStatic(const LuaFunctionData& data, const Args& info) {
       args.push_back(std::make_shared<lua_core::LuaValue>(
         data.context->NapiToCoreInstance(info[i])));
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    data.context->ThrowCaught();
     return val::undefined();
   }
 
@@ -696,11 +783,12 @@ bool SplitGlobalPath(const std::string& name, std::vector<std::string>& out) {
   return true;
 }
 
-// Native: SizeLimitFromNumber.
+// Native: SizeLimitFromNumber. A fraction below 1 is 1, because 0 is no limit.
 std::optional<size_t> SizeLimitFromNumber(const double num) {
   if (!(num >= 0)) return std::nullopt;  // negative, or NaN
   constexpr auto kLimitExclusive = static_cast<double>(std::numeric_limits<size_t>::max());
   if (num >= kLimitExclusive) return std::numeric_limits<size_t>::max();
+  if (num > 0 && num < 1) return 1;
   return static_cast<size_t>(num);
 }
 
@@ -713,12 +801,13 @@ std::optional<std::uint64_t> LimitFromNumber(const double num) {
   if (!(num >= 0)) return std::nullopt;  // negative, or NaN
   constexpr auto kLimitExclusive = static_cast<double>(std::numeric_limits<std::uint64_t>::max());
   if (num >= kLimitExclusive) return std::numeric_limits<std::uint64_t>::max();
+  if (num > 0 && num < 1) return 1;
   return static_cast<std::uint64_t>(num);
 }
 
 // Native: ConvertBuiltinType.
 std::optional<lua_core::LuaValue> ConvertBuiltinType(
-    const val& value, const int depth,
+    const val& value, const js::BuiltinKind kind, const int depth, const bool strict,
     const std::function<lua_core::LuaValue(const val&, int)>& recurse) {
   const js::ObjectKind object_kind = js::ObjectKindOf(value);
 
@@ -733,13 +822,19 @@ std::optional<lua_core::LuaValue> ConvertBuiltinType(
   }
 
   // Map -> Lua table. Keys are stringified, matching plain-object behavior.
-  if (js::InstanceOfGlobal(value, "Map")) {
+  if (kind == js::BuiltinKind::Map) {
     const val entries = js::ArrayFrom(value);
-    const auto count = js::Get(entries, "length").as<uint32_t>();
+    const auto count = js::Length(entries);
     lua_core::LuaTable tbl;
     for (uint32_t i = 0; i < count; ++i) {
       const val pair = js::GetIndex(entries, i);
       std::string k = js::ToString(js::GetIndex(pair, 0));
+      if (strict && tbl.count(k) != 0) {
+        throw std::runtime_error(
+          "strict conversion: two Map keys both become the string \"" + k +
+          "\", so one of their values would be lost. Use tableAs: 'map', which "
+          "keeps the types of keys, or keys that differ as strings.");
+      }
       tbl.emplace(std::move(k), std::make_shared<lua_core::LuaValue>(
         recurse(js::GetIndex(pair, 1), depth + 1)));
     }
@@ -747,9 +842,9 @@ std::optional<lua_core::LuaValue> ConvertBuiltinType(
   }
 
   // Set -> Lua array
-  if (js::InstanceOfGlobal(value, "Set")) {
+  if (kind == js::BuiltinKind::Set) {
     const val vals = js::ArrayFrom(value);
-    const auto count = js::Get(vals, "length").as<uint32_t>();
+    const auto count = js::Length(vals);
     lua_core::LuaArray arr;
     arr.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
@@ -759,7 +854,7 @@ std::optional<lua_core::LuaValue> ConvertBuiltinType(
   }
 
   // RegExp -> its source pattern string (flags are dropped)
-  if (js::InstanceOfGlobal(value, "RegExp")) {
+  if (kind == js::BuiltinKind::RegExp) {
     return lua_core::LuaValue::from(js::ToString(js::Get(value, "source")));
   }
 
@@ -806,17 +901,25 @@ bool ReadLimitOption(const val& options, const char* key, std::uint64_t& value, 
   return true;
 }
 
-bool ReadStrictConversionOption(const val& options, bool& strict_conversion) {
-  if (!js::Has(options, "strictConversion")) return true;
-  const val strict_val = js::Get(options, "strictConversion");
-  if (js::IsBoolean(strict_val)) {
-    strict_conversion = strict_val.as<bool>();
+// Native: ReadBooleanOption.
+bool ReadBooleanOption(const val& options, const char* key, std::optional<bool>& value) {
+  if (!js::Has(options, key)) return true;
+  const val raw = js::Get(options, key);
+  if (js::IsBoolean(raw)) {
+    value = raw.as<bool>();
     return true;
   }
-  if (!js::IsNullish(strict_val)) {
-    js::ThrowTypeError("strictConversion must be a boolean");
+  if (!js::IsNullish(raw)) {
+    js::ThrowTypeError(std::string(key) + " must be a boolean");
     return false;
   }
+  return true;
+}
+
+bool ReadStrictConversionOption(const val& options, bool& strict_conversion) {
+  std::optional<bool> wanted;
+  if (!ReadBooleanOption(options, "strictConversion", wanted)) return false;
+  strict_conversion = wanted.value_or(false);
   return true;
 }
 
@@ -839,8 +942,9 @@ bool ApplyLibraryPreset(const std::string& preset, ContextInitOptions& init) {
 bool ReadLibrariesOption(const val& options, ContextInitOptions& init) {
   if (!js::Has(options, "libraries")) return true;
   const val libs_val = js::Get(options, "libraries");
+  if (js::IsNullish(libs_val)) return true;  // as if absent
   if (js::IsArray(libs_val)) {
-    const auto count = js::Get(libs_val, "length").as<uint32_t>();
+    const auto count = js::Length(libs_val);
     init.libraries.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
       if (!js::IsString(js::GetIndex(libs_val, i))) {
@@ -898,7 +1002,7 @@ bool ReadEnvironmentWhitelist(const val& options, std::vector<std::string>& whit
     js::ThrowTypeError("create_environment(): whitelist must be an array of strings");
     return false;
   }
-  const auto count = js::Get(list, "length").as<uint32_t>();
+  const auto count = js::Length(list);
   whitelist.reserve(count);
   for (uint32_t i = 0; i < count; ++i) {
     const val entry = js::GetIndex(list, i);
@@ -956,7 +1060,7 @@ void ReadUserdataOptions(const val& options, bool& readable, bool& writable,
   const uint32_t count = js::Length(method_keys);
   for (uint32_t i = 0; i < count; i++) {
     std::string method_name = js::Utf8(method_keys[i]);
-    const val method_val = js::Get(methods_obj, method_name);
+    const val method_val = js::GetField(methods_obj, method_name);
     if (js::IsFunction(method_val)) {
       method_funcs.emplace_back(std::move(method_name), method_val);
     }
@@ -1001,7 +1105,7 @@ bool ReadClassMetamethods(const val& def, ClassFunctionList& mm_snapshot) {
           "register_class(): metamethod '" + key + "' is reserved and cannot be overridden");
         return false;
       }
-      const val value = js::Get(mms_val, key);
+      const val value = js::GetField(mms_val, key);
       if (js::IsFunction(value)) {
         mm_snapshot.emplace_back(std::move(key), value);
       }
@@ -1024,7 +1128,7 @@ bool ReadClassStatics(const val& def, ClassFunctionList& static_fn_snapshot,
         js::ThrowTypeError("register_class(): static 'new' is reserved — it is the constructor");
         return false;
       }
-      const val value = js::Get(statics_val, key);
+      const val value = js::GetField(statics_val, key);
       if (js::IsFunction(value)) {
         static_fn_snapshot.emplace_back(std::move(key), value);
       } else {
@@ -1043,7 +1147,7 @@ bool ReadClassProperties(const val& def, ClassAccessorTable& accessors) {
     const uint32_t count = js::Length(keys);
     for (uint32_t i = 0; i < count; ++i) {
       std::string key = js::Utf8(keys[i]);
-      const val entry = js::Get(props_val, key);
+      const val entry = js::GetField(props_val, key);
       if (js::KindOf(entry) != js::Kind::Object) {
         js::ThrowTypeError(
           "register_class(): property '" + key + "' must be an object with "
@@ -1078,7 +1182,7 @@ void ReadClassMethods(const val& def, const uint64_t class_id,
   const uint32_t count = js::Length(keys);
   for (uint32_t i = 0; i < count; ++i) {
     const std::string name = js::Utf8(keys[i]);
-    const val value = js::Get(methods_val, name);
+    const val value = js::GetField(methods_val, name);
     if (js::IsFunction(value)) {
       std::string func_name = "__class_method_" + std::to_string(class_id) + "_" + name;
       deferred_fns.emplace_back(func_name, value);
@@ -1201,7 +1305,17 @@ val CoroIteratorNext(LuaCoroIterState& state, const Args& info) {
   }
   if (state.done) return CoroIterResult(val::undefined(), true);
 
+  // First, ahead of the status probe, as natively.
+  if (state.context->IsBusy()) {
+    js::ThrowError("Lua context is busy with an async operation");
+    return val::undefined();
+  }
+
   const val coro = state.coro;
+
+  // Same outermost-entry bookkeeping resume() does (L7), opened above the marker
+  // read, the argument handling and the resume it feeds (CR-13 F1).
+  const LuaContext::CallScope scope(state.context);
 
   // An already-dead coroutine simply ends the iteration, rather than surfacing
   // Lua's "cannot resume dead coroutine" as a thrown error.
@@ -1209,15 +1323,6 @@ val CoroIteratorNext(LuaCoroIterState& state, const Args& info) {
     state.done = true;
     return CoroIterResult(val::undefined(), true);
   }
-
-  if (state.context->IsBusy()) {
-    js::ThrowError("Lua context is busy with an async operation");
-    return val::undefined();
-  }
-
-  // Same outermost-entry bookkeeping resume() does (L7), opened above the
-  // argument handling and the resume it feeds (CR-13 F1).
-  const LuaContext::CallScope scope(state.context);
 
   // `next(v)` forwards its arguments as the resume values.
   std::vector<val> args;
@@ -1258,10 +1363,27 @@ val CoroAsyncIteratorNext(LuaCoroIterState& state, const Args& info) {
                            state.liveness.DeadReason());
   }
   if (state.done) return ResolvedPromise(CoroIterResult(val::undefined(), true));
+  // Collected and not yet finalized, so it still reads as live: a run would have
+  // nothing to root, as natively. Held from here, it cannot go.
+  const val self = state.context->Self();
+  if (self.isUndefined()) {
+    return RejectedPromise("Lua coroutine is not usable: its Lua context has been destroyed");
+  }
+
+  // Ahead of the status probe, as natively. Not marked done, so the cursor
+  // works again once the context is free.
+  if (state.context->IsBusy()) return RejectedPromise(kAsyncBusyMessage);
 
   const val coro = state.coro;
 
-  if (CursorCoroutineIsDead(coro)) {
+  // Scoped to the probe: the marker read is user JS, and the status read after
+  // it needs the state that JS could otherwise have retired.
+  bool dead = false;
+  {
+    const LuaContext::CallScope scope(state.context);
+    dead = CursorCoroutineIsDead(coro);
+  }
+  if (dead) {
     state.done = true;
     return ResolvedPromise(CoroIterResult(val::undefined(), true));
   }
@@ -1272,12 +1394,11 @@ val CoroAsyncIteratorNext(LuaCoroIterState& state, const Args& info) {
 
   // No CallScope around the drive: resume_async suspends and returns, so a
   // scope held here would leave call_depth_ raised across the await (CR-10 F1).
-  // No busy check here either, unlike CoroIteratorNext:
-  // ResumeCoroutineObjectAsync makes it, and answers with a rejected promise —
-  // which the `then` below passes through without calling the mapper, so
-  // `done` stays false.
+  // ResumeCoroutineObjectAsync repeats the busy check at its commit point and
+  // answers with a rejected promise — which the `then` below passes through
+  // without calling the mapper, so `done` stays false.
   const val promise =
-    state.context->ResumeCoroutineObjectAsync(coro, args, state.context->Self());
+    state.context->ResumeCoroutineObjectAsync(coro, args, self);
   if (js::HasPending()) {
     state.done = true;  // a broken cursor must not be resumable
     return val::undefined();
@@ -1419,7 +1540,7 @@ void WorkerExecute(LuaWorkerRun& run) {
     run.result = run.is_file ? run.runtime->ExecuteFile(run.source)
                              : run.runtime->ExecuteScript(run.source, run.chunk_name);
   } catch (const std::exception& e) {
-    run.failure = e.what();
+    run.failure = lua_core::FailureText(e);
   }
 }
 
@@ -1473,10 +1594,10 @@ val WorkerFinish(LuaWorkerRun& run, const Args& /*info*/) {
   // Marshalling can throw; reject rather than unwind (CR-8 F4).
   try {
     run.deferred.Resolve(
-      run.context->ResultsToJs(std::get<std::vector<lua_core::LuaPtr>>(run.result)));
+      run.context->ResultsToPromiseValue(std::get<std::vector<lua_core::LuaPtr>>(run.result)));
   } catch (const std::exception& e) {
     run.deferred.Reject(js::NewErrorValue(
-      std::string("failed to convert async result: ") + e.what()));
+      std::string("failed to convert async result: ") + lua_core::FailureText(e)));
   }
   return val::undefined();
 }
@@ -1506,14 +1627,15 @@ double LuaContext::EntryCounterAddress() {
 LuaContext* LuaContext::Create(const val& call) {
   ++EntriesBegun();
   js::ClearPending();
-  std::unique_ptr<LuaContext> context(new LuaContext());
-  context->shell_state_ = call["state"];
+  std::unique_ptr<LuaContext> context;
   try {
+    context.reset(new LuaContext());
+    context->shell_state_ = call["state"];
     context->Construct(Args(call["args"]));
   } catch (const js::JsError& e) {
     js::Throw(e.Value());
   } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+    js::ThrowError(lua_core::FailureText(e));
   }
   if (js::HasPending()) {
     js::ClearPending();
@@ -1540,10 +1662,11 @@ bool LuaContext::CreateRuntime(ContextInitOptions& init) {
     } else {
       runtime_ = std::make_shared<lua_core::LuaRuntime>();
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return false;
   }
+  strict_conversion_ = init.strict_conversion;
   return true;
 }
 
@@ -1590,11 +1713,9 @@ bool LuaContext::ApplyTableAsOption(const val& options) {
 // Native: LuaContext::ApplyStateOptions.
 bool LuaContext::ApplyStateOptions(const val& options, const bool sandbox_preset) {
   try {
-    const bool bytecode_explicit =
-      js::Has(options, "allowBytecode") && js::IsBoolean(js::Get(options, "allowBytecode"));
-    const bool bytecode_wanted =
-      bytecode_explicit ? js::Get(options, "allowBytecode").as<bool>() : !sandbox_preset;
-    if (!bytecode_wanted) {
+    std::optional<bool> allow_bytecode;
+    if (!ReadBooleanOption(options, "allowBytecode", allow_bytecode)) return false;
+    if (!allow_bytecode.value_or(!sandbox_preset)) {
       allow_bytecode_ = false;
       runtime_->SetAllowBytecode(false);  // E3
     }
@@ -1604,10 +1725,9 @@ bool LuaContext::ApplyStateOptions(const val& options, const bool sandbox_preset
       binary_strings_ = true;
     }
     if (!ApplyTableAsOption(options)) return false;
-  } catch (const std::exception& e) {
-    // Catches a JsError too, as the native handler catches a Napi::Error: an
-    // option getter that throws surfaces as a fresh Error carrying its message.
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    // Catches a JsError too, as the native handler catches a Napi::Error.
+    ThrowCaught();
     return false;
   }
   return true;
@@ -1623,6 +1743,9 @@ void LuaContext::Construct(const Args& info) {
 
   InstallRuntimeHandlers();
 
+  // Before the callbacks, as natively and as reset() has it.
+  if (has_options && !ApplyStateOptions(info[1], init.sandbox_preset)) return;
+
   if (info.Length() > 0 && js::IsObject(info[0])) {
     // Retained so reset() can re-register the same callbacks on a fresh state.
     callbacks_ref_ = info[0];
@@ -1632,16 +1755,15 @@ void LuaContext::Construct(const Args& info) {
 
   if (!has_options) return;
   const val options = info[1];
-  if (!ApplyStateOptions(options, init.sandbox_preset)) return;
 
-  // E1. Last of the state options, so the print override wins over any
+  // E1. Last of the options, so the print override wins over any
   // callback-provided print.
   try {
     if (js::Has(options, "print") && js::IsFunction(js::Get(options, "print"))) {
       InstallPrintHandler(js::Get(options, "print"));
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return;
   }
 
@@ -1684,7 +1806,7 @@ void LuaContext::SubscribeSharedTables(const val& self, const val& options) {
   const uint32_t count = js::Length(names);
   for (uint32_t i = 0; i < count; ++i) {
     const std::string name = js::Utf8(names[i]);
-    const val entry = js::Get(shared_val, name);
+    const val entry = js::GetField(shared_val, name);
     if (!IsSharedTable(entry)) {
       js::ThrowTypeError(
         "shared." + name + " must be a shared table created with createSharedTable()");
@@ -1695,8 +1817,8 @@ void LuaContext::SubscribeSharedTables(const val& self, const val& options) {
     } catch (const js::JsError& e) {
       js::Throw(e.Value());
       return;
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
+    } catch (const std::exception&) {
+      ThrowCaught();
       return;
     }
     // Retained so reset() can re-publish it onto the fresh state.
@@ -1721,9 +1843,9 @@ LuaContext::~LuaContext() {
 // Native: LuaContext::FindClassAccessor.
 const ClassAccessor* LuaContext::FindClassAccessor(
     const std::string& class_name, const std::string& key) const {
-  constexpr int kMaxClassDepth = 32;  // see the native header
+  // Ends: a base class has to exist before a class can name it.
   std::string current = class_name;
-  for (int depth = 0; depth < kMaxClassDepth && !current.empty(); ++depth) {
+  while (!current.empty()) {
     const auto it = class_accessors_.find(current);
     if (it == class_accessors_.end()) return nullptr;
     if (const auto p = it->second.props.find(key); p != it->second.props.end()) {
@@ -1772,7 +1894,7 @@ lua_core::LuaPtr LuaContext::ReadUserdataProperty(const int ref_id, const std::s
   // throw keeps its text (CR-18 F2).
   const val self = it->second.object;
   try {
-    const val result = js::Get(self, key);
+    const val result = js::GetField(self, key);
     return std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(result));
   } catch (const js::JsError& e) {
     throw js::MakeError(js::ThrowMessage(e));
@@ -1810,10 +1932,14 @@ void LuaContext::WriteUserdataProperty(const int ref_id, const std::string& key,
   // Natively that ordering rests on C++17's sequencing of a member call; a
   // named local says it outright.
   const val self = it->second.object;
+  bool stored = false;
   try {
-    js::Set(self, key, CoreToNapi(*value));
+    stored = js::SetField(self, key, CoreToNapi(*value));
   } catch (const js::JsError& e) {
     throw js::MakeError(js::ThrowMessage(e));  // see the getter (CR-18 F2)
+  }
+  if (!stored) {
+    throw std::runtime_error("the object refused it (frozen, or a read-only property)");
   }
 }
 
@@ -1860,8 +1986,19 @@ void LuaContext::DetachRuntimeHandlers() const {
   runtime_->RemoveDebugHook();
 }
 
+// Native: LuaContext::GlobalFunctionKey. Every registration has a key of its
+// own: the name, or the name with a NUL and a number after it.
+std::string LuaContext::GlobalFunctionKey(const std::string& name) {
+  std::string key = name;
+  while (js_callbacks_.count(key) != 0) {
+    key = name + '\0' + std::to_string(next_js_callback_id_++);
+  }
+  return key;
+}
+
 // Native: LuaContext::RegisterCallbacks.
 void LuaContext::RegisterCallbacks(const val& callbacks) {
+  const JsCallbackCollectorScope collector(this);  // see SetGlobal
   const val keys = js::Keys(callbacks);
   const uint32_t count = js::Length(keys);
 
@@ -1873,14 +2010,17 @@ void LuaContext::RegisterCallbacks(const val& callbacks) {
     try {
       if (js::IsFunction(value)) {
         // Runtime registration first: if the protected _G write throws, no
-        // js_callbacks_/host_functions_ entry is left behind (N5).
-        runtime_->RegisterFunction(key_str, CreateJsCallbackWrapper(key_str));
-        js_callbacks_.insert_or_assign(key_str, value);
+        // js_callbacks_/host_functions_ entry is left behind (N5). It is false
+        // if nothing in Lua kept the function, which then has no use for one.
+        const std::string fn_key = GlobalFunctionKey(key_str);
+        if (runtime_->RegisterFunction(key_str, fn_key, CreateJsCallbackWrapper(fn_key))) {
+          js_callbacks_.insert_or_assign(fn_key, value);
+        }
       } else {
         runtime_->SetGlobal(key_str, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(value)));
       }
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
+    } catch (const std::exception&) {
+      ThrowCaught();
       return;
     }
   }
@@ -1994,6 +2134,33 @@ std::string LuaContext::StageJsError(const val& value, const std::string& messag
   return message;
 }
 
+// Native: LuaContext::TakeJsError.
+val LuaContext::TakeJsError(const int64_t id, const std::string& fallback) {
+  const auto it = id < 0 ? js_error_registry_.end()
+                         : js_error_registry_.find(static_cast<uint64_t>(id));
+  if (it == js_error_registry_.end()) return js::NewErrorValue(fallback);
+  val original = it->second;
+  js_error_registry_.erase(it);
+  return original;  // the original JS Error object, fully preserved
+}
+
+// Native: LuaContext::ThrowCaught.
+void LuaContext::ThrowCaught() {
+  try {
+    throw;
+  } catch (const lua_core::RaisedJsError& e) {
+    js::Throw(TakeJsError(e.id, e.what()));
+  } catch (const js::JsError& e) {
+    if (js::IsObject(e.Value())) {
+      js::Throw(e.Value());
+    } else {
+      js::ThrowError(js::ThrowMessage(e));  // `throw 'boom'`; what() is empty
+    }
+  } catch (const std::exception& e) {
+    js::ThrowError(lua_core::FailureText(e));
+  }
+}
+
 // Native: LuaContext::LuaErrorToJsValue.
 val LuaContext::LuaErrorToJsValue(const std::string& fallback) {
   const lua_core::LuaPtr ev = runtime_->TakeLastErrorValue();
@@ -2002,14 +2169,7 @@ val LuaContext::LuaErrorToJsValue(const std::string& fallback) {
     const auto it = t.find(lua_core::LuaRuntime::kJsErrorIdField);
     if (it != t.end() && it->second &&
         std::holds_alternative<int64_t>(it->second->value)) {
-      const int64_t raw = std::get<int64_t>(it->second->value);
-      const auto rit = raw < 0 ? js_error_registry_.end()
-                         : js_error_registry_.find(static_cast<uint64_t>(raw));
-      if (rit != js_error_registry_.end()) {
-        val original = rit->second;
-        js_error_registry_.erase(rit);
-        return original;  // the original JS Error object, fully preserved
-      }
+      return TakeJsError(std::get<int64_t>(it->second->value), fallback);
     }
   }
   return js::NewErrorValue(fallback);
@@ -2025,27 +2185,33 @@ lua_core::LuaRuntime::Function LuaContext::CreateJsCallbackWrapper(const std::st
            const std::vector<lua_core::LuaPtr>& args) -> lua_core::LuaPtr {
     if (!alive || !alive->load()) {
       throw std::runtime_error(
-        "JS callback '" + name + "' outlived its Lua context");
+        std::string("JS callback '") + name.c_str() + "' outlived its Lua context");
     }
     const auto cb_it = js_callbacks_.find(name);
     if (cb_it == js_callbacks_.end()) {
-      throw std::runtime_error("JS callback '" + name + "' is no longer registered");
+      throw std::runtime_error(std::string("JS callback '") + name.c_str() +
+                               "' is no longer registered");
     }
     // Take the function out of the map before any user JS runs: a nested
     // registration can rehash js_callbacks_ (CR-11 F5).
     const val callback = cb_it->second;
     std::vector<val> js_args;
     js_args.reserve(args.size());
-    for (const auto& a : args) {
-      js_args.push_back(CoreToNapi(*a));
+    {
+      const MapConversionScope conversion(this);
+      for (const auto& a : args) {
+        js_args.push_back(CoreToNapi(*a));
+      }
     }
     try {
       const val result = js::Call(callback, js_args);
       if (js::IsPromise(result)) {
-        if (!runtime_->IsAwaitDriverMode()) {
+        // `owner` too: a finalizer of a retired state can still call in while a
+        // run on the current one is suspended, as natively.
+        if (owner != runtime_.get() || !runtime_->IsAwaitDriverMode()) {
           throw std::runtime_error(
-            "'" + name + "' returned a Promise; call it inside execute_async(), "
-            "call_async(), or resume_async() to await it");
+            std::string("'") + name.c_str() + "' returned a Promise; call it inside "
+            "execute_async(), call_async(), or resume_async() to await it");
         }
         // Stash the promise and signal LuaCallHostFunction to suspend.
         async_pending_promise_ = result;
@@ -2079,8 +2245,11 @@ lua_core::LuaRuntime::Function LuaContext::CreateConstructorWrapper(
     const val callback = cb_it->second;
     std::vector<val> js_args;
     js_args.reserve(args.size());
-    for (const auto& a : args) {
-      js_args.push_back(CoreToNapi(*a));
+    {
+      const MapConversionScope conversion(this);
+      for (const auto& a : args) {
+        js_args.push_back(CoreToNapi(*a));
+      }
     }
 
     val instance = val::undefined();
@@ -2172,6 +2341,9 @@ val LuaContext::SetGlobal(const Args& info) {
 
   // A metatabled _G runs its __newindex here (CR-9 F1).
   const CallScope call_scope(this);
+  // The write can fail after the value has been converted, and the callbacks
+  // inside it are then nobody's.
+  const JsCallbackCollectorScope collector(this);
 
   // A dotted name addresses a nested field, creating missing intermediate
   // tables. Functions take the reclaimable nested-closure path.
@@ -2185,23 +2357,24 @@ val LuaContext::SetGlobal(const Args& info) {
     try {
       runtime_->SetGlobalPath(
         path, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[1])));
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
+    } catch (const std::exception&) {
+      ThrowCaught();
     }
     return val::undefined();
   }
 
   try {
     if (const val value = info[1]; js::IsFunction(value)) {
-      // Runtime registration first: if the protected _G write throws, no
-      // js_callbacks_/host_functions_ entry is left behind (N5).
-      runtime_->RegisterFunction(name, CreateJsCallbackWrapper(name));
-      js_callbacks_.insert_or_assign(name, value);
+      // As in RegisterCallbacks: Lua first, then the binding's own record.
+      const std::string key = GlobalFunctionKey(name);
+      if (runtime_->RegisterFunction(name, key, CreateJsCallbackWrapper(key))) {
+        js_callbacks_.insert_or_assign(key, value);
+      }
     } else {
       runtime_->SetGlobal(name, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(value)));
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 
@@ -2233,8 +2406,8 @@ val LuaContext::GetGlobal(const Args& info) {
     try {
       const auto result = runtime_->GetGlobalPath(path);
       return CoreToNapi(*result);
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
+    } catch (const std::exception&) {
+      ThrowCaught();
       return val::undefined();
     }
   }
@@ -2242,8 +2415,8 @@ val LuaContext::GetGlobal(const Args& info) {
   try {
     const auto result = runtime_->GetGlobal(name);
     return CoreToNapi(*result);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 }
@@ -2276,8 +2449,8 @@ val LuaContext::Call(const Args& info) {
     } else {
       target = runtime_->GetGlobal(name);
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 
@@ -2297,8 +2470,8 @@ val LuaContext::Call(const Args& info) {
     for (uint32_t i = 1; i < info.Length(); ++i) {
       args.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[i])));
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 
@@ -2341,8 +2514,12 @@ val LuaContext::Pcall(const Args& info) {
 // `_tableRef` owner, its nine methods and its iterator — is built by the shell;
 // the unique_ptr holds the ref until the shell's handle is the owner (CR-9 F4).
 val LuaContext::CreateTableHandle(const int registry_ref) {
+  return CreateTableHandle(lua_core::LuaTableRef(registry_ref, runtime_->RawState()));
+}
+
+val LuaContext::CreateTableHandle(lua_core::LuaTableRef table_ref) {
   auto data = std::make_unique<LuaTableRefData>(
-    runtime_, lua_core::LuaTableRef(registry_ref, runtime_->RawState()), this, Liveness());
+    runtime_, std::move(table_ref), this, Liveness());
   LuaTableRefData* data_ptr = data.get();
   val handle = js::Host().call<val>("tableHandle", val(data_ptr, emscripten::allow_raw_pointers()),
                                     shell_state_);
@@ -2351,52 +2528,81 @@ val LuaContext::CreateTableHandle(const int registry_ref) {
   return handle;
 }
 
+namespace {
+
+// Native: IsTableSource. An object whose properties are its contents.
+bool IsTableSource(const val& value) {
+  if (js::KindOf(value) != js::Kind::Object || js::IsPromise(value)) return false;
+  const js::ObjectKind kind = js::ObjectKindOf(value);
+  return kind != js::ObjectKind::Binary && kind != js::ObjectKind::Date;
+}
+
+}  // namespace
+
+// Native: LuaContext::ReadTableSource. create_table()'s argument as what goes
+// into the new table; throws for anything that is not one.
+lua_core::LuaValue LuaContext::ReadTableSource(const val& source) {
+  const js::BuiltinKind kind =
+      js::IsObject(source) ? js::BuiltinKindOf(source) : js::BuiltinKind::None;
+  if (kind == js::BuiltinKind::Array) {
+    lua_core::LuaArray lua_arr;
+    lua_arr.reserve(js::Length(source));
+    for (uint32_t i = 0; i < js::Length(source); ++i) {
+      lua_arr.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(js::GetIndex(source, i))));
+    }
+    return lua_core::LuaValue::from(std::move(lua_arr));
+  }
+  if (kind == js::BuiltinKind::Map || kind == js::BuiltinKind::Set) {
+    lua_core::LuaValue contents = NapiToCoreInstance(source);
+    if (std::holds_alternative<lua_core::LuaArray>(contents.value) ||
+        std::holds_alternative<lua_core::LuaTable>(contents.value) ||
+        std::holds_alternative<lua_core::LuaTableRef>(contents.value)) {
+      return contents;
+    }
+    throw js::MakeError("create_table(): a type converter turned the argument "
+                        "into something other than a table", js::ErrorType::TypeError);
+  }
+  if (kind != js::BuiltinKind::None || !IsTableSource(source)) {
+    throw js::MakeError("create_table() argument must be an object, array, Map or Set",
+                        js::ErrorType::TypeError);
+  }
+  const val keys = js::Keys(source);
+  const uint32_t count = js::Length(keys);
+  lua_core::LuaTable lua_tbl;
+  for (uint32_t i = 0; i < count; ++i) {
+    const std::string key = js::Utf8(keys[i]);
+    lua_tbl[key] = std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(js::GetField(source, key)));
+  }
+  return lua_core::LuaValue::from(std::move(lua_tbl));
+}
+
 // Native: LuaContext::CreateTableMethod.
 val LuaContext::CreateTableMethod(const Args& info) {
   if (RejectIfBusy()) return val::undefined();
 
-  int ref = LUA_NOREF;
   // One collector spans the element loop and CreateTableFrom so a failure part
   // way through sweeps the reclaimable callbacks minted by the elements
   // already converted (F1). The CallScope covers the user JS a registered type
   // converter can run during conversion (CR-9 F1).
   const CallScope call_scope(this);
   const JsCallbackCollectorScope collector(this);
-  if (info.Length() > 0 && !js::IsNullish(info[0])) {
-    try {
-      if (js::IsArray(info[0])) {
-        const val arr = info[0];
-        lua_core::LuaArray lua_arr;
-        lua_arr.reserve(js::Get(arr, "length").as<uint32_t>());
-        for (uint32_t i = 0; i < js::Get(arr, "length").as<uint32_t>(); ++i) {
-          lua_arr.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(js::GetIndex(arr, i))));
-        }
-        ref = runtime_->CreateTableFrom(lua_arr);
-      } else if (js::IsObject(info[0])) {
-        const val obj = info[0];
-        lua_core::LuaTable lua_tbl;
-        const val keys = js::Keys(obj);
-        const uint32_t count = js::Length(keys);
-        for (uint32_t i = 0; i < count; ++i) {
-          const std::string key = js::Utf8(keys[i]);
-          lua_tbl[key] = std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(js::Get(obj, key)));
-        }
-        ref = runtime_->CreateTableFrom(lua_tbl);
-      } else {
-        js::ThrowTypeError("create_table() argument must be an object or array");
-        return val::undefined();
-      }
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
-      return val::undefined();
-    }
-  } else {
-    try {
+  int ref = LUA_NOREF;
+  try {
+    if (info.Length() == 0 || js::IsNullish(info[0])) {
       ref = runtime_->CreateTable();
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
-      return val::undefined();
+    } else {
+      const lua_core::LuaValue contents = ReadTableSource(info[0]);
+      if (const auto* made = std::get_if<lua_core::LuaTableRef>(&contents.value)) {
+        return CreateTableHandle(*made);
+      }
+      const auto* arr = std::get_if<lua_core::LuaArray>(&contents.value);
+      ref = arr != nullptr
+              ? runtime_->CreateTableFrom(*arr)
+              : runtime_->CreateTableFrom(std::get<lua_core::LuaTable>(contents.value));
     }
+  } catch (const std::exception&) {
+    ThrowCaught();
+    return val::undefined();
   }
 
   return CreateTableHandle(ref);
@@ -2417,8 +2623,8 @@ val LuaContext::GetGlobalRef(const Args& info) {
   try {
     const CallScope call_scope(this);
     result = runtime_->GetGlobalRef(name);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 
@@ -2451,8 +2657,8 @@ val LuaContext::CreateEnvironment(const Args& info) {
     // Reading a whitelisted name can fire an __index on _G that re-enters JS;
     // the method-entry scope above covers it (CR-14 F5).
     ref = runtime_->CreateEnvironment(whitelist, inherit);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 
@@ -2466,6 +2672,11 @@ val LuaContext::ExecuteScriptIn(const Args& info) {
     js::ThrowTypeError("execute_script_in(env, script) requires an environment and a script string");
     return val::undefined();
   }
+
+  // Above the marker read, which a Proxy can trap: its trap must not be able to
+  // dispose this context or hand the state away while this method goes on to
+  // use the reference it answered with.
+  const CallScope call_scope(this);
 
   const auto* data = TableRefDataFrom(info[0]);
   if (!data) {
@@ -2487,7 +2698,6 @@ val LuaContext::ExecuteScriptIn(const Args& info) {
 
   const std::string script = js::Utf8(info[1]);
 
-  const CallScope call_scope(this);
   std::string chunk_name;
   if (!ParseChunkName(info, 2, "execute_script_in()", chunk_name)) return val::undefined();
 
@@ -2575,8 +2785,8 @@ val LuaContext::SetUserdata(const Args& info) {
   int ref_id = 0;
   try {
     ref_id = NextUserdataId();
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 
@@ -2600,9 +2810,9 @@ val LuaContext::SetUserdata(const Args& info) {
     global_installed = true;
 
     if (has_methods) RegisterUserdataMethods(ref_id, method_funcs, registered_method_fns);
-  } catch (const std::exception& e) {
+  } catch (const std::exception&) {
     RollBackUserdata(name, ref_id, registered_method_fns, global_installed);
-    js::ThrowError(e.what());
+    ThrowCaught();
     return val::undefined();
   }
 
@@ -2639,7 +2849,7 @@ bool LuaContext::BuildClassStatics(
       js::Throw(e.Value());
       return false;
     } catch (const std::exception& e) {
-      js::ThrowError("register_class(): static '" + key + "': " + e.what());
+      js::ThrowError("register_class(): static '" + key + "': " + lua_core::FailureText(e));
       return false;
     }
     statics.push_back(std::move(entry));
@@ -2653,6 +2863,8 @@ val LuaContext::RegisterClass(const Args& info) {
   // At entry, above every read of `def` below: each can run a hostile getter
   // or Proxy trap (N3), and one that called reset() used to succeed (CR-13 F1).
   const CallScope call_scope(this);
+  // For the callbacks inside a static's value, if the registration fails.
+  const JsCallbackCollectorScope collector(this);
   if (info.Length() < 2 || !js::IsString(info[0]) || !js::IsObject(info[1])) {
     js::ThrowTypeError("register_class(name, definition) requires a string name and an object");
     return val::undefined();
@@ -2747,8 +2959,8 @@ val LuaContext::RegisterClass(const Args& info) {
   try {
     runtime_->RegisterClass(class_name, ctor_name, method_map, metamethods,
                            parent_class, statics);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     // The reservation guard releases the name; nothing was registered (CR-8 F3).
     return val::undefined();
   }
@@ -2763,9 +2975,11 @@ val LuaContext::RegisterClass(const Args& info) {
     runtime_->StoreHostFunction(func_name, CreateJsCallbackWrapper(func_name));
   }
   // Accessors go in with the rest, after the core build succeeded.
-  if (!accessors.props.empty() || !accessors.parent.empty()) {
-    class_accessors_.emplace(class_name, std::move(accessors));
-  }
+  // Every class has one, accessors or not: it also says how to take back an
+  // instance (ClassInstanceMarkerToCore).
+  accessors.readable = readable;
+  accessors.writable = writable;
+  class_accessors_.emplace(class_name, std::move(accessors));
 
   reservation.Commit();
   return val::undefined();
@@ -2833,7 +3047,7 @@ val LuaContext::SetMetatable(const Args& info) {
 
   for (uint32_t i = 0; i < count; i++) {
     const std::string key = js::Utf8(keys[i]);
-    const val value = js::Get(mt, key);
+    const val value = js::GetField(mt, key);
 
     lua_core::MetatableEntry entry;
     entry.key = key;
@@ -2847,8 +3061,8 @@ val LuaContext::SetMetatable(const Args& info) {
       entry.is_function = false;
       try {
         entry.value = std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(value));
-      } catch (const std::exception& e) {
-        js::ThrowError(e.what());
+      } catch (const std::exception&) {
+        ThrowCaught();
         return val::undefined();
       }
     }
@@ -2866,8 +3080,8 @@ val LuaContext::SetMetatable(const Args& info) {
     } else {
       runtime_->SetGlobalMetatable(name, entries);
     }
-  } catch (const std::runtime_error& e) {
-    js::ThrowError(e.what());
+  } catch (const std::runtime_error&) {
+    ThrowCaught();
     return val::undefined();  // nothing registered, nothing stranded (CR-8 F3)
   }
 
@@ -2971,10 +3185,13 @@ val LuaContext::ExecuteScriptAsync(const Args& info) {
     const CallScope call_scope(this);
     if (!ParseChunkName(info, 1, "execute_script_async()", chunk_name)) return val::undefined();
   }
-  is_busy_ = true;
+  // The commit-point check (see BeginAsyncRun): the read above can run user JS,
+  // and an execute_async it started owns the state now.
+  if (IsBusy()) return RejectedPromise(kAsyncBusyMessage);
 
   const Deferred deferred = Deferred::New();
   ScheduleWorkerRun(/*is_file=*/false, script, chunk_name, deferred);
+  is_busy_ = true;  // now that nothing more can run out of memory
   return deferred.Promise();
 }
 
@@ -2988,10 +3205,10 @@ val LuaContext::ExecuteFileAsync(const Args& info) {
   }
 
   const std::string filepath = js::Utf8(info[0]);
-  is_busy_ = true;
 
   const Deferred deferred = Deferred::New();
   ScheduleWorkerRun(/*is_file=*/true, filepath, "", deferred);
+  is_busy_ = true;  // see ExecuteScriptAsync
   return deferred.Promise();
 }
 
@@ -3018,7 +3235,7 @@ val LuaContext::ExecuteAsync(const Args& info) {
     if (!ParseChunkName(info, 1, "execute_async()", chunk_name)) return val::undefined();
     co = runtime_->CreateCoroutineFromScript(script, chunk_name);
   } catch (const std::exception& e) {
-    return RejectedPromise(e.what());
+    return RejectedPromise(lua_core::FailureText(e));
   }
   if (std::holds_alternative<std::string>(co)) {
     // Reject (rather than throw) so `.catch` and `await` both see the error.
@@ -3038,7 +3255,7 @@ val LuaContext::ExecuteAsync(const Args& info) {
 
 // Native: LuaContext::AsyncDrivenThread.
 const lua_core::LuaThreadRef& LuaContext::AsyncDrivenThread() const {
-  return async_co_ ? *async_co_ : async_borrowed_->thread_ref;
+  return async_co_ ? *async_co_ : *async_borrowed_;
 }
 
 // Native: LuaContext::BeginAsyncRun. Arm the await driver on the driven thread
@@ -3063,7 +3280,8 @@ val LuaContext::BeginAsyncRun(const val& self, const std::vector<lua_core::LuaPt
          "commit-point check");
   is_busy_ = true;
   ++async_generation_;  // invalidate any stale settlement from a prior run
-  js_error_registry_.clear();
+  // js_error_registry_ is not cleared here: if this is inside another call, that
+  // call's errors are in it (native has the rest).
   runtime_->ClearCancel();
   runtime_->SetAwaitDriverMode(true);
   // Tell the core which thread is the driver, so a promise awaited from a
@@ -3126,7 +3344,7 @@ std::optional<lua_core::LuaFunctionRef> LuaContext::ResolveAsyncCallTarget(
       target = runtime_->GetGlobal(name);
     }
   } catch (const std::exception& e) {
-    reject_reason = e.what();
+    reject_reason = lua_core::FailureText(e);
     return std::nullopt;
   }
   // Only a genuine Lua function — the same line call() draws.
@@ -3177,14 +3395,14 @@ val LuaContext::CallAsync(const Args& info) {
       args.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[i])));
     }
   } catch (const std::exception& e) {
-    return RejectedPromise(e.what());
+    return RejectedPromise(lua_core::FailureText(e));
   }
 
   std::variant<lua_core::LuaThreadRef, std::string> co = std::string();
   try {
     co = runtime_->CreateCoroutine(*func_ref);
   } catch (const std::exception& e) {
-    return RejectedPromise(e.what());
+    return RejectedPromise(lua_core::FailureText(e));
   }
   if (std::holds_alternative<std::string>(co)) {
     return RejectedPromise(std::get<std::string>(co));
@@ -3228,12 +3446,14 @@ void LuaContext::SettlePlainYield(const lua_core::AsyncStepResult& step) {
     bool ok = true;
     std::string conv_err;
     try {
+      // A copy: a cancel() from the conversion resets the member.
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access): engaged for the whole of a resume_async run
-      resolved = CoroutineResultToJs(*async_coro_obj_, lua_core::CoroutineStatus::Suspended,
+      const val coro_obj = *async_coro_obj_;
+      resolved = CoroutineResultToJs(coro_obj, lua_core::CoroutineStatus::Suspended,
                                      step.values, std::nullopt);
     } catch (const std::exception& e) {
       ok = false;
-      conv_err = e.what();
+      conv_err = lua_core::FailureText(e);
     }
     if (AsyncRunSuperseded(yield_gen)) return;
     FinishAsync();
@@ -3270,7 +3490,14 @@ void LuaContext::AttachToAwaitedPromise() {
   // branch below must not tear down a run that already ended.
   const uint64_t attach_gen = async_generation_;
   try {
-    const val then_val = js::Get(promise, "then");
+    val then_val = val::undefined();
+    {
+      const StateHold hold(this);
+      then_val = js::Get(promise, "then");
+    }
+    // The lookup can run user JS that ends this run, or ends it and starts
+    // another. Nothing here belongs to that one.
+    if (AsyncRunSuperseded(attach_gen)) return;
     if (!js::IsFunction(then_val)) {
       attach_err = "awaited Promise has no callable 'then'";
     } else {
@@ -3279,7 +3506,7 @@ void LuaContext::AttachToAwaitedPromise() {
       // carries the liveness flag so a settlement arriving after the context
       // is destroyed is discarded without dereferencing it (CR-7 F1).
       auto cookie = std::make_unique<AwaitCookie>(
-        AwaitCookie{this, async_generation_, false, alive_});
+        AwaitCookie{this, attach_gen, false, alive_});
       const val callbacks = js::Host().call<val>(
         "awaitCallbacks", val(cookie.get(), emscripten::allow_raw_pointers()), shell_state_);
       // NOLINTNEXTLINE(bugprone-unused-return-value): the shell's handle owns it now
@@ -3288,7 +3515,7 @@ void LuaContext::AttachToAwaitedPromise() {
       attached = true;
     }
   } catch (const std::exception& e) {
-    attach_err = e.what();
+    attach_err = lua_core::FailureText(e);
   }
   if (!attached && !AsyncRunSuperseded(attach_gen)) {
     const Deferred deferred = ActiveAsyncDeferred();
@@ -3313,15 +3540,22 @@ void LuaContext::SettleFinishedRun(const lua_core::AsyncStepResult& step) {
     bool ok = true;
     std::string conv_err;
     const bool errored = step.state != lua_core::AsyncStepResult::State::Finished;
+    // An error does not always end the coroutine: one refused before it ran (an
+    // argument that would not convert) is still suspended, as resume() reports.
+    const auto status = errored
+      ? lua_core::LuaRuntime::GetCoroutineStatus(AsyncDrivenThread())
+      : lua_core::CoroutineStatus::Dead;
     try {
+      // A copy: a cancel() from the conversion resets the member.
+      // NOLINTNEXTLINE(bugprone-unchecked-optional-access): engaged for the whole of a resume_async run
+      const val coro_obj = *async_coro_obj_;
       resolved = CoroutineResultToJs(
-        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): engaged for the whole of a resume_async run
-        *async_coro_obj_, lua_core::CoroutineStatus::Dead,
+        coro_obj, status,
         errored ? std::vector<lua_core::LuaPtr>{} : step.values,
         errored ? std::optional<std::string>(step.error) : std::nullopt);
     } catch (const std::exception& e) {
       ok = false;
-      conv_err = e.what();
+      conv_err = lua_core::FailureText(e);
     }
     if (AsyncRunSuperseded(settle_gen)) return;
     FinishAsync();
@@ -3339,10 +3573,10 @@ void LuaContext::SettleFinishedRun(const lua_core::AsyncStepResult& step) {
     bool ok = true;
     std::string conv_err;
     try {
-      resolved = ResultsToJs(step.values);
+      resolved = ResultsToPromiseValue(step.values);
     } catch (const std::exception& e) {
       ok = false;
-      conv_err = e.what();
+      conv_err = lua_core::FailureText(e);
     }
     if (AsyncRunSuperseded(settle_gen)) return;  // cancel() already settled it
     FinishAsync();
@@ -3367,15 +3601,33 @@ void LuaContext::DriveAsync(const std::vector<lua_core::LuaPtr>& args, const boo
   // Mark the resume window so a cancel() arriving re-entrantly from a host
   // callback defers its teardown until the coroutine leaves the C stack.
   lua_core::AsyncStepResult step;
-  {
+  try {
     const ScopedFlag resuming(async_resuming_);
-    step = runtime_->ResumeAsyncStep(AsyncDrivenThread(), args, is_error, arg_role);
+    // A run that owns its thread ends with it, `__close` handlers and all.
+    step = runtime_->ResumeAsyncStep(AsyncDrivenThread(), args, is_error, arg_role,
+                                     /*close_on_error=*/async_co_.has_value());
+  } catch (const std::exception& e) {
+    // Only for want of memory. Past here it would leave the context busy with a
+    // run that nothing can end; `step` still says Error, which ends this one.
+    step.error = lua_core::FailureText(e);
   }
 
   // Honor a cancel() that arrived during the resume.
   if (runtime_->IsCancelRequested()) {
     const Deferred deferred = ActiveAsyncDeferred();
+    const std::optional<val> coro = async_coroutine_mode_ ? async_coro_obj_ : std::nullopt;
+    const auto status = lua_core::LuaRuntime::GetCoroutineStatus(AsyncDrivenThread());
     FinishAsync();
+    // The step ran to its end before the request was seen, so the coroutine may
+    // have finished. Its object can refuse the write, or run user JS for it; the
+    // run is over either way.
+    if (coro) {
+      try {
+        js::Set(*coro, "status", js::String(CoroutineStatusName(status)));
+      } catch (const js::JsError&) {
+        // The rejection below is the answer.
+      }
+    }
     deferred.Reject(js::NewErrorValue("execution cancelled"));
     return;
   }
@@ -3395,6 +3647,9 @@ val LuaContext::OnAwaitSettled(const val& value, const bool is_error, const uint
   if (AsyncRunSuperseded(gen)) {
     return val::undefined();
   }
+  // A cancel() from the conversion below drops the run's own root on the
+  // wrapper; this copy keeps `this` alive until the callback returns.
+  [[maybe_unused]] const std::optional<val> self = async_self_ref_;
 
   std::vector<lua_core::LuaPtr> args;
   // If the H2 re-check below drops this settlement, the callbacks minted while
@@ -3405,6 +3660,7 @@ val LuaContext::OnAwaitSettled(const val& value, const bool is_error, const uint
     // tolerate a throw: fall back to a generic message and deliver the
     // rejection to Lua anyway (CR-8 F1).
     std::string msg;
+    const StateHold hold(this);
     try {
       if (js::IsObject(value) && js::IsString(js::Get(value, "message"))) {
         msg = js::Utf8(js::Get(value, "message"));
@@ -3430,10 +3686,13 @@ val LuaContext::OnAwaitSettled(const val& value, const bool is_error, const uint
     try {
       args.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(value)));
     } catch (const std::exception& e) {
+      // The throw does not mean the run is still ours to fail: a getter can
+      // cancel() and then throw, or start another run first.
+      if (AsyncRunSuperseded(gen)) return val::undefined();
       const Deferred deferred = ActiveAsyncDeferred();
       FinishAsync();
       deferred.Reject(js::NewErrorValue(
-        std::string("failed to convert awaited value: ") + e.what()));
+        std::string("failed to convert awaited value: ") + lua_core::FailureText(e)));
       return val::undefined();
     }
   }
@@ -3457,14 +3716,14 @@ void LuaContext::FinishAsync() {
   }
   // A borrowed thread is never released here — the caller still holds the
   // coroutine object and may resume it again.
-  async_borrowed_ = nullptr;
+  async_borrowed_.reset();
   async_coro_obj_.reset();
   async_coroutine_mode_ = false;
   async_deferred_.reset();
   async_pending_promise_.reset();
   async_self_ref_.reset();  // release the root taken in BeginAsyncRun
   shell_state_.set("run", val::undefined());
-  js_error_registry_.clear();
+  if (call_depth_ == 0) js_error_registry_.clear();  // see BeginAsyncRun
   is_busy_ = false;
 }
 
@@ -3496,8 +3755,8 @@ val LuaContext::Abort(const Args& info) {
   try {
     StageJsError(js::NewErrorValue(message), message, nullptr);
     runtime_->RequestAbort(runtime_->TakePendingErrorValue());
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
   }
   return val::undefined();
 }
@@ -3561,6 +3820,9 @@ val LuaContext::CreateCoroutineObject(std::unique_ptr<LuaThreadData> data,
 // function, or a Lua function already held on the JS side (A4).
 val LuaContext::CreateCoroutine(const Args& info) {
   if (RejectIfBusy()) return val::undefined();
+  // Above both branches: the marker read in the first is as much user JS as the
+  // chunkName read in the second.
+  const CallScope call_scope(this);
 
   std::optional<lua_core::LuaFunctionRef> func_ref;
 
@@ -3591,7 +3853,6 @@ val LuaContext::CreateCoroutine(const Args& info) {
     }
 
     const std::string script = js::Utf8(info[0]);
-    const CallScope call_scope(this);
     std::string chunk_name;
     if (!ParseChunkName(info, 1, "create_coroutine()", chunk_name)) return val::undefined();
 
@@ -3664,8 +3925,8 @@ val LuaContext::CloseCoroutine(const Args& info) {
   std::optional<std::string> err;
   try {
     err = runtime_->CloseCoroutine(thread_data->thread_ref);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 
@@ -3733,7 +3994,7 @@ val LuaContext::ResumeCoroutineObjectAsync(const val& coro_obj, const std::vecto
       args.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(arg)));
     }
   } catch (const std::exception& e) {
-    return RejectedPromise(e.what());
+    return RejectedPromise(lua_core::FailureText(e));
   }
   }  // CallScope closes here — nothing below runs user JS before the drive
 
@@ -3741,10 +4002,10 @@ val LuaContext::ResumeCoroutineObjectAsync(const val& coro_obj, const std::vecto
   // conversion above ran user JS, which may have started a run of its own.
   if (IsBusy()) return RejectedPromise(kAsyncBusyMessage);
 
-  // Borrowed, not owned: async_co_ stays disengaged so FinishAsync releases
-  // nothing, and the coroutine object is rooted for the run because
-  // async_borrowed_ points into data that object's handle owns.
-  async_borrowed_ = thread_data;
+  // Borrowed, not owned: async_co_ stays disengaged, so FinishAsync releases
+  // nothing. A share of the thread's registry slot rather than a pointer into
+  // the caller's object, which `_coroutine` can be deleted from.
+  async_borrowed_.emplace(thread_data->thread_ref);
   async_coro_obj_ = coro_obj;
   async_coroutine_mode_ = true;
   return BeginAsyncRun(self, args);
@@ -3783,8 +4044,8 @@ val LuaContext::ResumeCoroutineObject(const val& coro_obj, const std::vector<val
     for (const auto& arg : args_js) {
       args.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(arg)));
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 
@@ -3798,6 +4059,10 @@ val LuaContext::ResumeCoroutineObject(const val& coro_obj, const std::vector<val
 val LuaContext::CoroutineResultToJs(const val& coro_obj, const lua_core::CoroutineStatus status,
                                     const std::vector<lua_core::LuaPtr>& values,
                                     const std::optional<std::string>& error) {
+  // Held for the writes to `coro_obj` too: it is the caller's object, so
+  // `status` can be a setter.
+  const StateHold hold(this);
+  const MapConversionScope conversion(this);
   val result_obj = val::object();
 
   const std::string status_str = CoroutineStatusName(status);
@@ -3817,7 +4082,7 @@ val LuaContext::CoroutineResultToJs(const val& coro_obj, const lua_core::Corouti
     // resume (L7). The coroutine API surfaces the error as a string, so the
     // reconstructed Error object is intentionally discarded.
     (void)LuaErrorToJsValue(error.value());
-    js::Set(result_obj, "error", js::String(error.value()));
+    js::Set(result_obj, "error", js::ErrorText(error.value()));
   }
 
   return result_obj;
@@ -3845,8 +4110,8 @@ val LuaContext::AddSearchPath(const Args& info) {
     // __index/__newindex here (CR-9 F1).
     const CallScope call_scope(this);
     runtime_->AddSearchPath(path);
-  } catch (const std::runtime_error& e) {
-    js::ThrowError(e.what());
+  } catch (const std::runtime_error&) {
+    ThrowCaught();
     return val::undefined();
   }
   // Recorded only after the core call succeeds, so a rejected path is never
@@ -3884,7 +4149,7 @@ val LuaContext::RegisterModule(const Args& info) {
 
   for (uint32_t i = 0; i < count; i++) {
     const std::string key = js::Utf8(keys[i]);
-    const val value = js::Get(module_obj, key);
+    const val value = js::GetField(module_obj, key);
 
     lua_core::MetatableEntry entry;
     entry.key = key;
@@ -3898,8 +4163,8 @@ val LuaContext::RegisterModule(const Args& info) {
       entry.is_function = false;
       try {
         entry.value = std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(value));
-      } catch (const std::exception& e) {
-        js::ThrowError(e.what());
+      } catch (const std::exception&) {
+        ThrowCaught();
         return val::undefined();
       }
     }
@@ -3913,8 +4178,8 @@ val LuaContext::RegisterModule(const Args& info) {
 
   try {
     runtime_->RegisterModuleTable(name, entries);
-  } catch (const std::runtime_error& e) {
-    js::ThrowError(e.what());
+  } catch (const std::runtime_error&) {
+    ThrowCaught();
     return val::undefined();  // nothing registered, nothing stranded (CR-8 F3)
   }
 
@@ -3940,8 +4205,8 @@ val LuaContext::AddSearcher(const Args& info) {
     // Reads package.searchers and appends to it (CR-9 F1).
     const CallScope call_scope(this);
     runtime_->AddJsSearcher(name);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
   js_callbacks_.insert_or_assign(name, info[0]);
@@ -4007,6 +4272,8 @@ val LuaContext::CompileFile(const Args& info) {
   const CallScope call_scope(this);
 
   bool strip_debug = false;
+  std::string chunk_name;
+  if (!ParseChunkName(info, 1, "compile_file()", chunk_name)) return val::undefined();
   if (info.Length() >= 2 && js::IsObject(info[1])) {
     const val options = info[1];
     if (js::Has(options, "stripDebug") && js::IsBoolean(js::Get(options, "stripDebug"))) {
@@ -4014,7 +4281,7 @@ val LuaContext::CompileFile(const Args& info) {
     }
   }
 
-  const auto result = runtime_->CompileFile(filepath, strip_debug);
+  const auto result = runtime_->CompileFile(filepath, strip_debug, chunk_name);
 
   if (std::holds_alternative<std::string>(result)) {
     js::ThrowError(std::get<std::string>(result));
@@ -4134,8 +4401,8 @@ val LuaContext::SetHook(const Args& info) {
   // SetDebugHook allocates the shared callback owner, so it can throw (CR-9 F4).
   try {
     InstallDebugHook(info[0], mask, count);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
   }
   return val::undefined();
 }
@@ -4151,6 +4418,22 @@ val LuaContext::RemoveHook(const Args& /*info*/) {
   return val::undefined();
 }
 
+namespace {
+
+// Native: ReadStackLevel.
+bool ReadStackLevel(const val& raw, int& level) {
+  const auto value = raw.as<double>();
+  if (!(value >= 0) || value != std::trunc(value) ||
+      value > static_cast<double>(std::numeric_limits<int>::max())) {
+    js::ThrowRangeError("level must be a non-negative integer");
+    return false;
+  }
+  level = static_cast<int>(value);
+  return true;
+}
+
+}  // namespace
+
 // Native: LuaContext::GetStack. R1: read-only debug introspection, callable
 // from inside a set_hook callback.
 val LuaContext::GetStack(const Args& info) {
@@ -4163,12 +4446,14 @@ val LuaContext::GetStack(const Args& info) {
     if (info.Length() > 0 && js::IsObject(info[0])) {
       const val lv = js::Get(info[0], "maxLevels");
       if (js::IsNumber(lv)) {
-        const int want = js::Int32(lv);
-        if (want < 0) {
+        const auto want = lv.as<double>();
+        if (!(want >= 0) || want != std::trunc(want)) {
           js::ThrowRangeError("maxLevels must be a non-negative integer");
           return val::undefined();
         }
-        max_levels = want;
+        // Infinity asks for every level.
+        max_levels = static_cast<int>(
+          std::min(want, static_cast<double>(std::numeric_limits<int>::max())));
       }
     }
   }
@@ -4176,8 +4461,8 @@ val LuaContext::GetStack(const Args& info) {
   std::vector<lua_core::LuaRuntime::StackFrame> frames;
   try {
     frames = runtime_->GetStack(max_levels);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 
@@ -4205,11 +4490,8 @@ val LuaContext::GetLocals(const Args& info) {
     js::ThrowTypeError("get_locals(level) requires a stack level");
     return val::undefined();
   }
-  const int level = js::Int32(info[0]);
-  if (level < 0) {
-    js::ThrowRangeError("level must be a non-negative integer");
-    return val::undefined();
-  }
+  int level = 0;
+  if (!ReadStackLevel(info[0], level)) return val::undefined();
 
   // The conversion below runs registered from-Lua converters, i.e. user JS, so
   // the scope is not optional (CR-9 F1 / CR-13 F1).
@@ -4217,8 +4499,8 @@ val LuaContext::GetLocals(const Args& info) {
   std::optional<std::vector<lua_core::LuaRuntime::DebugVariable>> locals;
   try {
     locals = runtime_->GetLocals(level);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
   if (!locals) {
@@ -4229,6 +4511,7 @@ val LuaContext::GetLocals(const Args& info) {
     return val::undefined();
   }
 
+  const MapConversionScope conversion(this);
   val out = val::array();
   for (size_t i = 0; i < locals->size(); ++i) {
     const auto& var = (*locals)[i];
@@ -4248,19 +4531,16 @@ val LuaContext::GetUpvalues(const Args& info) {
     js::ThrowTypeError("get_upvalues(level) requires a stack level");
     return val::undefined();
   }
-  const int level = js::Int32(info[0]);
-  if (level < 0) {
-    js::ThrowRangeError("level must be a non-negative integer");
-    return val::undefined();
-  }
+  int level = 0;
+  if (!ReadStackLevel(info[0], level)) return val::undefined();
 
   // The conversion runs from-Lua converters, i.e. user JS (CR-9 F1 / CR-13 F1).
   const CallScope call_scope(this);
   std::optional<std::vector<lua_core::LuaRuntime::DebugVariable>> upvalues;
   try {
     upvalues = runtime_->GetUpvalues(level);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
   if (!upvalues) {
@@ -4269,6 +4549,7 @@ val LuaContext::GetUpvalues(const Args& info) {
     return val::undefined();
   }
 
+  const MapConversionScope conversion(this);
   val out = val::array();
   for (size_t i = 0; i < upvalues->size(); ++i) {
     const auto& var = (*upvalues)[i];
@@ -4291,12 +4572,7 @@ bool ReadDebugWriteArgs(const Args& info, const std::string& method,
       "an index and a value");
     return false;
   }
-  const auto raw_level = info[0].as<double>();
-  if (!(raw_level >= 0) || raw_level != std::trunc(raw_level) ||
-      raw_level > static_cast<double>(std::numeric_limits<int>::max())) {
-    js::ThrowRangeError("level must be a non-negative integer");
-    return false;
-  }
+  if (!ReadStackLevel(info[0], level)) return false;
   const auto raw_index = info[1].as<double>();
   if (!(raw_index >= 1) || raw_index != std::trunc(raw_index) ||
       raw_index > static_cast<double>(std::numeric_limits<int>::max())) {
@@ -4304,7 +4580,6 @@ bool ReadDebugWriteArgs(const Args& info, const std::string& method,
       "and get_upvalues() report it");
     return false;
   }
-  level = static_cast<int>(raw_level);
   index = static_cast<int>(raw_index);
   return true;
 }
@@ -4349,8 +4624,8 @@ val LuaContext::SetLocal(const Args& info) {
   try {
     result = runtime_->SetLocal(
       level, index, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[2])));
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
   ThrowDebugWriteRefusal(result, "set_local", "local", level, index);
@@ -4370,8 +4645,8 @@ val LuaContext::SetUpvalue(const Args& info) {
   try {
     result = runtime_->SetUpvalue(
       level, index, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[2])));
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
   ThrowDebugWriteRefusal(result, "set_upvalue", "upvalue", level, index);
@@ -4394,8 +4669,8 @@ val LuaContext::SetPrintHandler(const Args& info) {
       print_handler_.reset();
       runtime_->SetOutputHandler(nullptr);
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
   return val::undefined();
@@ -4441,6 +4716,9 @@ bool LuaContext::InstallReadHandler(const val& fn) {
           js::ObjectKindOf(result) == js::ObjectKind::Binary) {
         return js::Bytes(result);
       }
+      if (js::IsPromise(result)) {
+        throw std::runtime_error("it returned a Promise, and io.read cannot wait for one");
+      }
       return js::ToString(result);
     });
   // Not committed when the core refused to wire io.read, and any previous
@@ -4470,8 +4748,8 @@ val LuaContext::SetReadHandler(const Args& info) {
       runtime_->SetInputHandler(nullptr);
       read_handler_.reset();
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
   return val(wired);
@@ -4494,6 +4772,14 @@ void LuaContext::InstallFileReader(const val& fn) {
       if (js::IsNullish(result) || js::IsBoolean(result)) {
         return std::nullopt;
       }
+      // Bytes are taken as bytes, as the read handler takes them.
+      if (js::KindOf(result) == js::Kind::Object &&
+          js::ObjectKindOf(result) == js::ObjectKind::Binary) {
+        return js::Bytes(result);
+      }
+      if (js::IsPromise(result)) {
+        throw std::runtime_error("it returned a Promise, and dofile cannot wait for one");
+      }
       return js::ToString(result);
     });
   file_reader_ = fn;
@@ -4512,8 +4798,8 @@ val LuaContext::SetFileReader(const Args& info) {
       file_reader_.reset();
       runtime_->SetFileReader(nullptr);
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
   return val::undefined();
@@ -4632,7 +4918,7 @@ bool ReadGCParamValue(const Args& info, int& value) {
     return false;
   }
   const auto raw = info[2].as<double>();
-  if (raw < 0 || raw > lua_core::LuaRuntime::kMaxGCParam) {
+  if (!(raw >= 0 && raw <= lua_core::LuaRuntime::kMaxGCParam)) {  // NaN is neither
     js::ThrowRangeError(
       "gc('param', name, value): value must be between 0 and " +
       std::to_string(lua_core::LuaRuntime::kMaxGCParam));
@@ -4687,7 +4973,9 @@ val LuaContext::GC(const Args& info) {
       // which Lua spells as a negative value.
       int value = -1;
       if (!ReadGCParamValue(info, value)) return val::undefined();
-      return val(runtime_->GarbageCollectParam(param, value));
+      const int previous = runtime_->GarbageCollectParam(param, value);
+      if (value >= 0) gc_settings_.params[param] = value;
+      return val(previous);
     }
 
     size_t step_size = 0;
@@ -4696,6 +4984,7 @@ val LuaContext::GC(const Args& info) {
     }
 
     const auto result = runtime_->GarbageCollect(command, step_size);
+    if (command == "incremental" || command == "generational") gc_settings_.mode = command;
     return std::visit([](const auto& v) -> val {
       using T = std::decay_t<decltype(v)>;
       if constexpr (std::is_same_v<T, double> || std::is_same_v<T, bool>) {
@@ -4706,8 +4995,8 @@ val LuaContext::GC(const Args& info) {
         return val::undefined();
       }
     }, result);
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return val::undefined();
   }
 }
@@ -4750,6 +5039,7 @@ val LuaContext::Release(const Args& info) {
     js::ThrowTypeError("release(value) requires a Lua function, coroutine, or table reference");
     return val::undefined();
   }
+  const CallScope call_scope(this);  // above the marker reads, as execute_script_in
 
   const val target = info[0];
 
@@ -4799,7 +5089,7 @@ val LuaContext::Dispose(const Args& /*info*/) {
     async_co_->release();
     async_co_.reset();
   }
-  async_borrowed_ = nullptr;
+  async_borrowed_.reset();
   async_coro_obj_.reset();
   async_coroutine_mode_ = false;
 
@@ -4833,6 +5123,12 @@ bool LuaContext::ReplayRuntimeSettings() {
     // libraries, so the doors are open again on it.
     if (filesystem_denied_) runtime_->SetFilesystemAccess(false);
     if (table_as_map_) runtime_->SetPreserveTableKeys(true);
+    // What gc() has set, but not a stopped collector: a fresh state inheriting
+    // one would leak.
+    for (const auto& [param, value] : gc_settings_.params) {
+      (void)runtime_->GarbageCollectParam(param, value);
+    }
+    if (!gc_settings_.mode.empty()) (void)runtime_->GarbageCollect(gc_settings_.mode);
     for (const auto& path : search_paths_) runtime_->AddSearchPath(path);
     // The JS searchers too (CR-9 F3). Fresh names are minted rather than
     // reused, and the pair is registered only after the core call succeeds.
@@ -4842,8 +5138,8 @@ bool LuaContext::ReplayRuntimeSettings() {
       js_callbacks_.insert_or_assign(name, searcher);
       runtime_->StoreHostFunction(name, CreateJsCallbackWrapper(name));
     }
-  } catch (const std::exception& e) {
-    js::ThrowError(e.what());
+  } catch (const std::exception&) {
+    ThrowCaught();
     return false;
   }
   return true;
@@ -4860,8 +5156,8 @@ void LuaContext::ReplaySharedTables() {
     } catch (const js::JsError& e) {
       js::Throw(e.Value());
       return;
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
+    } catch (const std::exception&) {
+      ThrowCaught();
       return;
     }
   }
@@ -4886,7 +5182,7 @@ val LuaContext::Reset(const Args& /*info*/) {
   try {
     fresh = std::make_shared<lua_core::LuaRuntime>(runtime_->GetConfig());
   } catch (const std::exception& e) {
-    js::ThrowError(std::string("reset failed: ") + e.what());
+    js::ThrowError(std::string("reset failed: ") + lua_core::FailureText(e));
     return val::undefined();
   }
 
@@ -4901,7 +5197,7 @@ val LuaContext::Reset(const Args& /*info*/) {
     async_co_->release();  // binding-owned: this run created it
     async_co_.reset();
   }
-  async_borrowed_ = nullptr;
+  async_borrowed_.reset();
   async_coro_obj_.reset();
   async_coroutine_mode_ = false;
 
@@ -4932,25 +5228,41 @@ val LuaContext::Reset(const Args& /*info*/) {
 
   InstallRuntimeHandlers();
 
-  if (!ReplayRuntimeSettings()) return val::undefined();
+  // Every step below runs, whatever became of the ones before it, and the first
+  // failure is the one reported: the old state is gone by now, so stopping part
+  // way would leave a context without its handlers.
+  std::optional<val> failure;
+  const auto keep_failure = [&] {
+    if (!js::HasPending()) return;
+    const val error = js::TakePending();
+    if (!failure) failure = error;
+  };
+
+  (void)ReplayRuntimeSettings();
+  keep_failure();
 
   // The callbacks object and the four installed handlers are replayed here,
   // not in a helper, as natively.
   if (callbacks_ref_) {
     const val callbacks = *callbacks_ref_;
-    RegisterCallbacks(callbacks);  // leaves a JS error pending on failure
-    if (js::HasPending()) return val::undefined();
+    try {
+      RegisterCallbacks(callbacks);
+    } catch (const std::exception&) {
+      ThrowCaught();
+    }
+    keep_failure();
   }
 
+  // Each takes the function out first: the installers reassign the member they
+  // are given the value of.
   if (print_handler_) {
-    // Take the function out first: the install reassigns the member.
     const val handler = *print_handler_;
     try {
       InstallPrintHandler(handler);
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
-      return val::undefined();
+    } catch (const std::exception&) {
+      ThrowCaught();
     }
+    keep_failure();
   }
 
   // The read handler and file reader replay for the same reason: both are
@@ -4958,20 +5270,20 @@ val LuaContext::Reset(const Args& /*info*/) {
   if (read_handler_) {
     const val handler = *read_handler_;
     try {
-      InstallReadHandler(handler);
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
-      return val::undefined();
+      (void)InstallReadHandler(handler);
+    } catch (const std::exception&) {
+      ThrowCaught();
     }
+    keep_failure();
   }
   if (file_reader_) {
     const val reader = *file_reader_;
     try {
       InstallFileReader(reader);
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
-      return val::undefined();
+    } catch (const std::exception&) {
+      ThrowCaught();
     }
+    keep_failure();
   }
 
   // Re-arm the debug hook on the fresh state (CR-9 F4 for the guard).
@@ -4979,13 +5291,16 @@ val LuaContext::Reset(const Args& /*info*/) {
     const val hook = *debug_hook_;
     try {
       InstallDebugHook(hook, debug_hook_mask_, debug_hook_count_);
-    } catch (const std::exception& e) {
-      js::ThrowError(e.what());
-      return val::undefined();
+    } catch (const std::exception&) {
+      ThrowCaught();
     }
+    keep_failure();
   }
 
   ReplaySharedTables();
+  keep_failure();
+
+  if (failure) js::Throw(*failure);
   return val::undefined();
 }
 
@@ -4996,12 +5311,23 @@ bool LuaContext::IsOnConversionPath(const val& v) const {
                      [&v](const auto& seen) { return js::StrictEquals(seen, v); });
 }
 
+// Native: LuaContext::ConvertNamingThrow. what() is empty for a throw that is not
+// an Error; an object thrown is left as it is.
+lua_core::LuaValue LuaContext::ConvertNamingThrow(const val& value) {
+  try {
+    return NapiToCoreImpl(value, 0);
+  } catch (const js::JsError& e) {
+    if (js::IsObject(e.Value())) throw;
+    throw js::MakeError(js::ThrowMessage(e));
+  }
+}
+
 // Native: LuaContext::NapiToCoreInstance.
-lua_core::LuaValue LuaContext::NapiToCoreInstance(const val& value, const int depth) {
-  if (depth > 0) return NapiToCoreImpl(value, depth);
+lua_core::LuaValue LuaContext::NapiToCoreInstance(const val& value) {
+  const StateHold hold(this);
   JsCallbackCollectorScope collector(this);
   const ConversionPathScope path(this);
-  lua_core::LuaValue result = NapiToCoreImpl(value, 0);
+  lua_core::LuaValue result = ConvertNamingThrow(value);
   collector.PropagateToParent();
   return result;
 }
@@ -5012,6 +5338,22 @@ void LuaContext::SweepUnpushedJsCallbacks(const std::vector<std::string>& names)
       js_callbacks_.erase(name);
     }
   }
+}
+
+// Native: LuaContext::ReadmitInstance. Puts back the record of an instance that
+// Lua has let go of and JavaScript has not.
+bool LuaContext::ReadmitInstance(const val& obj, const int ref_id,
+                                 const std::string& class_name) {
+  const auto it = class_accessors_.find(class_name);
+  // Its own markers only: an object that inherits them is not the instance.
+  if (it == class_accessors_.end() || !js::HasOwn(obj, "__luaClassRef")) return false;
+  UserdataEntry entry;
+  entry.object = obj;
+  entry.readable = it->second.readable;
+  entry.writable = it->second.writable;
+  entry.class_name = class_name;
+  js_userdata_.insert_or_assign(ref_id, std::move(entry));
+  return true;
 }
 
 // Native: LuaContext::ClassInstanceMarkerToCore. A registered class instance
@@ -5041,10 +5383,12 @@ std::optional<lua_core::LuaValue> LuaContext::ClassInstanceMarkerToCore(const va
     const bool owned = id_matches && owner_matches;
     if (owned && js::IsNumber(r) && js::IsString(cn)) {
       const int ref_id = js::Int32(r);
-      if (js_userdata_.find(ref_id) != js_userdata_.end()) {
+      const std::string class_name = js::Utf8(cn);
+      if (js_userdata_.find(ref_id) != js_userdata_.end() ||
+          ReadmitInstance(obj, ref_id, class_name)) {
         return lua_core::LuaValue::from(lua_core::LuaUserdataRef(
           ref_id, runtime_->RawState(), /*is_opaque=*/false, LUA_NOREF,
-          /*is_proxy=*/false, js::Utf8(cn)));
+          /*is_proxy=*/false, class_name));
       }
     }
     // A foreign class instance still deep-copies, and that is deliberate (M6).
@@ -5109,7 +5453,7 @@ std::optional<lua_core::LuaValue> LuaContext::ApplyTypeConverters(const val& val
     const val convert = type_converters_[i].second;
     try {
       if (js::Call(match, {value}).as<bool>()) {
-        return NapiToCoreInstance(js::Call(convert, {value}), depth + 1);
+        return NapiToCoreImpl(js::Call(convert, {value}), depth + 1);
       }
     } catch (const js::JsError& e) {
       throw js::MakeError(js::ThrowMessage(e));
@@ -5133,23 +5477,25 @@ lua_core::LuaValue LuaContext::ObjectToCore(const val& value, const int depth) {
   }
   const ConversionPathEntry on_path(this, value);
 
-  if (table_as_map_ && js::InstanceOfGlobal(value, "Map")) {
+  const js::BuiltinKind kind = js::BuiltinKindOf(value);
+  if (table_as_map_ && kind == js::BuiltinKind::Map) {
     return MapToTableRef(value, depth);
   }
 
   // B1: common built-in JS types (binary data, Date, Map, Set, RegExp)
-  if (auto builtin = ConvertBuiltinType(value, depth,
-        [this](const val& v, const int d) { return NapiToCoreInstance(v, d); })) {
+  if (auto builtin = ConvertBuiltinType(value, kind, depth,
+        strict_conversion_,
+        [this](const val& v, const int d) { return NapiToCoreImpl(v, d); })) {
     return std::move(*builtin);
   }
 
-  if (js::IsArray(value)) {
-    const auto count = js::Get(value, "length").as<uint32_t>();
+  if (kind == js::BuiltinKind::Array) {
+    const auto count = js::Length(value);
     lua_core::LuaArray core_arr;
     core_arr.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
       core_arr.push_back(std::make_shared<lua_core::LuaValue>(
-        NapiToCoreInstance(js::GetIndex(value, i), depth + 1)));
+        NapiToCoreImpl(js::GetIndex(value, i), depth + 1)));
     }
     return lua_core::LuaValue::from(std::move(core_arr));
   }
@@ -5160,7 +5506,7 @@ lua_core::LuaValue LuaContext::ObjectToCore(const val& value, const int depth) {
     const val key = keys[i];
     std::string key_str = js::Utf8(key);
     tbl.emplace(std::move(key_str), std::make_shared<lua_core::LuaValue>(
-      NapiToCoreInstance(js::Get(value, key), depth + 1)));
+      NapiToCoreImpl(js::Get(value, key), depth + 1)));
   }
   return lua_core::LuaValue::from(std::move(tbl));
 }
@@ -5220,13 +5566,13 @@ lua_core::LuaValue LuaContext::MapToTableRef(const val& map, const int depth) {
       "Value nesting depth exceeds the maximum of " + std::to_string(kMaxTableDepth));
   }
   const val entries = js::ArrayFrom(map);
-  const auto count = js::Get(entries, "length").as<uint32_t>();
+  const auto count = js::Length(entries);
 
   int ref = LUA_NOREF;
   try {
     ref = runtime_->CreateTable();
   } catch (const std::exception& e) {
-    throw js::MakeError(e.what());
+    throw js::MakeError(lua_core::FailureText(e));
   }
   lua_core::LuaTableRef handle(ref, runtime_->RawState());
   for (uint32_t i = 0; i < count; ++i) {
@@ -5239,11 +5585,20 @@ lua_core::LuaValue LuaContext::MapToTableRef(const val& map, const int depth) {
         "cannot be a Lua table key this API can address");
     }
     const auto value = std::make_shared<lua_core::LuaValue>(
-      NapiToCoreInstance(js::GetIndex(pair, 1), depth + 1));
+      NapiToCoreImpl(js::GetIndex(pair, 1), depth + 1));
+    // The one field write that does not go through PushMapValue, whose rule and
+    // reason this is.
+    if (strict_conversion_ &&
+        std::holds_alternative<std::monostate>(value->value)) {
+      throw std::runtime_error(
+        "strict conversion: null/undefined at Map key \"" + js::ToString(k) +
+        "\" becomes a Lua nil, which removes the key rather than storing a "
+        "value. Omit it, or use false.");
+    }
     try {
       runtime_->SetTableFieldKeyed(ref, key, value);
     } catch (const std::exception& e) {
-      throw js::MakeError(e.what());
+      throw js::MakeError(lua_core::FailureText(e));
     }
   }
   return lua_core::LuaValue::from(std::move(handle));
@@ -5255,11 +5610,29 @@ lua_core::LuaValue LuaContext::MapToTableRef(const val& map, const int depth) {
 val LuaContext::ResultsToJs(const std::vector<lua_core::LuaPtr>& values) {
   if (values.empty()) return val::undefined();
   if (values.size() == 1) return CoreToNapi(*values[0]);
+  const StateHold hold(this);
+  const MapConversionScope conversion(this);
   val array = val::array();
   for (size_t i = 0; i < values.size(); ++i) {
     js::Set(array, std::to_string(i), CoreToNapi(*values[i]));
   }
   return array;
+}
+
+// Native: LuaContext::ResultsToPromiseValue. JavaScript takes any object with a
+// callable `then` for a promise, and nothing would ever answer this one.
+val LuaContext::ResultsToPromiseValue(const std::vector<lua_core::LuaPtr>& values) {
+  val result = ResultsToJs(values);
+  if (values.size() != 1 || !js::IsObject(result)) return result;
+  const auto* table = std::get_if<lua_core::LuaTable>(&values[0]->value);
+  if (table == nullptr || table->count("then") == 0) return result;
+  const StateHold hold(this);  // a from-Lua converter may have made the object
+  if (js::IsFunction(js::Get(result, "then"))) {
+    throw js::MakeError(
+      "the returned table has a function in its field 'then', so JavaScript would "
+      "take it for a Promise; return it inside another table");
+  }
+  return result;
 }
 
 // Native: LuaContext::TableRefToMap.
@@ -5272,11 +5645,15 @@ val LuaContext::TableRefToMap(const lua_core::LuaTableRef& ref, const int depth)
   }
 
   const ConvertScope scope(convert_depth_);
+  // Asked of the state the ref belongs to, which in a finalizer that reset() set
+  // off is the retired one, as natively.
+  const auto* const runtime = lua_core::detail::OwningRuntime(ref.L);
+  if (runtime == nullptr) throw js::MakeError("table reference has been released");
   std::vector<std::pair<lua_core::LuaPtr, lua_core::LuaPtr>> pairs;
   try {
-    pairs = runtime_->TablePairs(ref.ref);
+    pairs = runtime->TablePairs(ref.ref, map_conversion_);
   } catch (const std::exception& e) {
-    throw js::MakeError(e.what());
+    throw js::MakeError(lua_core::FailureText(e));
   }
   val entries = val::array();
   for (size_t i = 0; i < pairs.size(); ++i) {
@@ -5288,7 +5665,7 @@ val LuaContext::TableRefToMap(const lua_core::LuaTableRef& ref, const int depth)
     const lua_core::LuaValue& value = *pairs[i].second;
     if (std::holds_alternative<lua_core::LuaTableRef>(value.value)) {
       const auto& nested = std::get<lua_core::LuaTableRef>(value.value);
-      if (!runtime_->RefHasMetatable(nested.ref)) {
+      if (!runtime->RefHasMetatable(nested.ref)) {
         js::Set(entry, "1", TableRefToMap(nested, depth + 1));
         js::Set(entries, std::to_string(i), entry);
         continue;
@@ -5308,6 +5685,7 @@ val LuaContext::TableRefToMap(const lua_core::LuaTableRef& ref, const int depth)
 
 // Native: LuaContext::CoreToNapi.
 val LuaContext::CoreToNapi(const lua_core::LuaValue& value) {
+  const StateHold hold(this);
   val result = CoreToNapiBuiltin(value);
   if (from_lua_converters_.empty()) return result;
   if (js::KindOf(result) != js::Kind::Object) return result;
@@ -5357,7 +5735,7 @@ val LuaContext::TableToNapi(const lua_core::LuaTable& v) {
   const ConvertScope scope(convert_depth_);
   val obj = val::object();
   for (const auto& [k, value] : v) {
-    js::Set(obj, k, CoreToNapi(*value));
+    js::SetField(obj, k, CoreToNapi(*value));
   }
   return obj;
 }
@@ -5415,7 +5793,10 @@ val LuaContext::UserdataRefToNapi(const lua_core::LuaUserdataRef& v) {
 // shell builds the Proxy — its target carrying `_tableRef`, its five traps each
 // rooting the owner (H3) — around the struct made here.
 val LuaContext::TableRefToNapi(const lua_core::LuaTableRef& v) {
-  if (table_as_map_ && !runtime_->RefHasMetatable(v.ref)) {
+  const auto* const runtime = table_as_map_ ? lua_core::detail::OwningRuntime(v.L) : nullptr;
+  if (runtime != nullptr && !runtime->RefHasMetatable(v.ref)) {
+    if (map_conversion_ != nullptr) return TableRefToMap(v, 0);
+    const MapConversionScope conversion(this);
     return TableRefToMap(v, 0);
   }
 
@@ -5553,7 +5934,13 @@ EMSCRIPTEN_BINDINGS(lua_native) {
     .function("trapHas", &HandleEntry<&lua_wasm::TableRefHasTrap, const LuaTableRefData>)
     .function("trapOwnKeys", &HandleEntry<&lua_wasm::TableRefOwnKeysTrap, const LuaTableRefData>)
     .function("trapGetOwnPropertyDescriptor",
-              &HandleEntry<&lua_wasm::TableRefGetOwnPropertyDescriptorTrap, const LuaTableRefData>);
+              &HandleEntry<&lua_wasm::TableRefGetOwnPropertyDescriptorTrap, const LuaTableRefData>)
+    .function("trapDeleteProperty",
+              &HandleEntry<&lua_wasm::TableRefDeletePropertyTrap, const LuaTableRefData>)
+    .function("trapDefineProperty",
+              &HandleEntry<&lua_wasm::TableRefDefinePropertyTrap, const LuaTableRefData>)
+    .function("trapPreventExtensions",
+              &HandleEntry<&lua_wasm::TableRefPreventExtensionsTrap, const LuaTableRefData>);
   // No methods: the handle for a Lua-created userdata only round-trips.
   emscripten::class_<lua_wasm::LuaUserdataData>("LuaUserdataHandle");
   emscripten::class_<lua_wasm::LuaThreadData>("LuaThreadHandle");

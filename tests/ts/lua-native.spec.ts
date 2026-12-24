@@ -1,10 +1,12 @@
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import vm from 'node:vm';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import lua_native, { observed } from '../../tools/target.mjs';
+import { childEnv } from '../../tools/sanitizer-env.mjs';
 import { notRunOn, testKey } from '../../tools/wasm-ledger.mjs';
 
 /** This spec is an ES module: derive paths from import.meta.url, never CJS
@@ -7389,7 +7391,10 @@ describe('lua-native Node adapter', () => {
         expect(String(e.message)).toMatch(/memory/i);
       }
       expect(threw).toBe(true);
-      // Still usable (no abort, no wedged state).
+      // Still usable (no abort, no wedged state) once there is room again. How
+      // much the failed registration left free is whatever the allocation that
+      // failed happened to ask for, which can be nothing at all.
+      lua.set_global('blob', null);
       expect(lua.execute_script('return 1 + 1')).toBe(2);
     });
   });
@@ -12156,18 +12161,12 @@ describe('lua-native Node adapter', () => {
             .toThrow(/strict conversion.*not valid UTF-8/s);
         });
 
-        it('refuses an embedded NUL key, which truncates rather than replaces', () => {
-          // "a\0b" arrives as the property "a", colliding with a real "a", so
-          // two Lua entries land on one JS property and one value is lost.
-          const back = lossy().execute_script('return {["a\\0b"]="v1", ["a"]="v2"}');
-          expect(Object.keys(back)).toEqual(['a']);
-          // *Which* value survives is decided by `lua_next` traversal order,
-          // which Lua does not specify and which differs between platforms (it
-          // is "v1" on macOS and "v2" on Windows for these two keys). Pinning
-          // the winner tested the hash layout; the collision is the finding.
-          expect(['v1', 'v2']).toContain(back.a);
-          expect(() => strict().execute_script('return {["a\\0b"]="v1"}'))
-            .toThrow(/strict conversion.*embedded NUL is truncated/s);
+        // Until December 2026 "a\0b" was cut to "a" and collided with it.
+        it('carries an embedded NUL whole, so there is nothing to refuse', () => {
+          const script = 'return {["a\\0b"]="v1", ["a\\0c"]="v2", ["a"]="v3"}';
+          const want = { 'a\0b': 'v1', 'a\0c': 'v2', a: 'v3' };
+          expect(lossy().execute_script(script)).toEqual(want);
+          expect(strict().execute_script(script)).toEqual(want);
         });
 
         // Measured, not assumed: each of these is replaced with U+FFFD on the
@@ -14082,6 +14081,1436 @@ describe('lua-native Node adapter', () => {
       expect(touched).toBe(0);
       expect(lua.execute_script('return type(forged())')).toBe('table');
       expect(() => lua.execute_script('return real()')).toThrow(/returned a Promise/);
+    });
+  });
+
+  // Each of these took the process down (SIGABRT, SIGBUS or SIGSEGV) before
+  // December 2026, so a regression here ends the run rather than failing a test.
+  describe('crashes found by the December 2026 audit', () => {
+    describe('arguments larger than what maxMemory has left', () => {
+      const LIMIT = { libraries: 'all' as const, maxMemory: 512 * 1024 };
+      const big = 'x'.repeat(2 * 1024 * 1024);
+      const OOM = /not enough memory/;
+      const stillWorks = (lua: any) => expect(lua.execute_script('return 1 + 1')).toBe(2);
+
+      it('throws from a function handle and from call()', () => {
+        const lua: any = new lua_native.init({}, LIMIT);
+        const len = lua.execute_script('function len(s) return #s end return len');
+        expect(() => len(big)).toThrow(OOM);
+        expect(() => lua.call('len', big)).toThrow(OOM);
+        expect(() => len({ nested: [big] })).toThrow(OOM);
+        expect(len('ok')).toBe(2);
+        stillWorks(lua);
+      });
+
+      it('reports it from resume(), and leaves the coroutine resumable', () => {
+        const lua: any = new lua_native.init({}, LIMIT);
+        const co = lua.create_coroutine('return function(a) local b = coroutine.yield(a) return b end');
+        expect(lua.resume(co, 1, big).error).toMatch(OOM);
+        // Nothing of the failed call is left on the thread: the function is
+        // still what the next resume starts, with only its own argument.
+        expect(lua.resume(co, 'first').values).toEqual(['first']);
+        expect(lua.resume(co, 'a', big).error).toMatch(OOM);
+        expect(lua.resume(co, 'second').values).toEqual(['second']);
+        stillWorks(lua);
+      });
+
+      it('rejects from call_async, resume_async and an awaited Promise', async () => {
+        const lua: any = new lua_native.init({ fetchBig: async () => big }, LIMIT);
+        lua.execute_script('function len(s) return #s end');
+        await expect(lua.call_async('len', big)).rejects.toThrow(OOM);
+        const co = lua.create_coroutine('return function(s) return #s end');
+        expect((await lua.resume_async(co, big)).error).toMatch(OOM);
+        await expect(lua.execute_async('return #fetchBig()')).rejects.toThrow(OOM);
+        stillWorks(lua);
+      });
+
+      it('holds when it was the script that used the memory up', () => {
+        const lua: any = new lua_native.init({}, { libraries: 'sandbox', maxMemory: 1024 * 1024 });
+        const len = lua.execute_script(`
+          kept = {}
+          local n = 0
+          for _, size in ipairs({ 65536, 4096, 256, 48 }) do
+            while pcall(function() n = n + 1; kept[n] = string.rep('x', size) .. n end) do end
+          end
+          return function(s) return #s end
+        `);
+        // Whether this one fits depends on the build; that it answers does not.
+        for (const size of [100, 1000, 8000, 64000]) {
+          try { expect(len('q'.repeat(size))).toBe(size); } catch (e: any) { expect(e.message).toMatch(OOM); }
+        }
+        expect(() => len('q'.repeat(512 * 1024))).toThrow(OOM);
+      });
+
+      it('still converts and refuses arguments as before', () => {
+        const lua: any = new lua_native.init({}, { libraries: 'all', strictConversion: true });
+        const id = lua.execute_script('return function(...) return ... end');
+        expect(id(1, 'two', true, { a: [3] })).toEqual([1, 'two', true, { a: [3] }]);
+        expect(() => id(7, [1, null, 2])).toThrow(/strict conversion/);
+        const co = lua.create_coroutine('return function(a) return a end');
+        expect(lua.resume(co, 7, [1, null, 2]).error).toMatch(/strict conversion/);
+        expect(lua.resume(co, 'A').values).toEqual(['A']);
+      });
+    });
+
+    describe('acting on a coroutine from inside it', () => {
+      const BODY = 'return function() local t = {1, 2, 3} local a = host(1, 2, 3) coroutine.yield(a + #t) return "end" end';
+      const inside = (act: (lua: any, co: any) => void) => {
+        let co: any;
+        const lua: any = new lua_native.init({ host: () => { act(lua, co); return 5; } }, ALL_LIBS);
+        co = lua.create_coroutine(BODY);
+        return { lua, co };
+      };
+
+      it('close() refuses a running coroutine, which then carries on', () => {
+        let message = '';
+        const { lua, co } = inside((l, c) => {
+          try { l.close(c); } catch (e: any) { message = e.message; }
+        });
+        expect(lua.resume(co)).toEqual({ status: 'suspended', values: [8] });
+        expect(message).toBe('cannot close a running coroutine');
+        expect(co.status).toBe('suspended');
+        lua.close(co);
+        expect(co.status).toBe('dead');
+      });
+
+      it('close() refuses a coroutine waiting on one it resumed', () => {
+        let outer: any;
+        let message = '';
+        const lua: any = new lua_native.init({
+          host: () => { try { lua.close(outer); } catch (e: any) { message = e.message; } },
+        }, ALL_LIBS);
+        outer = lua.create_coroutine(
+          'return function() coroutine.wrap(function() host() end)() return "done" end');
+        expect(lua.resume(outer).values).toEqual(['done']);
+        expect(message).toBe('cannot close a running coroutine');
+      });
+
+      it('close() refuses a coroutine whose __close handler is running', () => {
+        let co: any;
+        let message = '';
+        const lua: any = new lua_native.init({
+          host: () => { try { lua.close(co); } catch (e: any) { message = e.message; } },
+        }, ALL_LIBS);
+        co = lua.create_coroutine(`return function()
+          local guard <close> = setmetatable({}, { __close = function() host() end })
+          coroutine.yield(1)
+        end`);
+        lua.resume(co);
+        lua.close(co);
+        expect(message).toBe('cannot close a running coroutine');
+        expect(co.status).toBe('dead');
+      });
+
+      it('release() of a running coroutine does not let the collector take it', () => {
+        const { lua, co } = inside((l, c) => {
+          l.release(c);
+          l.execute_script('collectgarbage() local t = {} for i = 1, 20000 do t[i] = {i} end collectgarbage()');
+        });
+        expect(lua.resume(co).values).toEqual([8]);
+        expect(() => lua.resume(co)).toThrow(/released/);
+        expect(lua.execute_script('collectgarbage() return 1')).toBe(1);
+      });
+
+      it('resume() and resume_async() refuse a running coroutine and leave it alone', async () => {
+        const errors: string[] = [];
+        let pending: Promise<any> | undefined;
+        const { lua, co } = inside((l, c) => {
+          errors.push(l.resume(c, 1).error);
+          pending = l.resume_async(c, 1);
+        });
+        const first = lua.resume(co);
+        errors.push((await pending!).error);
+        expect(first.values).toEqual([8]);
+        for (const e of errors) expect(e).toMatch(/^cannot resume non-suspended coroutine/);
+        expect(lua.resume(co).values).toEqual(['end']);
+      });
+    });
+
+    it('cursors refuse to step while an async run owns the state, then continue', async () => {
+      const lua: any = new lua_native.init({}, ALL_LIBS);
+      lua.execute_script('H = {} for i = 1, 100 do H[i] = i end');
+      const table = lua.get_global_ref('H')[Symbol.iterator]();
+      const co = lua.create_coroutine('return function() for i = 1, 5 do coroutine.yield(i) end end');
+      const sync = co[Symbol.iterator]();
+      const async_ = co[Symbol.asyncIterator]();
+      expect(table.next().value).toEqual([1, 1]);
+      expect(sync.next().value).toBe(1);
+
+      const run = lua.execute_script_async('local n = 0 for i = 1, 1e6 do n = n + 1 end return n');
+      expect(() => table.next()).toThrow(/busy with an async operation/);
+      expect(() => sync.next()).toThrow(/busy with an async operation/);
+      await expect(async_.next()).rejects.toThrow(/busy with an async operation/);
+      expect(await run).toBe(1e6);
+
+      expect(table.next().value).toEqual([2, 2]);
+      expect(sync.next().value).toBe(2);
+      expect((await async_.next()).value).toBe(3);
+    });
+
+    it('a path longer than maxMemory allows is an error, not an abort', async () => {
+      const lua: any = new lua_native.init({}, { libraries: 'all', maxMemory: 256 * 1024 });
+      const long = '/' + 'a'.repeat(1024 * 1024);
+      expect(() => lua.execute_file(long)).toThrow(/not enough memory/);
+      expect(() => lua.compile_file(long)).toThrow(/not enough memory/);
+      await expect(lua.execute_file_async(long)).rejects.toThrow(/not enough memory/);
+      expect(lua.execute_script('return 1')).toBe(1);
+    });
+
+    it('every maxMemory either constructs a context or throws', () => {
+      const variants: any[] = [
+        {}, { libraries: 'all' }, { libraries: 'sandbox' },
+        { libraries: 'all', filesystem: 'deny', allowBytecode: false, timeout: 100 },
+      ];
+      for (const options of variants) {
+        let refused = 0;
+        let built = 0;
+        for (let maxMemory = 500; maxMemory <= 60000; maxMemory += 500) {
+          try {
+            const lua: any = new lua_native.init({ cb: () => 1 }, { ...options, maxMemory });
+            built++;
+            try { lua.reset(); } catch (e: any) { expect(e.message).toMatch(/memory|Lua state/); }
+          } catch (e: any) {
+            expect(e.message).toMatch(/not enough memory|Failed to create Lua state/);
+            refused++;
+          }
+        }
+        // Both answers were reached, so the band between them was crossed.
+        expect(refused).toBeGreaterThan(0);
+        expect(built).toBeGreaterThan(0);
+      }
+    });
+  });
+
+  describe('wrong answers found by the December 2026 audit', () => {
+    const ALL = { libraries: 'all' as const };
+    const make = (options: any = ALL, callbacks: any = {}): any => new lua_native.init(callbacks, options);
+
+    describe('a key named __proto__', () => {
+      it('is an own property of the converted table, at every depth', () => {
+        const t = make().execute_script('return { n = 1, ["__proto__"] = { admin = true }, sub = { ["__proto__"] = { admin = true } } }');
+        for (const o of [t, t.sub]) {
+          expect(Object.getPrototypeOf(o)).toBe(Object.prototype);
+          expect(o.admin).toBeUndefined();
+          expect(Object.getOwnPropertyDescriptor(o, '__proto__')).toEqual(
+            { value: { admin: true }, writable: true, enumerable: true, configurable: true });
+        }
+      });
+
+      it('survives the round trip', () => {
+        const lua = make();
+        lua.set_global('t', lua.execute_script('return { ["__proto__"] = "x" }'));
+        expect(lua.execute_script('return rawget(t, "__proto__")')).toBe('x');
+      });
+
+      it('written to a userdata, does not change the host object\'s prototype', () => {
+        const lua = make();
+        class Host { n = 1; }
+        const host: any = new Host();
+        lua.set_userdata('u', host, { readable: true, writable: true });
+        lua.execute_script('u.__proto__ = { admin = true }; u.n = 2');
+        expect(Object.getPrototypeOf(host)).toBe(Host.prototype);
+        expect(host.admin).toBeUndefined();
+        expect(host.n).toBe(2);
+      });
+    });
+
+    describe('a key holding a NUL', () => {
+      const KEYS = { 'a\0b': 1, 'a\0c': 2, a: 3 };
+      const READ = 'return t["a\\0b"], t["a\\0c"], t.a';
+
+      it('reaches Lua through create_table and register_module', () => {
+        const lua = make();
+        lua.set_global('t', lua.create_table(KEYS));
+        expect(lua.execute_script(READ)).toEqual([1, 2, 3]);
+        lua.register_module('m', { ...KEYS, 'f\0g': () => 'called' });
+        expect(lua.execute_script(`local t = require('m') ${READ}`)).toEqual([1, 2, 3]);
+        expect(lua.execute_script(`return require('m')["f\\0g"]()`)).toBe('called');
+      });
+
+      it('names the same property of a userdata from both sides', () => {
+        const lua = make();
+        const host: any = { ...KEYS };
+        lua.set_userdata('t', host, { readable: true, writable: true });
+        expect(lua.execute_script(READ)).toEqual([1, 2, 3]);
+        lua.execute_script('t["a\\0b"] = 10');
+        expect(host).toEqual({ ...KEYS, 'a\0b': 10 });
+      });
+
+      it('is a string key even when it starts with digits', () => {
+        const lua = make();
+        const p = lua.execute_script('P = setmetatable({ [12] = "int", ["12\\0x"] = "str" }, {}) return P');
+        expect(p['12\0x']).toBe('str');
+        expect(p['12']).toBe('int');
+      });
+    });
+
+    describe('the metatabled-table Proxy', () => {
+      it('delete removes the field, through __newindex like any assignment', () => {
+        const lua = make();
+        const p = lua.execute_script('P = setmetatable({ x = 1, y = 2 }, {}) return P');
+        expect(delete p.x).toBe(true);
+        expect('x' in p).toBe(false);
+        expect(lua.execute_script('return P.x, P.y')).toEqual([null, 2]);
+        expect(delete p.missing).toBe(true);
+        expect(delete p[Symbol('s')]).toBe(true);
+        const ro = lua.execute_script(`
+          return setmetatable({}, { __index = { x = 1 }, __newindex = function() error('read-only') end })`);
+        expect(() => { delete ro.x; }).toThrow(/read-only/);
+      });
+
+      it('defineProperty stores the value, and refuses what a field cannot be', () => {
+        const lua = make();
+        const p = lua.execute_script('P = setmetatable({}, {}) return P');
+        Object.defineProperty(p, 'a', { value: 3 });
+        Object.defineProperty(p, 'b', { value: 4, writable: true, enumerable: true, configurable: true });
+        expect(lua.execute_script('return P.a, P.b')).toEqual([3, 4]);
+        for (const bad of [{ get: () => 1 }, { value: 1, writable: false }, { value: 1, enumerable: false }, { value: 1, configurable: false }]) {
+          expect(() => Object.defineProperty(p, 'c', bad)).toThrow(TypeError);
+          expect(Reflect.defineProperty(p, 'c', bad)).toBe(false);
+        }
+        expect(lua.execute_script('return P.c')).toBeNull();
+      });
+
+      it('both refuse a released table', () => {
+        const lua = make();
+        const p = lua.execute_script('return setmetatable({ x = 1 }, {})');
+        lua.release(p);
+        expect(() => { delete p.x; }).toThrow(/has been released/);
+        expect(() => Object.defineProperty(p, 'x', { value: 1 })).toThrow(/has been released/);
+      });
+
+      it('lists a name once when several keys share it', () => {
+        const lua = make();
+        expect(Object.keys(lua.execute_script('return setmetatable({ [1] = "a", ["1"] = "b", z = 1 }, {})')).sort())
+          .toEqual(['1', 'z']);
+        expect(Reflect.ownKeys(lua.execute_script('return setmetatable({ ["\\xFF"] = 1, ["\\xFE"] = 2 }, {})')))
+          .toEqual(['\uFFFD']);
+      });
+    });
+
+    describe('allowBytecode', () => {
+      it('rejects a value that is not a boolean', () => {
+        for (const bad of [0, 1, 'false', 'no', {}]) {
+          expect(() => make({ ...ALL, allowBytecode: bad })).toThrow(/allowBytecode must be a boolean/);
+        }
+        const loads = 'return load(string.dump(function() return 42 end)) ~= nil';
+        for (const none of [undefined, null]) {
+          expect(make({ ...ALL, allowBytecode: none }).execute_script(loads)).toBe(true);
+          expect(make({ libraries: 'sandbox', allowBytecode: none }).execute_script(loads)).toBe(false);
+        }
+      });
+
+      it('holds against a script that has the debug library', () => {
+        // Counts the bytecode loaders among every function reachable from a text
+        // loader: its upvalues, and whatever the call stack shows while a reader
+        // function or a hook is running.
+        const search = `
+          local bin = string.dump(function() return 42 end)
+          local seen = {}
+          local function try(f)
+            if type(f) == 'function' then seen[f] = true end
+          end
+          local function look()
+            for level = 1, 12 do
+              local info = debug.getinfo(level, 'f')
+              if not info then break end
+              try(info.func)
+            end
+          end
+          for _, f in ipairs({ load, loadfile, dofile, package.searchers[2] }) do
+            for i = 1, 8 do try(select(2, debug.getupvalue(f, i))) end
+          end
+          debug.sethook(look, 'cr')
+          load(function() look() return nil end)
+          load('return 1'); loadfile('/nonexistent'); pcall(dofile, '/nonexistent')
+          debug.sethook()
+          -- Not require under the hook: its string buffer has a finalizer, and
+          -- calling that with a string is memory-unsafe in any Lua. The searcher
+          -- is covered by its upvalues, above.
+          local found = {}
+          for f in pairs(seen) do
+            local ok, chunk = pcall(f, bin)
+            if ok and type(chunk) == 'function' then found[#found + 1] = tostring(f) end
+          end
+          return #found`;
+        expect(make({ ...ALL, allowBytecode: false }).execute_script(search)).toBe(0);
+        // Control: the same search finds the stock loaders when they are there.
+        expect(make().execute_script(search)).toBeGreaterThan(0);
+      });
+
+      it('keeps the contracts of the text loaders', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-native-guard-'));
+        try {
+          const file = path.join(dir, 'mod.lua');
+          fs.writeFileSync(file, 'local a = ... ; if coroutine.isyieldable() then coroutine.yield("mid") end return "end", G');
+          const lua = make({ ...ALL, allowBytecode: false });
+          lua.set_global('F', file.replace(/\\/g, '/'));
+          expect(lua.execute_script(`
+            G = 'global'
+            local parts, i = { 'return ', '1 + ', '2' }, 0
+            local f = load(function() i = i + 1 return parts[i] end)
+            local env = load('return x', 'c', 't', { x = 7 })
+            local bad, msg = load('return +', '=chunk')
+            return f(), env(), bad == nil, msg`))
+            .toEqual([3, 7, true, expect.stringMatching(/^chunk:1:/)]);
+          expect(lua.execute_script('return loadfile(F, "t", { G = "env", coroutine = coroutine })()')).toEqual(['end', 'env']);
+          expect(lua.execute_script('return dofile(F)')).toEqual(['end', 'global']);
+          expect(lua.execute_script(`
+            local co = coroutine.wrap(function() return dofile(F) end)
+            return co(), co()`)).toEqual(['mid', 'end', 'global']);
+          expect(() => lua.execute_script('dofile("/nonexistent.lua")')).toThrow(/cannot open/);
+          expect(() => lua.execute_script('load()')).toThrow(/bad argument #1 to 'load'/);
+          expect(() => lua.execute_script('assert(load(function() return {} end))')).toThrow(/must return a string/);
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      });
+
+      it('leaves a load the host supplied alone', () => {
+        const calls: any[] = [];
+        const lua = make({ ...ALL, allowBytecode: false }, { load: (...args: any[]) => { calls.push(args); return 'mine'; } });
+        expect(lua.execute_script('return load("x")')).toBe('mine');
+        expect(calls).toEqual([['x']]);
+      });
+    });
+
+    describe('coroutine status after a refused resume', () => {
+      const STRICT = { ...ALL, strictConversion: true };
+      const BODY = 'return function(a) local b = coroutine.yield(a) return b end';
+
+      it('is suspended, and the next resume works', async () => {
+        const lua = make(STRICT);
+        const co = lua.create_coroutine(BODY);
+        const refused = lua.resume(co, 7, [1, null, 2]);
+        expect(refused).toMatchObject({ status: 'suspended', values: [] });
+        expect(refused.error).toMatch(/strict conversion/);
+        expect(co.status).toBe('suspended');
+        expect(lua.resume(co, 'A')).toEqual({ status: 'suspended', values: ['A'] });
+        expect(await lua.resume_async(co, [1, null, 2])).toMatchObject({ status: 'suspended', error: expect.any(String) });
+        expect(co.status).toBe('suspended');
+        expect(await lua.resume_async(co, 'B')).toEqual({ status: 'dead', values: ['B'] });
+        expect(lua.resume(co)).toMatchObject({ status: 'dead', error: expect.any(String) });
+      });
+
+      it('is suspended when only the yielded value could not cross', () => {
+        const lua = make(STRICT);
+        const co = lua.create_coroutine('return function() coroutine.yield({ [true] = 1 }) return "end" end');
+        expect(lua.resume(co)).toMatchObject({ status: 'suspended', error: expect.stringMatching(/strict conversion/) });
+        expect(lua.resume(co)).toEqual({ status: 'dead', values: ['end'] });
+      });
+
+      it('is running for one that is running, and dead for one that failed', async () => {
+        let co: any;
+        const inside: any[] = [];
+        const lua = make(ALL, { again: () => { inside.push(lua.resume(co).status, co.status); } });
+        co = lua.create_coroutine('return function() again() error("boom") end');
+        expect(lua.resume(co).status).toBe('dead');
+        expect(inside).toEqual(['running', 'running']);
+        const other = lua.create_coroutine('return function() error("boom") end');
+        expect((await lua.resume_async(other)).status).toBe('dead');
+      });
+    });
+
+    it('set_file_reader takes a Uint8Array as the file\'s bytes', () => {
+      const lua = make({ libraries: 'sandbox' });
+      const source = 'return "caf\\xC3\\xA9", #"\u00e9"';
+      for (const bytes of [new TextEncoder().encode(source), new TextEncoder().encode(source).buffer]) {
+        lua.set_file_reader(() => bytes);
+        expect(lua.execute_script('return dofile("x.lua")')).toEqual(['caf\u00e9', 2]);
+      }
+    });
+
+    it('scripts cannot reach a host object\'s metatable', () => {
+      const lua = make();
+      const host = { n: 1 };
+      lua.set_userdata('opaque', host);
+      lua.set_userdata('proxy', host, { readable: true });
+      lua.register_class('Point', { construct: (x: any) => ({ x }), methods: { getX: (self: any) => self.x } });
+      expect(lua.execute_script('p = Point.new(4) return getmetatable(opaque), getmetatable(proxy), getmetatable(p)'))
+        .toEqual(['userdata', 'userdata', 'Point']);
+      expect(lua.execute_script('return pcall(function() getmetatable(proxy).__gc(proxy) end)')[0]).toBe(false);
+      expect(lua.execute_script('return proxy.n, p:getX()')).toEqual([1, 4]);
+    });
+
+    it('the debug readers refuse a level that is not a whole number', () => {
+      const errors: string[] = [];
+      const depths: number[] = [];
+      const lua = make(ALL, {
+        probe: () => {
+          for (const level of [NaN, 1.7, -1, Infinity, 2 ** 40]) {
+            for (const read of ['get_locals', 'get_upvalues']) {
+              try { lua[read](level); errors.push('accepted'); } catch (e: any) { errors.push(`${e.name}: ${e.message}`); }
+            }
+          }
+          for (const maxLevels of [NaN, 1.7]) {
+            try { lua.get_stack({ maxLevels }); errors.push('accepted'); } catch (e: any) { errors.push(`${e.name}: ${e.message}`); }
+          }
+          depths.push(lua.get_stack().length, lua.get_stack({ maxLevels: Infinity }).length);
+        },
+      });
+      lua.execute_script('probe()');
+      expect(errors).toHaveLength(12);
+      for (const e of errors) expect(e).toMatch(/^RangeError: (level|maxLevels) must be a non-negative integer/);
+      expect(depths[0]).toBeGreaterThan(0);
+      expect(depths[1]).toBe(depths[0]);
+    });
+
+    it('libraries: undefined and null mean the option was not given', () => {
+      for (const libraries of [undefined, null]) {
+        expect(make({ libraries }).execute_script('return print == nil and string == nil')).toBe(true);
+      }
+    });
+  });
+
+  describe('wrong answers found by the second December 2026 pass', () => {
+    const ALL = { libraries: 'all' as const };
+    const make = (options: any = ALL, callbacks: any = {}): any => new lua_native.init(callbacks, options);
+
+    describe('a script cannot outrun its limits by catching the error', () => {
+      const ESCAPES: Record<string, string> = {
+        'pcall in a loop': 'while true do pcall(function() while true do end end) end',
+        'recursion through pcall': 'local function f() while true do pcall(f) end end f()',
+        'a pcall of a library function': 'while true do pcall(string.rep) end',
+        'xpcall with a handler that loops': 'while true do xpcall(function() while true do end end, function() while true do end end) end',
+        'an ordinary error under a handler that loops':
+          'local function f() while true do xpcall(function() error("x") end, function() while true do end end) end end f()',
+        'a close handler that loops':
+          'while true do local t <close> = setmetatable({}, { __close = function() while true do end end }) error() end',
+        'a new coroutine per attempt':
+          'while true do coroutine.resume(coroutine.create(function() while true do end end)) end',
+        'coroutines nested in coroutines': 'local function f() while true do coroutine.resume(coroutine.create(f)) end end f()',
+        'coroutines nested through wrap and pcall':
+          'local function f() while true do pcall(coroutine.wrap, f) pcall(function() coroutine.wrap(f)() end) end end f()',
+        'coroutines too short to reach the hook':
+          'local function f(d) if d < 100 then for i = 1, 50 do coroutine.wrap(f)(d + 1) end end end f(1)',
+        'a looping handler under a deep stack':
+          'local function deep(n) if n == 0 then while true do end end return 1 + deep(n - 1) end ' +
+          'while true do xpcall(deep, function() while true do end end, 15000) end',
+      };
+      for (const [name, script] of Object.entries(ESCAPES)) {
+        it(`maxInstructions: ${name}`, () => {
+          const lua = make({ ...ALL, maxInstructions: 50_000 });
+          expect(() => lua.execute_script(script)).toThrow(/instruction limit exceeded/);
+          expect(lua.execute_script('return 1 + 1')).toBe(2);
+        });
+        it(`timeout: ${name}`, () => {
+          const lua = make({ ...ALL, timeout: 20 });
+          expect(() => lua.execute_script(script)).toThrow(/execution timeout/);
+          expect(lua.execute_script('return 1 + 1')).toBe(2);
+        });
+      }
+
+      it('the error can still be caught once, and answered with', () => {
+        const lua = make({ ...ALL, maxInstructions: 50_000 });
+        const [ok, message, after] = lua.execute_script(
+          'local ok, message = pcall(function() while true do end end) return ok, message, 6 * 7');
+        expect(ok).toBe(false);
+        expect(message).toMatch(/instruction limit exceeded/);
+        expect(after).toBe(42);
+      });
+
+      it('debug.traceback still works as the handler', () => {
+        const lua = make({ ...ALL, maxInstructions: 50_000 });
+        const [ok, message] = lua.execute_script(
+          'return xpcall(function() while true do end end, debug.traceback)');
+        expect(ok).toBe(false);
+        expect(message).toMatch(/instruction limit exceeded\nstack traceback:/);
+      });
+
+      it('through call, a coroutine and an async run', async () => {
+        const lua = make({ ...ALL, maxInstructions: 50_000 });
+        lua.execute_script('function spin() while true do pcall(function() while true do end end) end end');
+        expect(() => lua.call('spin')).toThrow(/instruction limit exceeded/);
+        const result = lua.resume(lua.create_coroutine(lua.get_global('spin')));
+        expect(result.status).toBe('dead');
+        expect(result.error).toMatch(/instruction limit exceeded/);
+        await expect(lua.execute_async('spin()')).rejects.toThrow(/instruction limit exceeded/);
+        await expect(lua.execute_script_async('spin()')).rejects.toThrow(/instruction limit exceeded/);
+        expect(lua.execute_script('return 1 + 1')).toBe(2);
+      });
+
+      it('a coroutine that yields while being stopped is charged normally later', () => {
+        const lua = make({ ...ALL, maxInstructions: 50_000 });
+        lua.execute_script(`co = coroutine.create(function()
+          pcall(function()
+            local t <close> = setmetatable({}, { __close = coroutine.yield })
+            while true do pcall(function() while true do end end) end
+          end)
+          local n = 0
+          for i = 1, 2000 do n = n + i end
+          return n
+        end)`);
+        expect(() => lua.execute_script('coroutine.resume(co) while true do end')).toThrow(/instruction limit exceeded/);
+        expect(lua.execute_script('return coroutine.status(co)')).toBe('suspended');
+        expect(lua.execute_script('return select(2, coroutine.resume(co))')).toBe(2001000);
+      });
+
+      it('a host function that catches the error of Lua it ran', () => {
+        const lua = make({ ...ALL, maxInstructions: 50_000 }, {
+          run: () => { try { lua.execute_script('while true do pcall(function() while true do end end) end'); } catch { /* ignored */ } },
+        });
+        expect(() => lua.execute_script('while true do pcall(run) end')).toThrow(/instruction limit exceeded/);
+      });
+
+      it('abort() reaches past nested coroutines when a limit is set', () => {
+        const lua = make({ ...ALL, timeout: 5000 }, { stop: () => lua.abort('stopped') });
+        const start = Date.now();
+        expect(() => lua.execute_script(`
+          local inner = coroutine.wrap(function() stop() end)
+          coroutine.wrap(function() pcall(inner) while true do pcall(function() while true do end end) end end)()
+        `)).toThrow(/^stopped$/);
+        expect(Date.now() - start).toBeLessThan(2000);
+      });
+    });
+
+    it('compile() reports running out of memory, at every distance from the limit', () => {
+      const source = Array.from({ length: 60 }, (_, i) => `local v${i} = "a string constant number ${i}"`).join('\n');
+      let refused = 0;
+      let compiled = 0;
+      for (let maxMemory = 22_000; maxMemory < 46_000; maxMemory += 100) {
+        const lua = make({ libraries: 'all', maxMemory });
+        try {
+          lua.compile(source);
+          ++compiled;
+        } catch (e: any) {
+          expect(e.message).toMatch(/not enough memory|out of memory/);
+          ++refused;
+        }
+      }
+      expect(refused).toBeGreaterThan(0);
+      expect(compiled).toBeGreaterThan(0);
+    });
+
+    it('a float key with an integer value names the integer property', () => {
+      const lua = make();
+      const list: any = ['a', 'b', 'c'];
+      lua.set_userdata('u', list, { readable: true, writable: true });
+      expect(lua.execute_script('u[2/2] = "B" return u[2], u[4/2], u[-0.0], u[1]')).toEqual(['c', 'c', 'a', 'B']);
+      expect(Object.keys(list)).toEqual(['0', '1', '2']);
+      const other: any = { '1000000000000000': 'big', '0.5': 'half' };
+      lua.set_userdata('o', other, { readable: true });
+      expect(lua.execute_script('return o[1e15], o[0.5], o[1.5]')).toEqual(['big', 'half', null]);
+      lua.register_class('Row', { construct: () => ({ 2: 'two' }), readable: true });
+      expect(lua.execute_script('return Row.new()[4/2]')).toBe('two');
+    });
+
+    it('a table Proxy refuses to be frozen and keeps working', () => {
+      const proxy: any = make().execute_script('return setmetatable({ a = 1 }, {})');
+      for (const close of [Object.freeze, Object.seal, Object.preventExtensions]) {
+        expect(() => close(proxy)).toThrow(/preventExtensions/);
+      }
+      expect(Reflect.preventExtensions(proxy)).toBe(false);
+      expect(Object.keys(proxy)).toEqual(['a']);
+      proxy.b = 2;
+      expect(Object.keys(proxy).sort()).toEqual(['a', 'b']);
+    });
+
+    it('a shared table stores __proto__ and names with a NUL as fields', () => {
+      const backing: any = { a: 1 };
+      const shared: any = lua_native.createSharedTable(backing);
+      const lua = make({ ...ALL, shared: { s: shared } });
+      shared.set('__proto__', { admin: true });
+      shared.set('a\0b', 2);
+      expect(Object.getPrototypeOf(backing)).toBe(Object.prototype);
+      expect(shared.get('admin')).toBeUndefined();
+      expect(shared.get('__proto__')).toEqual({ admin: true });
+      expect(lua.execute_script('return s.a, s["a\\0b"], s.admin, s.__proto__.admin')).toEqual([1, 2, null, true]);
+    });
+
+    it('a method or static named with a NUL is not cut short', () => {
+      const lua = make();
+      lua.set_userdata('u', {}, { readable: true, methods: { m: () => 1, 'm\0x': () => 2 } });
+      expect(lua.execute_script('return u:m(), u["m\\0x"](u), u["m\\0y"]')).toEqual([1, 2, null]);
+      lua.register_class('P', {
+        construct: () => ({}),
+        methods: { m: () => 1, 'm\0x': () => 2 },
+        statics: { s: 1, 's\0x': 2 },
+      });
+      expect(lua.execute_script('local p = P.new() return p:m(), p["m\\0x"](p), P.s, P["s\\0x"]')).toEqual([1, 2, 1, 2]);
+    });
+
+    it('a module or class name with a NUL is refused', () => {
+      const lua = make();
+      lua.register_module('real', { v: 1 });
+      expect(() => lua.register_module('real\0x', { v: 2 })).toThrow(/module name cannot contain a NUL/);
+      expect(lua.execute_script('return require("real").v')).toBe(1);
+      lua.register_class('Point', { construct: () => ({}), methods: { m: () => 'point' } });
+      expect(() => lua.register_class('Point\0x', { construct: () => ({}) })).toThrow(/class name cannot contain a NUL/);
+      expect(lua.execute_script('return Point.new():m()')).toBe('point');
+    });
+
+    it('a file reader may serve a shebang line or a byte order mark', () => {
+      const lua = make();
+      const files: Record<string, string | Uint8Array> = {
+        shebang: '#!/usr/bin/lua\nreturn 3',
+        bom: '\uFEFFreturn 4',
+        both: '\uFEFF#!/usr/bin/lua\nreturn 5',
+        bytes: new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode('return 6')]),
+        only: '#!/usr/bin/lua',
+        broken: '#!/usr/bin/lua\nlocal x = = 1',
+        binary: '#!/usr/bin/lua\n\x1bLua',
+      };
+      lua.set_file_reader((path: string) => files[path] ?? null);
+      expect(['shebang', 'bom', 'both', 'bytes'].map((f) => lua.execute_script(`return dofile("${f}")`))).toEqual([3, 4, 5, 6]);
+      expect(lua.execute_script('return type(loadfile("only"))')).toBe('function');
+      expect(lua.execute_script('return select(2, loadfile("broken"))')).toMatch(/^broken:2:/);
+      expect(lua.execute_script('return select(2, loadfile("binary"))')).toMatch(/attempt to load a binary chunk/);
+    });
+
+    it('a DataView is bytes at every door that takes them', () => {
+      const lua = make();
+      const view = new DataView(new Uint8Array([1, 65, 0, 66, 9]).buffer, 1, 3);
+      lua.set_global('d', view);
+      expect(lua.execute_script('return d == "A\\0B"')).toBe(true);
+      lua.set_global('e', new DataView(new ArrayBuffer(4), 4));
+      expect(lua.execute_script('return e')).toBe('');
+      lua.set_read_handler(() => view);
+      expect(lua.execute_script('return io.read() == "A\\0B"')).toBe(true);
+      const code: Uint8Array = lua.compile('return 7');
+      expect(lua.load_bytecode(new DataView(code.buffer, code.byteOffset, code.byteLength))).toBe(7);
+    });
+
+    it('a write the host object refuses raises an error', () => {
+      const lua = make();
+      const frozen = Object.freeze({ a: 1 });
+      const partly: any = Object.defineProperties({ free: 1 }, {
+        fixed: { value: 1, enumerable: true },
+        computed: { get: () => 5, enumerable: true },
+      });
+      lua.set_userdata('frozen', frozen, { readable: true, writable: true });
+      lua.set_userdata('partly', partly, { readable: true, writable: true });
+      for (const [write, name] of [['frozen.a = 2', 'a'], ['frozen.b = 2', 'b'], ['frozen.__proto__ = {}', '__proto__'],
+        ['partly.fixed = 2', 'fixed'], ['partly.computed = 2', 'computed']]) {
+        expect(() => lua.execute_script(write), write).toThrow(new RegExp(`Error writing property '${name}': the object refused it`));
+      }
+      lua.execute_script('partly.free = 2');
+      expect([partly.free, partly.fixed, partly.computed, frozen.a]).toEqual([2, 1, 5, 1]);
+    });
+  });
+
+  // The three causes behind most of the above, a few cases of each. The searches
+  // that look everywhere are tools/reentry-matrix, tools/oom-sweep and
+  // tools/conversion-limits.
+  describe('root causes found by the December 2026 audit', () => {
+    const make = (options: any = {}): any => new lua_native.init({}, { libraries: 'all', ...options });
+    const TAIL = Array.from({ length: 300 }, (_, i) => (i % 2 ? () => i : { i }));
+
+    describe("the host's own JavaScript cannot retire the state an operation is using", () => {
+      // Runs `act` from a getter inside the operation and keeps what it said.
+      const DOORS: Record<string, (lua: any, act: () => void) => unknown> = {
+        "execute_script_in's options": (lua, act) =>
+          lua.execute_script_in(lua.create_table(), 'return 5', { get chunkName() { act(); return 'c'; } }),
+        "create_coroutine's marker": (lua, act) => {
+          const fn = lua.execute_script('return function() return 5 end');
+          let first = true;
+          const proxy = new Proxy(fn, { get: (t, key) => { if (first) { first = false; act(); } return t[key]; } });
+          return lua.resume(lua.create_coroutine(proxy)).values[0];
+        },
+        'an iterator over a coroutine': (lua, act) => {
+          const co = lua.create_coroutine('return function() coroutine.yield(5) end');
+          const it = co[Symbol.iterator]();
+          const marker = co._coroutine;
+          Object.defineProperty(co, '_coroutine', { get: () => { act(); return marker; } });
+          return it.next().value;
+        },
+        'the value of an awaited promise': (lua, act) => {
+          lua.set_global('wait', async () => [{ get a() { act(); return 1; } }, ...TAIL]);
+          return lua.execute_async('return #wait() - 296');
+        },
+        'a result on its way out of execute_async': (lua, act) => {
+          lua.register_from_lua_converter((v: any) => { if (v?.mark) act(); return false; }, (v: any) => v);
+          return lua.execute_async('local t = { { mark = true } } for i = 2, 300 do t[i] = function() end end return t').then((t: any) => t.length - 295);
+        },
+      };
+      for (const [name, door] of Object.entries(DOORS)) {
+        for (const action of ['reset', 'dispose', 'execute_script_async'] as const) {
+          it(`${name}, against ${action}()`, async () => {
+            const lua = make();
+            let refusal = '';
+            const answer = await door(lua, () => {
+              try { lua[action]('return 1'); } catch (error: any) { refusal = error.message; }
+            });
+            expect(refusal).toMatch(/cannot be called from inside another lua-native call|is busy with an async operation/);
+            expect(answer).toBe(5);
+            expect(lua.execute_script('return 6 * 7')).toBe(42);
+          });
+        }
+      }
+
+      it('a getter that cancels the run it is part of, and then throws', async () => {
+        for (const next of [() => {}, (lua: any) => lua.reset(), (lua: any) => lua.dispose()]) {
+          const lua = make();
+          lua.set_global('wait', async () => ({
+            get a() { lua.cancel(); try { next(lua); } catch { /* refused */ } throw new Error('from the getter'); },
+          }));
+          await expect(lua.execute_async('return wait()')).rejects.toThrow(/execution cancelled/);
+          expect(lua.execute_script('return 6 * 7')).toBe(42);
+        }
+      });
+
+      it('a run started from inside the start of another is the one that runs', async () => {
+        for (const door of ['execute_script_async', 'execute_async'] as const) {
+          const lua = make();
+          let inner: Promise<unknown> | undefined;
+          const outer = lua[door]('return "outer"', {
+            get chunkName() { inner ??= lua.execute_async('return "inner"'); return 'c'; },
+          });
+          const settled = await Promise.allSettled([outer, inner]);
+          // The inner run had finished before the outer one looked, or it had not.
+          expect(settled[1]).toEqual({ status: 'fulfilled', value: 'inner' });
+          expect(['fulfilled', 'rejected']).toContain(settled[0].status);
+          expect(lua.execute_script('return 6 * 7')).toBe(42);
+        }
+      });
+
+      it('an array that is a Proxy, whatever its traps do', () => {
+        const lua = make();
+        const { proxy, revoke } = Proxy.revocable([1, 2], {});
+        revoke();
+        const hostile = new Proxy([1, 2], { get() { throw new Error('from the trap'); } });
+        for (const value of [proxy, hostile]) {
+          const reason = value === proxy ? /proxy that has been revoked/ : /from the trap/;
+          expect(() => lua.set_global('v', value)).toThrow(reason);
+          expect(() => lua.set_global('v', { nested: [value] })).toThrow(reason);
+          expect(lua.execute_script('return 6 * 7')).toBe(42);
+        }
+      });
+    });
+
+    describe('a script cannot end the process by leaving no room', () => {
+      it('an error that is a table, raised in a coroutine with the memory gone', () => {
+        // At 8-byte steps, since it takes the one size where all but the last
+        // allocation fit. tools/oom-sweep is this for every door.
+        for (let k = 0; k < 200; k += 8) {
+          const lua = make({ maxMemory: 300_000 });
+          const body = lua.execute_script(`
+            local rep, gc, pcall, floor, kept, e, size = string.rep, collectgarbage, pcall, math.floor, {}, {}, 0
+            for i = 1, 5000 do kept[i] = false end
+            local n = 0
+            local function grab() while true do n = n + 1 kept[n] = rep('x', size) .. n end end
+            return function(used)
+              local room = 300000 - (used - gc('count') * 1024)
+              gc() gc()
+              for _, s in ipairs({ 4000, 1000, 300 }) do size = s pcall(grab) end
+              gc() gc()
+              while true do
+                local spare = floor(room - gc('count') * 1024 - ${k}) - 40
+                if spare < 41 then break end
+                n = n + 1 kept[n] = rep('f', spare < 450 and spare or spare < 500 and 250 or 450)
+              end
+              error(e)
+            end`);
+          const step = lua.resume(lua.create_coroutine(body), lua.get_memory_usage());
+          expect(step.status).toBe('dead');
+          expect(step.error).toMatch(/^table: 0x|not enough memory|error object is a table value/);
+        }
+      });
+
+      it('more values than the stack has slots for', () => {
+        const lua = make();
+        lua.set_read_handler(() => '5');
+        const read = (n: number) => lua.execute_script(
+          `local t = {} for i = 1, ${n} do t[i] = 'n' end return select('#', io.read(table.unpack(t)))`);
+        expect(read(300)).toBe(300);
+        expect(read(100_000)).toBe(100_000);
+        expect(() => read(990_000)).toThrow(/stack overflow|too many/);
+        expect(lua.execute_script('return 6 * 7')).toBe(42);
+      });
+    });
+
+    describe('a value cannot cost more on its way out than the limits allow', () => {
+      const DOUBLING = 'local t = { 1 } for i = 1, 40 do t = { t, t } end';
+      const LIMITS: [string, any, RegExp][] = [
+        ['maxInstructions', { maxInstructions: 10_000 }, /instruction limit exceeded/],
+        ['maxMemory', { maxMemory: 400_000 }, /not enough memory/],
+        ['timeout', { timeout: 50 }, /execution timeout/],
+      ];
+      for (const [name, options, message] of LIMITS) {
+        for (const tableAs of ['object', 'map']) {
+          it(`${name}, with tables as ${tableAs}s`, async () => {
+            const lua = make({ ...options, tableAs });
+            lua.set_global('host', () => 1);
+            expect(() => lua.execute_script(`${DOUBLING} return t`)).toThrow(message);
+            expect(() => lua.execute_script(`${DOUBLING} return host(t)`)).toThrow(message);
+            await expect(lua.execute_async(`${DOUBLING} return t`)).rejects.toThrow(message);
+            await expect(lua.execute_script_async(`${DOUBLING} return t`)).rejects.toThrow(message);
+            // A yielded value that will not convert is a step's `error`, and in map
+            // mode, where the binding does the converting, a throw. That is older
+            // than the limits: a table nested too deep does the same.
+            const co = lua.create_coroutine(`return function() ${DOUBLING} coroutine.yield(t) end`);
+            expect(() => { throw new Error(lua.resume(co).error); }).toThrow(message);
+            lua.execute_script(`${DOUBLING} v = t`);
+            expect(() => lua.get_global('v')).toThrow(message);
+            expect(() => lua.get_global_ref('_G').get('v')).toThrow(message);
+            expect(lua.execute_script('return 6 * 7')).toBe(42);
+          });
+        }
+      }
+
+      it('catching the refusal does not buy another copy', () => {
+        const lua = make({ maxInstructions: 10_000 });
+        lua.set_global('host', () => 1);
+        expect(() => lua.execute_script(`${DOUBLING} while true do pcall(host, t) end`)).toThrow(/instruction limit exceeded/);
+        expect(lua.execute_script('return 6 * 7')).toBe(42);
+      });
+
+      it('one long string in many places is counted once for each', () => {
+        const lua = make({ maxMemory: 2_000_000 });
+        const shared = "local s = string.rep('x', 100000) local t = {} for i = 1, 1000 do";
+        expect(() => lua.execute_script(`${shared} t[i] = s end return t`)).toThrow(/not enough memory/);
+        expect(() => lua.execute_script(`${shared} t[i] = { [s] = 1 } end return t`)).toThrow(/not enough memory/);
+        expect(lua.execute_script("return string.rep('x', 100000)")).toHaveLength(100_000);
+      });
+
+      it('a value that shares nothing goes through, however tight the limit', () => {
+        const build = 'local t = {} for i = 1, 5000 do t[i] = { i } end';
+        // Close to the least that the script itself can run under.
+        for (const options of [{ maxInstructions: 60_000 }, { maxMemory: 800_000 }, { timeout: 5_000 }]) {
+          expect(make(options).execute_script(`${build} return t`)).toHaveLength(5000);
+        }
+        // As much as the limit lets the script hold.
+        const lua = make({ maxInstructions: 1_000 });
+        expect(lua.execute_script("return { string.byte(string.rep('a', 500), 1, -1) }")).toHaveLength(500);
+        expect(make().execute_script(`${build} return { t, t }`)).toHaveLength(2);
+      });
+
+      it('nothing is refused where no limit is set', () => {
+        const lua = make();
+        const value = lua.execute_script('local t = { 1 } for i = 1, 14 do t = { t, t } end return t');
+        expect(value).toHaveLength(2);
+      });
+    });
+  });
+
+  /** The bugs left open by the audit of December 2026, each with what it did. */
+  describe('open bugs closed after the December 2026 audit', () => {
+    const make = (options: object = {}, callbacks: object = {}): any =>
+      new lua_native.init(callbacks as any, { ...ALL_LIBS, ...options });
+    const tick = (ms = 5) => new Promise((resolve) => { setTimeout(resolve, ms); });
+    const realm = (source: string) => vm.runInNewContext(source);
+    const caught = (run: () => unknown): any => {
+      try { run(); } catch (error) { return error; }
+      throw new Error('nothing was thrown');
+    };
+
+    describe('the sandbox and its limits', () => {
+      it('a limit between 0 and 1 is the strictest limit, not none', () => {
+        // It truncated to 0, and 0 is "no limit".
+        const lua = make({ maxInstructions: 0.5, timeout: 0.25 });
+        expect(lua.info().maxInstructions).toBe(1);
+        expect(lua.info().timeout).toBe(1);
+        expect(make({ maxInstructions: 1000.7 }).info().maxInstructions).toBe(1000);
+        expect(make({ maxInstructions: 0 }).info().maxInstructions).toBe(0);
+      });
+
+      it("io.tmpfile is refused under filesystem: 'deny'", () => {
+        const [file, why] = make({ filesystem: 'deny' }).execute_script('return io.tmpfile()');
+        expect(file).toBeNull();
+        expect(why).toMatch(/io\.tmpfile is unavailable/);
+      });
+
+      it("loadfile through a file reader honours its 'mode' and 'env'", () => {
+        const lua = make();
+        lua.set_file_reader(() => 'leak = 1 return x');
+        expect(lua.execute_script(
+          'x = "global" local f = loadfile("a", "t", { x = "env" }) return f(), leak')).toEqual(['env', null]);
+        const [fn, why] = lua.execute_script('return loadfile("a", "b")');
+        expect(fn).toBeNull();
+        expect(why).toMatch(/attempt to load a text chunk/);
+        // An explicit nil is an environment too: none.
+        lua.set_file_reader(() => 'return x');
+        expect(() => lua.execute_script('return loadfile("a", "t", nil)()')).toThrow(/attempt to index a nil value/);
+      });
+
+      it('a chunk run by dofile through a file reader can yield', () => {
+        const lua = make();
+        lua.set_file_reader(() => 'local r = coroutine.yield(7) return 8, r');
+        expect(lua.execute_script(`
+          local co = coroutine.create(function() return dofile("a") end)
+          local _, first = coroutine.resume(co)
+          local _, second, third = coroutine.resume(co, 9)
+          return first, second, third`)).toEqual([7, 8, 9]);
+      });
+
+      it('io.read stops at the first format it cannot satisfy', () => {
+        const lua = make();
+        const lines = ['abc', 'second'];
+        let reads = 0;
+        lua.set_read_handler(() => lines[reads++]);
+        expect(lua.execute_script('return select("#", io.read("n", "l"))')).toBe(1);
+        expect(reads).toBe(1);
+      });
+
+      it.each([
+        ['io.read', (lua: any) => lua.set_read_handler(async () => 'x'), 'return io.read("l")'],
+        ['dofile', (lua: any) => lua.set_file_reader(async () => 'return 1'), 'return dofile("a")'],
+      ])('%s says so when its handler answers with a Promise', (name, install, script) => {
+        // The text "[object Promise]" was what the script got.
+        const lua = make();
+        install(lua);
+        expect(() => lua.execute_script(script)).toThrow(new RegExp(`${name} cannot wait for one`));
+      });
+
+      it('a callback that replaces a denied function is kept', () => {
+        // The denial used to overwrite it at construction, and not at reset().
+        const lua = make({ filesystem: 'deny' }, { dofile: (file: string) => `virtual ${file}` });
+        expect(lua.execute_script('return dofile("x")')).toBe('virtual x');
+        lua.reset();
+        expect(lua.execute_script('return dofile("x")')).toBe('virtual x');
+      });
+    });
+
+    describe('coroutines and async runs', () => {
+      it('close() has nothing to report of a coroutine that failed', async () => {
+        const lua = make();
+        const sync = lua.create_coroutine('return function() error("boom") end');
+        expect(lua.resume(sync).error).toMatch(/boom/);
+        expect(lua.close(sync)).toBeUndefined();
+        const driven = lua.create_coroutine('return function() error("boom") end');
+        expect((await lua.resume_async(driven)).error).toMatch(/boom/);
+        expect(lua.close(driven)).toBeUndefined();
+      });
+
+      it.each(['execute_script', 'execute_async'])(
+        '%s closes the variables of a script that fails, and hands them the error', async (door) => {
+          const seen: string[] = [];
+          const lua = make({}, { seen: (text: string) => { seen.push(text); } });
+          const run = (raise: string) => Promise.resolve().then(() => lua[door](`
+            local x <close> = setmetatable({}, { __close = function(_, e) seen(tostring(e)) ${raise} end })
+            error("first", 0)`));
+          await expect(run('')).rejects.toThrow(/first/);
+          // With the traceback, which is what a message handler does to an error
+          // before anything is closed, here as in the stock interpreter.
+          expect(seen).toHaveLength(1);
+          expect(seen[0]).toMatch(/^first\nstack traceback:/);
+          // This one took the process with it.
+          await expect(run('error("from the closer", 0)')).rejects.toThrow(/from the closer/);
+          expect(lua.execute_script('return 6 * 7')).toBe(42);
+        });
+
+      it('a Promise refused inside a C call does not become the next await', async () => {
+        const lua = make({}, { wait: () => Promise.resolve('late') });
+        const co = lua.create_coroutine(`return function()
+          pcall(string.gsub, "x", "x", function() wait() end)
+          coroutine.yield("plain")
+          return "done"
+        end`);
+        expect(await lua.resume_async(co)).toEqual({ status: 'suspended', values: ['plain'] });
+      });
+
+      it('resume() after a cancelled await returns what it was given', async () => {
+        const lua = make({}, { wait: () => new Promise(() => {}) });
+        const answers: unknown[] = [];
+        for (const args of [[], ['hello']]) {
+          const co = lua.create_coroutine('return function() return "got", (wait()) end');
+          const run = lua.resume_async(co);
+          lua.cancel();
+          await expect(run).rejects.toThrow(/cancelled/);
+          answers.push(lua.resume(co, ...args).values);
+        }
+        expect(answers).toEqual([['got', null], ['got', 'hello']]);
+      });
+
+      it('a coroutine that finished under a cancelled run says it is dead', async () => {
+        const lua = make({}, { stop: () => { lua.cancel(); } });
+        const co = lua.create_coroutine('return function() stop() return 5 end');
+        await expect(lua.resume_async(co)).rejects.toThrow(/cancelled/);
+        expect(co.status).toBe('dead');
+      });
+
+      it('a host function may return a Lua table inside an async run', async () => {
+        const lua = make({}, { same: (value: unknown) => value });
+        expect(await lua.execute_async('return same(setmetatable({ a = 1 }, {})).a')).toBe(1);
+      });
+
+      it("a table with a function named 'then' is refused, not waited on for ever", async () => {
+        const lua = make();
+        const script = 'return { ["then"] = function() end }';
+        await expect(lua.execute_async(script)).rejects.toThrow(/field 'then'/);
+        await expect(lua.execute_script_async(script)).rejects.toThrow(/field 'then'/);
+        expect(await lua.execute_async('return { ["then"] = 5 }')).toEqual({ then: 5 });
+        expect(await lua.execute_async('return { { ["then"] = function() end } }')).toHaveLength(1);
+      });
+
+      it('an async run started by a callback does not lose the error of the call it is in', () => {
+        class Custom extends Error { code = 7; }
+        const lua = make({}, {
+          thrower: () => { throw new Custom('mine'); },
+          start: () => { lua.execute_async('return 1').catch(() => {}); },
+        });
+        const error = caught(() => lua.execute_script('local ok, e = pcall(thrower) start() error(e)'));
+        expect(error).toBeInstanceOf(Custom);
+        expect(error.code).toBe(7);
+      });
+
+      it('a finalizer of a retired state cannot take over the await of a run on the new one', async () => {
+        let answer: (value: string) => void = () => {};
+        let finalized = 0;
+        const lua = make({}, {
+          fetch: () => new Promise((resolve) => { answer = resolve; }),
+          stale: () => { finalized++; return Promise.resolve('STALE'); },
+        });
+        // The old state goes when its last handle does, which is up to V8.
+        const hold = () => {
+          lua.execute_script('x = setmetatable({}, { __gc = function() stale() end }) function f() end');
+          return lua.get_global('f');
+        };
+        let last: unknown = hold();
+        lua.reset();
+        const run = lua.execute_async('return fetch(), (fetch())');
+        expect(typeof last).toBe('function');
+        last = null;
+        for (let i = 0; i < 50 && finalized === 0; i++) {
+          global.gc!();
+          await tick(2);
+        }
+        expect(finalized, 'the retired state was never closed').toBe(1);
+        answer('ABC');
+        await tick();
+        answer('DEF');
+        expect(await run).toEqual(['ABC', 'DEF']);
+      });
+    });
+
+    describe('lifetime', () => {
+      it('a cursor whose context was collected rejects, rather than reading what is gone', async () => {
+        const cursor = (() => {
+          const lua = make({}, { wait: () => tick(20) });
+          return lua.create_coroutine('return function() coroutine.yield(wait()) end')[Symbol.asyncIterator]();
+        })();
+        await tick();
+        for (let i = 0; i < 5; i++) { global.gc!(); await tick(1); }
+        await expect(cursor.next()).rejects.toThrow(/./);
+      });
+
+      // Out of process: what these used to do is end it.
+      it.each([
+        ['in a host callback', "lua.execute_script('while true do cb() end')"],
+        ['with a worker run under way', "lua.execute_script_async('for i = 1, 3e8 do end')"],
+        ['between two runs', "setInterval(() => lua.execute_script('return cb()'), 5)"],
+      ])('a worker thread can be terminated %s', { timeout: 30_000 }, async (_name, work) => {
+        const target = JSON.stringify(new URL('../../tools/target.mjs', import.meta.url).href);
+        const worker = `
+          Promise.all([import(${target}), import('node:worker_threads')]).then(([{ default: m }, { parentPort }]) => {
+            const lua = new m.init({ cb: () => 1 }, { libraries: 'all' });
+            parentPort.postMessage('go');
+            ${work};
+          });`;
+        const program = `
+          import { Worker } from 'node:worker_threads';
+          const worker = new Worker(${JSON.stringify(worker)}, { eval: true });
+          worker.on('error', (error) => { console.log('worker error', error.message); });
+          await new Promise((resolve) => { worker.once('message', resolve); });
+          await new Promise((resolve) => { setTimeout(resolve, 30); });
+          await worker.terminate();
+          console.log('alive');`;
+        const { status, signal, stdout, stderr } = await new Promise<any>((resolve) => {
+          const child = spawn(process.execPath, ['--input-type=module', '-e', program], { env: childEnv() });
+          const out = { stdout: '', stderr: '' };
+          child.stdout.on('data', (text) => { out.stdout += text; });
+          child.stderr.on('data', (text) => { out.stderr += text; });
+          child.on('close', (code, why) => { resolve({ status: code, signal: why, ...out }); });
+        });
+        expect({ status, signal, stdout: stdout.trim() }, stderr).toEqual({ status: 0, signal: null, stdout: 'alive' });
+      });
+    });
+
+    describe('classes, callbacks and reset', () => {
+      it('a class forty deep still finds its first ancestor', () => {
+        // Methods and accessors were both lost at the 32nd.
+        const lua = make();
+        lua.register_class('C0', {
+          construct: () => ({ v: 1 }), readable: true,
+          methods: { hi: () => 'hi' }, properties: { p: { get: () => 42 } },
+        });
+        for (let i = 1; i <= 40; i++) {
+          lua.register_class(`C${i}`, { construct: () => ({ v: 1 }), readable: true, extends: `C${i - 1}` });
+        }
+        expect(lua.execute_script('local o = C40.new() return o:hi(), o.p')).toEqual(['hi', 42]);
+      });
+
+      it('setting a global function again leaves the old one as it was', () => {
+        const lua = make();
+        lua.set_global('f', () => 1);
+        lua.execute_script('old = f');
+        lua.set_global('f', () => 2);
+        expect(lua.execute_script('return old(), f(), old == f')).toEqual([1, 2, false]);
+        // A wrapper called itself until the stack ran out.
+        const wrapped = make({}, { log: (text: string) => text });
+        const before = wrapped.get_global('log');
+        wrapped.set_global('log', (text: string) => `wrapped:${before(text)}`);
+        expect(wrapped.execute_script('return log("x")')).toBe('wrapped:x');
+      });
+
+      it('and is let go of when Lua lets go of it', () => {
+        const lua = make();
+        lua.set_global('f', () => 0);
+        const before = lua.info().bindingRefs.callbacks;
+        for (let i = 0; i < 100; i++) lua.set_global('f', () => i);
+        lua.gc('collect');
+        expect(lua.info().bindingRefs.callbacks).toBe(before);
+        expect(lua.execute_script('return f()')).toBe(99);
+      });
+
+      it('a message still names a function by its global', () => {
+        const lua = make();
+        lua.set_global('f', () => 0);
+        lua.set_global('f', () => Promise.resolve(1));
+        expect(() => lua.execute_script('f()')).toThrow(/'f' returned a Promise/);
+      });
+
+      it('an instance that Lua has collected goes back as an instance', () => {
+        const lua = make();
+        class Point { constructor(public x: number) {} }
+        lua.register_class('Point', {
+          construct: (x: number) => new Point(x), readable: true, methods: { twice: (p: Point) => p.x * 2 },
+        });
+        const point = lua.execute_script('return Point.new(4)');
+        lua.gc('collect');
+        lua.gc('collect');
+        lua.set_global('p', point);
+        expect(lua.execute_script('return type(p), p.x, p:twice()')).toEqual(['userdata', 4, 8]);
+        // Something that only inherits the marks is not one.
+        lua.set_global('p', null);
+        lua.gc('collect');
+        lua.gc('collect');
+        lua.set_global('q', Object.create(point));
+        expect(lua.execute_script('return type(q)')).toBe('table');
+      });
+
+      it('a failed register_class leaves nothing for the next one of that name', () => {
+        const lua = make();
+        lua.register_class('Base', { construct: () => ({}), methods: { hello: () => 'from base' } });
+        lua.execute_script('setmetatable(_G, { __newindex = function() error("no") end })');
+        expect(() => lua.register_class('P', {
+          construct: () => ({}), extends: 'Base', metamethods: { __tostring: () => 'old' },
+        })).toThrow(/no/);
+        lua.execute_script('setmetatable(_G, nil)');
+        lua.register_class('P', { construct: () => ({}) });
+        expect(lua.execute_script('return tostring(P.new()) == "old", (pcall(function() return P.new():hello() end))'))
+          .toEqual([false, false]);
+      });
+
+      it.each([
+        ['set_global', (lua: any) => lua.set_global('n.x', () => 1)],
+        ['register_class', (lua: any) => lua.register_class('Q', {
+          construct: () => ({}), statics: { a: { f() {} }, b: Symbol('no') },
+        })],
+        ['a table handle', (lua: any) => lua.get_global_ref('locked').set('x', () => 1)],
+        ['a table proxy', (lua: any) => { lua.get_global('locked').x = () => 1; }],
+      ])('%s drops the callbacks of a write that fails', (_name, write) => {
+        const lua = make();
+        lua.execute_script('n = 5 locked = setmetatable({}, { __newindex = function() error("no") end })');
+        const before = lua.info().bindingRefs.callbacks;
+        for (let i = 0; i < 20; i++) expect(() => write(lua)).toThrow(/./);
+        lua.gc('collect');
+        expect(lua.info().bindingRefs.callbacks).toBe(before);
+      });
+
+      it('reset() finishes what it can, and reports what failed', () => {
+        const printed: string[] = [];
+        let fail = false;
+        const lua = make({}, { get x() { if (fail) throw new Error('getter'); return 1; } });
+        lua.set_print_handler((text: string) => { printed.push(text); });
+        lua.set_file_reader(() => 'return "read"');
+        fail = true;
+        expect(() => lua.reset()).toThrow(/getter/);
+        // The print went to the real stdout.
+        lua.execute_script('print("hi")');
+        expect(printed.join('')).toBe('hi\n');
+        expect(lua.execute_script('return dofile("a")')).toBe('read');
+      });
+
+      it('reset() keeps the mode and parameters given to gc()', () => {
+        const lua = make();
+        lua.gc('generational');
+        lua.gc('param', 'pause', 300);
+        const set = lua.gc('param', 'pause');
+        lua.reset();
+        expect(lua.gc('param', 'pause')).toBe(set);
+        expect(lua.gc('incremental')).toBe('generational');
+      });
+
+      it("a finalizer that reset() sets off gets its own state's table, in map mode too", () => {
+        const seen: any[] = [];
+        const lua = make({ tableAs: 'map' }, { give: (value: unknown) => { seen.push(value); } });
+        lua.execute_script('x = setmetatable({}, { __gc = function() give({ old = "retired" }) end })');
+        lua.reset();
+        expect(seen).toHaveLength(1);
+        expect([...seen[0]]).toEqual([['old', 'retired']]);
+      });
+    });
+
+    describe('conversion', () => {
+      it('strict conversion refuses Map entries that would be lost', () => {
+        const clash = new Map<any, any>([[1, 'a'], ['1', 'b']]);
+        const strict = make({ strictConversion: true });
+        expect(() => strict.set_global('m', clash)).toThrow(/two Map keys both become the string "1"/);
+        const asMap = make({ strictConversion: true, tableAs: 'map' });
+        asMap.set_global('m', clash);
+        expect(asMap.execute_script('return m[1], m["1"]')).toEqual(['a', 'b']);
+        expect(() => asMap.set_global('m', new Map([['a', null]]))).toThrow(/null\/undefined at Map key "a"/);
+        make().set_global('m', clash);
+      });
+
+      it('a shared table reports a write that its object refused', () => {
+        const shared = lua_native.createSharedTable(Object.freeze({ a: 1 }) as any);
+        expect(() => shared.set('a', 2)).toThrow(TypeError);
+        expect(() => shared.set('b', 2)).toThrow(/refused property 'b'/);
+        expect(shared.get('a')).toBe(1);
+      });
+
+      it('create_table takes a Map or a Set, and refuses what is no table', () => {
+        for (const tableAs of ['object', 'map']) {
+          const lua = make({ tableAs });
+          const map = lua.create_table(new Map([['a', 1]]));
+          expect(map.get('a')).toBe(1);
+          expect(lua.create_table(new Set([5, 6])).length()).toBe(2);
+          expect(lua.create_table(new Proxy([1, 2, 3], {})).length()).toBe(3);
+          expect(lua.create_table(null).length()).toBe(0);
+          for (const value of [new Date(), /x/, () => 1, new Uint8Array(2), new ArrayBuffer(2), Promise.resolve()]) {
+            expect(() => lua.create_table(value)).toThrow(/must be an object, array, Map or Set/);
+          }
+        }
+      });
+
+      it.each([
+        ['new Map([["a", 1]])', 'return type(v), v.a', ['table', 1]],
+        ['new Set([5, 6])', 'return type(v), #v', ['table', 2]],
+        ['/x+/g', 'return type(v), v', ['string', 'x+']],
+        ['[1, 2, 3]', 'return type(v), #v', ['table', 3]],
+        ['new Date(5)', 'return type(v), v', ['number', 5]],
+        ['new Uint8Array([65, 66])', 'return type(v), v', ['string', 'AB']],
+      ])('%s from another realm converts as one from this realm', (source, script, expected) => {
+        const lua = make();
+        lua.set_global('v', realm(source));
+        expect(lua.execute_script(script)).toEqual(expected);
+      });
+
+      it('a Proxy around an array is an array', () => {
+        const lua = make();
+        lua.set_global('v', new Proxy([10, 20], {}));
+        expect(lua.execute_script('return #v, v[1], v[2]')).toEqual([2, 10, 20]);
+      });
+
+      it('an object that only claims to be something is an object', () => {
+        const lua = make();
+        lua.set_global('v', { __proto__: null, [Symbol.toStringTag]: 'Map', a: 1 });
+        expect(lua.execute_script('return v.a')).toBe(1);
+        // A trap that expects only strings is not asked to survive a symbol.
+        const picky = new Proxy({ a: 1 } as any, { get: (target, key) => target[(key as string).slice(0)] });
+        lua.set_global('v', picky);
+        expect(lua.execute_script('return v.a')).toBe(1);
+      });
+
+      it('every binary view crosses, and a detached one is refused', () => {
+        const lua = make();
+        const Half = (globalThis as any).Float16Array;
+        if (Half) {
+          lua.set_global('v', new Half([1, 2]));
+          expect(lua.execute_script('return #v')).toBe(4);
+        }
+        lua.set_global('v', new Uint8Array(0));
+        expect(lua.execute_script('return #v')).toBe(0);
+        const bytes = new Uint8Array(4);
+        structuredClone(bytes.buffer, { transfer: [bytes.buffer] });
+        expect(() => lua.set_global('v', bytes)).toThrow(/detached ArrayBuffer/);
+        expect(() => lua.set_global('v', bytes.buffer)).toThrow(/detached ArrayBuffer/);
+      });
+    });
+
+    describe('errors', () => {
+      it.each([
+        ['get_global', (lua: any) => lua.get_global('missing')],
+        ['call', (lua: any) => lua.call('missing')],
+        ['a table proxy', (lua: any) => lua.get_global('trap').q],
+        ['a table handle', (lua: any) => lua.get_global_ref('trap').get('q')],
+        ['execute_script', (lua: any) => lua.execute_script('return trap.q')],
+        ['set_global', (lua: any) => lua.set_global('fresh', 1)],
+      ])('%s throws the error a callback threw', (_name, run) => {
+        class Custom extends Error { code = 7; }
+        const thrown = new Custom('mine');
+        const lua = make({}, { fail: () => { throw thrown; } });
+        lua.execute_script(`trap = setmetatable({}, { __index = function() fail() end })
+          setmetatable(_G, { __index = function() fail() end, __newindex = function() fail() end })`);
+        expect(caught(() => run(lua))).toBe(thrown);
+      });
+
+      it.each([
+        ['set_global', (lua: any, v: unknown) => lua.set_global('x', v)],
+        ['create_table', (lua: any, v: unknown) => lua.create_table(v)],
+        ['call', (lua: any, v: unknown) => lua.call('f', v)],
+        ['a Lua function', (lua: any, v: unknown) => lua.get_global('f')(v)],
+        ['register_module', (lua: any, v: any) => lua.register_module('m', v)],
+      ])('%s keeps the text of a getter that throws a string', (_name, run) => {
+        const lua = make();
+        lua.execute_script('function f() end');
+        expect(() => run(lua, { get a() { throw 'boom'; } })).toThrow(/boom/);
+      });
+
+      it('a getter that throws an Error is not copied', () => {
+        const thrown = new RangeError('own');
+        expect(caught(() => make().set_global('x', { get a() { throw thrown; } }))).toBe(thrown);
+      });
+
+      it('compile_file names the chunk as it is told to', () => {
+        const file = path.join(os.tmpdir(), `lua-native-chunk-${process.pid}.lua`);
+        fs.writeFileSync(file, 'error("x")');
+        try {
+          const lua = make();
+          expect(() => lua.load_bytecode(lua.compile_file(file, { chunkName: '=mine' }))).toThrow(/^mine:1: x/);
+          expect(() => lua.compile_file(file, { chunkName: 5 })).toThrow(/chunkName must be a string/);
+        } finally {
+          fs.rmSync(file);
+        }
+      });
+
+      // Natively a string this long was "Unknown failure" or "Invalid argument",
+      // and as a table key it ended the process.
+      it('a string too long for JavaScript is refused by its length, at every door', async () => {
+        const lua = make();
+        const refused = /a string of 536870912 bytes is too long for JavaScript/;
+        lua.execute_script('s = ("x"):rep(2^29) t = { v = s } collectgarbage()');
+        expect(() => lua.execute_script('return s')).toThrow(refused);
+        expect(() => lua.execute_script('return { s }')).toThrow(refused);
+        expect(() => lua.get_global('s')).toThrow(refused);
+        const handle = lua.get_global_ref('t');
+        expect(() => handle.get('v')).toThrow(refused);
+        await expect(lua.execute_async('return s')).rejects.toThrow(refused);
+        await expect(lua.execute_script_async('return s')).rejects.toThrow(refused);
+        lua.execute_script('t = nil k = { [s] = 1 }');
+        expect(() => lua.execute_script('return k')).toThrow(refused);
+        expect(() => lua.get_global_ref('k').keys()).toThrow(refused);
+        const coroutine = lua.create_coroutine('return function() coroutine.yield(s) end');
+        expect(() => lua.resume(coroutine)).toThrow(refused);
+        expect(lua.execute_script('return 6 * 7')).toBe(42);
+      }, 120_000);
+
+      // The async doors were the ones it broke: execute_async() left the context
+      // busy for good, and execute_script_async() never settled its promise. A
+      // WASM module can run out of memory before the length matters.
+      it('an error whose message is too long for JavaScript still arrives', async () => {
+        const reported = /the error message is lost: a string of \d+ bytes is too long|not enough memory/;
+        const raise = 'error(("x"):rep(2^29), 0)';
+        const lua = make();
+        expect(() => lua.execute_script(raise)).toThrow(reported);
+        await expect(lua.execute_async(raise)).rejects.toThrow(reported);
+        expect(lua.is_busy()).toBe(false);
+        await expect(lua.execute_script_async(raise)).rejects.toThrow(reported);
+        expect(lua.is_busy()).toBe(false);
+        const failed = lua.resume(lua.create_coroutine(`return function() ${raise} end`));
+        expect(failed.status).toBe('dead');
+        expect(failed.error).toMatch(reported);
+        expect(lua.execute_script('return 6 * 7')).toBe(42);
+      }, 120_000);
+
+      it("gc('param') refuses NaN", () => {
+        const lua = make();
+        const before = lua.gc('param', 'pause');
+        expect(() => lua.gc('param', 'pause', NaN)).toThrow(/between 0 and/);
+        expect(lua.gc('param', 'pause')).toBe(before);
+      });
     });
   });
 });

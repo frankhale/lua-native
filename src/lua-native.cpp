@@ -14,6 +14,41 @@
 
 namespace {
 
+std::string TooLongMessage(const size_t bytes) {
+  return "a string of " + std::to_string(bytes) + " bytes is too long for JavaScript";
+}
+
+// Text that came from Lua, as a JavaScript string. Length is the one thing that
+// can stop it (V8 takes 2^29 - 24 bytes), and N-API says only "Unknown failure",
+// or "Invalid argument" from 2 GB.
+Napi::String NewText(const Napi::Env env, const std::string& text) {
+  napi_value value = nullptr;
+  if (napi_create_string_utf8(env, text.data(), text.size(), &value) != napi_ok) {
+    throw Napi::Error::New(env, TooLongMessage(text.size()));
+  }
+  return {env, value};
+}
+
+// NewText for an error's message. An error has to arrive whatever its message
+// is, so this one is replaced and never throws.
+Napi::String ErrorText(const Napi::Env env, const std::string& message) {
+  try {
+    return NewText(env, message);
+  } catch (const Napi::Error&) {
+    return Napi::String::New(env, "the error message is lost: " + TooLongMessage(message.size()));
+  }
+}
+
+// `Napi::Error::New` for a message that Lua may have written. That one throws
+// for a message it cannot make, from code that is reporting an error already.
+Napi::Error NewError(const Napi::Env env, const std::string& message) {
+  napi_value error = nullptr;
+  if (napi_create_error(env, nullptr, ErrorText(env, message), &error) != napi_ok) {
+    throw Napi::Error::New(env);
+  }
+  return {env, error};
+}
+
 // Defines a non-enumerable, non-configurable marker property on an object.
 // `configurable: false` blocks `delete obj[key]`, which for a lifetime-owner
 // property (an External whose finalizer frees a *Data still referenced by a
@@ -32,7 +67,7 @@ void DefineHiddenProp(const Napi::Env env, Napi::Object obj,
   (void)desc.Set("enumerable", Napi::Boolean::New(env, false));
   (void)desc.Set("configurable", Napi::Boolean::New(env, false));
   (void)desc.Set("writable", Napi::Boolean::New(env, writable));
-  define_property.Call({obj, Napi::String::New(env, key), desc});
+  define_property.Call({obj, NewText(env, key), desc});
 }
 
 // --- Marker-External minting and reading (CR-15 F6) --------------------------
@@ -102,6 +137,10 @@ std::string JsThrowMessage(const Napi::Error& e) {
   }
 }
 
+// What kind of container a JS object is, when it is one that converts by its
+// contents rather than by its properties.
+enum class BuiltinKind { None, Array, Map, Set, RegExp };
+
 bool IsInstanceOfGlobal(const Napi::Value& value, const char* ctor_name) {
   const Napi::Env env = value.Env();
   const Napi::Value ctor = env.Global().Get(ctor_name);
@@ -111,23 +150,93 @@ bool IsInstanceOfGlobal(const Napi::Value& value, const char* ctor_name) {
   return result;
 }
 
-// Copies the raw bytes of a Buffer/TypedArray/ArrayBuffer into a std::string
+// True if `method`, one that only works on its own kind of object, works on
+// `value`.
+bool Accepts(const Napi::FunctionReference& method, const Napi::Value& value) {
+  try {
+    (void)method.Value().Call(value, {});
+    return true;
+  } catch (const Napi::Error&) {
+    return false;
+  }
+}
+
+// Asks what an object *is*, not which constructor made it: an object from
+// another realm (a `vm` context, an iframe) is an instance of nothing here, and
+// a Proxy around an array is no array to N-API, though Array.isArray says so.
+// Those used to cross as empty tables.
+//
+// An object whose prototype is this realm's Object.prototype is none of them,
+// and that is nearly every object, so the rest is only reached by a few.
+BuiltinKind BuiltinKindOf(const Napi::Value& value) {
+  if (value.IsArray()) return BuiltinKind::Array;
+  const Napi::Env env = value.Env();
+  const auto* data = env.GetInstanceData<AddonData>();
+  napi_value prototype = nullptr;
+  if (napi_get_prototype(env, value, &prototype) != napi_ok) throw Napi::Error::New(env);
+  if (Napi::Value(env, prototype).StrictEquals(data->object_prototype.Value())) {
+    return BuiltinKind::None;
+  }
+  if (IsInstanceOfGlobal(value, "Map")) return BuiltinKind::Map;
+  if (IsInstanceOfGlobal(value, "Set")) return BuiltinKind::Set;
+  if (IsInstanceOfGlobal(value, "RegExp")) return BuiltinKind::RegExp;
+  // The tag narrows it down and the method decides: any object may claim a tag.
+  // One that will not say (a Proxy whose trap expects only strings) is itself.
+  std::string tag;
+  try {
+    tag = data->object_to_string.Value().Call(value, {}).ToString().Utf8Value();
+  } catch (const Napi::Error&) {
+    return BuiltinKind::None;
+  }
+  if (tag == "[object Array]") return BuiltinKind::Array;
+  if (tag == "[object Map]" && Accepts(data->map_size, value)) return BuiltinKind::Map;
+  if (tag == "[object Set]" && Accepts(data->set_size, value)) return BuiltinKind::Set;
+  if (tag == "[object RegExp]" && Accepts(data->regexp_source, value)) {
+    return BuiltinKind::RegExp;
+  }
+  return BuiltinKind::None;
+}
+
+// The length of an array, or of a Proxy around one, which N-API will not measure.
+uint32_t ArrayLength(const Napi::Value& array) {
+  if (array.IsArray()) return array.As<Napi::Array>().Length();
+  return array.As<Napi::Object>().Get("length").ToNumber().Uint32Value();
+}
+
+// Binary data, whose memory is gone once it has been transferred away. Reading
+// it used to give an empty string, which is what an empty buffer gives.
+void RejectIfDetached(const Napi::Value& value) {
+  const Napi::Value buffer =
+      value.IsArrayBuffer() ? value : value.As<Napi::Object>().Get("buffer");
+  if (buffer.IsArrayBuffer() && buffer.As<Napi::ArrayBuffer>().IsDetached()) {
+    throw std::runtime_error("cannot read binary data from a detached ArrayBuffer");
+  }
+}
+
+// Copies the raw bytes of a Buffer/TypedArray/DataView/ArrayBuffer into a std::string
 // (binary-safe). Guards zero-length views to avoid constructing from nullptr.
 std::string BinaryBytesToString(const Napi::Value& value) {
+  const char* bytes = nullptr;
+  size_t len = 0;
+  // `IsBuffer()` is true of every view, a DataView included, and this reads any
+  // of them. node-addon-api's own accessors go by element type, and gave a
+  // Float16Array, which they do not know, a length of 0.
   if (value.IsBuffer()) {
-    const auto buf = value.As<Napi::Buffer<char>>();
-    return buf.Length() ? std::string(buf.Data(), buf.Length()) : std::string();
+    void* data = nullptr;
+    if (napi_get_buffer_info(value.Env(), value, &data, &len) != napi_ok) {
+      throw Napi::Error::New(value.Env());
+    }
+    bytes = static_cast<const char*>(data);
+  } else {
+    auto ab = value.As<Napi::ArrayBuffer>();
+    len = ab.ByteLength();
+    bytes = static_cast<const char*>(ab.Data());
   }
-  if (value.IsTypedArray()) {
-    const auto ta = value.As<Napi::TypedArray>();
-    auto ab = ta.ArrayBuffer();
-    const size_t len = ta.ByteLength();
-    const auto* const base = static_cast<const char*>(ab.Data());
-    return len ? std::string(base + ta.ByteOffset(), len) : std::string();
+  if (len == 0) {
+    RejectIfDetached(value);
+    return {};
   }
-  auto ab = value.As<Napi::ArrayBuffer>();
-  const size_t len = ab.ByteLength();
-  return len ? std::string(static_cast<const char*>(ab.Data()), len) : std::string();
+  return {bytes, len};
 }
 
 // Converts common JS built-in reference types to LuaValue. Returns nullopt if
@@ -135,7 +244,7 @@ std::string BinaryBytesToString(const Napi::Value& value) {
 // (Map values, Set elements) through the caller's conversion path so that
 // markers/converters continue to apply.
 std::optional<lua_core::LuaValue> ConvertBuiltinType(
-    const Napi::Value& value, int depth,
+    const Napi::Value& value, const BuiltinKind kind, const int depth, const bool strict,
     const std::function<lua_core::LuaValue(const Napi::Value&, int)>& recurse) {
   const Napi::Env env = value.Env();
 
@@ -151,7 +260,7 @@ std::optional<lua_core::LuaValue> ConvertBuiltinType(
   }
 
   // Map -> Lua table. Keys are stringified, matching plain-object behavior.
-  if (IsInstanceOfGlobal(value, "Map")) {
+  if (kind == BuiltinKind::Map) {
     const auto array_from =
       env.Global().Get("Array").As<Napi::Object>().Get("from").As<Napi::Function>();
     const auto entries = array_from.Call({value}).As<Napi::Array>();
@@ -159,6 +268,12 @@ std::optional<lua_core::LuaValue> ConvertBuiltinType(
     for (uint32_t i = 0; i < entries.Length(); ++i) {
       const auto pair = entries.Get(i).As<Napi::Array>();
       std::string k = pair.Get(static_cast<uint32_t>(0)).ToString().Utf8Value();
+      if (strict && tbl.count(k) != 0) {
+        throw std::runtime_error(
+          "strict conversion: two Map keys both become the string \"" + k +
+          "\", so one of their values would be lost. Use tableAs: 'map', which "
+          "keeps the types of keys, or keys that differ as strings.");
+      }
       tbl.emplace(std::move(k), std::make_shared<lua_core::LuaValue>(
         recurse(pair.Get(static_cast<uint32_t>(1)), depth + 1)));
     }
@@ -166,7 +281,7 @@ std::optional<lua_core::LuaValue> ConvertBuiltinType(
   }
 
   // Set -> Lua array
-  if (IsInstanceOfGlobal(value, "Set")) {
+  if (kind == BuiltinKind::Set) {
     const auto array_from =
       env.Global().Get("Array").As<Napi::Object>().Get("from").As<Napi::Function>();
     const auto vals = array_from.Call({value}).As<Napi::Array>();
@@ -179,7 +294,7 @@ std::optional<lua_core::LuaValue> ConvertBuiltinType(
   }
 
   // RegExp -> its source pattern string (flags are dropped)
-  if (IsInstanceOfGlobal(value, "RegExp")) {
+  if (kind == BuiltinKind::RegExp) {
     return lua_core::LuaValue::from(
       value.As<Napi::Object>().Get("source").ToString().Utf8Value());
   }
@@ -193,7 +308,8 @@ std::optional<lua_core::LuaValue> ConvertBuiltinType(
 // through: on arm64 `maxMemory: NaN` became 0, which means *unlimited* — a
 // limit silently switched off. NaN and negatives are refused (nullopt);
 // +Infinity and anything past SIZE_MAX saturate, which is what they meant.
-// A fractional value truncates, as it always has.
+// A fractional value truncates, except below 1: `timeout: 0.5` asked for the
+// strictest limit there is, and 0 is none at all.
 std::optional<size_t> SizeLimitFromNumber(const double num) {
   if (!(num >= 0)) return std::nullopt;  // negative, or NaN
   // SIZE_MAX is not representable as a double; the cast rounds up to 2^N,
@@ -201,6 +317,7 @@ std::optional<size_t> SizeLimitFromNumber(const double num) {
   constexpr auto kLimitExclusive =
       static_cast<double>(std::numeric_limits<size_t>::max());
   if (num >= kLimitExclusive) return std::numeric_limits<size_t>::max();
+  if (num > 0 && num < 1) return 1;
   return static_cast<size_t>(num);
 }
 
@@ -213,6 +330,56 @@ const char* CoroutineStatusName(const lua_core::CoroutineStatus status) {
     case lua_core::CoroutineStatus::Dead:      return "dead";
   }
   return "dead";
+}
+
+// `object[key]` for a key that came from a Lua or JS string, and may therefore
+// hold a NUL: the std::string overloads of Get and Set name a property through a
+// C string, which stops there.
+Napi::Value GetField(const Napi::Object& object, const std::string& key) {
+  return object.Get(NewText(object.Env(), key));
+}
+
+// Defines `key` as an ordinary own property, whatever it is called. False if the
+// object refused it.
+bool DefineField(const Napi::Object& object, const std::string& key, const Napi::Value& value) {
+  const Napi::Env env = object.Env();
+  napi_property_descriptor field{};
+  field.name = NewText(env, key);
+  field.value = value;
+  field.attributes = static_cast<napi_property_attributes>(
+      napi_writable | napi_enumerable | napi_configurable);
+  const napi_status status = napi_define_properties(env, object, 1, &field);
+  if (status == napi_ok) return true;
+  if (env.IsExceptionPending()) throw Napi::Error::New(env);  // a Proxy's trap
+  return false;
+}
+
+// Stores a field that Lua named. Three names need care: one with a NUL (see
+// GetField); one too long to be a JavaScript string, which makes V8 end the
+// process when it is set by name; and `__proto__`, which an ordinary assignment
+// turns into a change of prototype — a script could give the object it returned
+// any inherited property it liked. Defined instead, it is an own property like
+// the rest.
+void SetField(const Napi::Object& object, const std::string& key, const Napi::Value& value) {
+  constexpr size_t kLongName = size_t{1} << 20;  // far below the limit, far above a name
+  if (key == "__proto__") {
+    (void)DefineField(object, key, value);
+  } else if (key.size() > kLongName || key.find('\0') != std::string::npos) {
+    (void)object.Set(NewText(object.Env(), key), value);
+  } else {
+    (void)object.Set(key, value);  // the common case, and the fast one
+  }
+}
+
+// SetField on an object the caller owns, which may refuse: it is frozen, the
+// property is read-only, or has a getter and no setter. N-API's own set does
+// not report that, so the write goes through `Reflect.set`, which does.
+bool TrySetField(const Napi::Object& object, const std::string& key, const Napi::Value& value) {
+  if (key == "__proto__") return DefineField(object, key, value);
+  const Napi::Env env = object.Env();
+  const auto* data = env.GetInstanceData<AddonData>();
+  return data->reflect_set.Value()
+      .Call({object, NewText(env, key), value}).ToBoolean().Value();
 }
 
 // --- Proxy trap functions for LuaTableRef ---
@@ -243,7 +410,6 @@ bool RejectIfWorkerBusy(const Napi::Env env, const LuaTableRefData* data) {
 Napi::Value TableRefGetTrap(const Napi::CallbackInfo& info) {
   const Napi::Env env = info.Env();
   const auto* data = static_cast<LuaTableRefData*>(info.Data());
-  if (RejectIfWorkerBusy(env, data)) return env.Undefined();
 
   const auto target = info[0].As<Napi::Object>();
   const auto prop = info[1];
@@ -253,6 +419,9 @@ Napi::Value TableRefGetTrap(const Napi::CallbackInfo& info) {
 
   const std::string key = prop.As<Napi::String>().Utf8Value();
 
+  // Neither of these two reads Lua, so neither waits for it to be free: an
+  // async run asks both of the table a host function hands back to it.
+  //
   // Round-trip marker
   if (key == "_tableRef") {
     return target.Get("_tableRef");
@@ -260,6 +429,8 @@ Napi::Value TableRefGetTrap(const Napi::CallbackInfo& info) {
 
   // "then" suppression - prevents Proxy from being treated as a thenable
   if (key == "then") return env.Undefined();
+
+  if (RejectIfWorkerBusy(env, data)) return env.Undefined();
 
   // A Proxy released via lua.release() must fail clearly instead of indexing
   // registry slot LUA_NOREF (nil), matching the table-handle methods.
@@ -277,8 +448,8 @@ Napi::Value TableRefGetTrap(const Napi::CallbackInfo& info) {
     const LuaContext::CallScope scope(data->context);
     const auto result = data->runtime->GetTableField(data->table_ref.ref, key);
     return data->context->CoreToNapi(*result);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return env.Undefined();
   }
 }
@@ -305,11 +476,12 @@ Napi::Value TableRefSetTrap(const Napi::CallbackInfo& info) {
     // See TableRefGetTrap: clear the registry at the outermost access so a
     // staged entry from a raising __newindex host callback can't accumulate (L7).
     const LuaContext::CallScope scope(data->context);
+    const LuaContext::JsCallbackCollectorScope collector(data->context);
     const auto core_value = std::make_shared<lua_core::LuaValue>(
       data->context->NapiToCoreInstance(value));
     data->runtime->SetTableField(data->table_ref.ref, key, core_value);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
   }
   return Napi::Boolean::New(env, true);
 }
@@ -339,8 +511,8 @@ Napi::Value TableRefHasTrap(const Napi::CallbackInfo& info) {
     const LuaContext::CallScope scope(data->context);
     const bool has = data->runtime->HasTableField(data->table_ref.ref, key);
     return Napi::Boolean::New(env, has);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return Napi::Boolean::New(env, false);
   }
 }
@@ -359,13 +531,19 @@ Napi::Value TableRefOwnKeysTrap(const Napi::CallbackInfo& info) {
   try {
     const LuaContext::CallScope scope(data->context);
     auto keys = data->runtime->GetTableKeys(data->table_ref.ref);
-    Napi::Array arr = Napi::Array::New(env, keys.size());
-    for (size_t i = 0; i < keys.size(); i++) {
-      (void)arr.Set(static_cast<uint32_t>(i), Napi::String::New(env, keys[i]));
+    // Distinct Lua keys can share a property name — 1 and "1", or two that are
+    // not valid UTF-8 — and an ownKeys answer that repeats one is a TypeError.
+    // So compare the names as JavaScript will see them.
+    const Napi::Array arr = Napi::Array::New(env);
+    std::unordered_set<std::string> seen;
+    uint32_t count = 0;
+    for (const auto& key : keys) {
+      const Napi::String name = NewText(env, key);
+      if (seen.insert(name.Utf8Value()).second) (void)arr.Set(count++, name);
     }
     return arr;
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return Napi::Array::New(env, 0);
   }
 }
@@ -397,10 +575,98 @@ Napi::Value TableRefGetOwnPropertyDescriptorTrap(const Napi::CallbackInfo& info)
       (void)desc.Set("value", data->context->CoreToNapi(*value));
       return desc;
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
   }
   return env.Undefined();
+}
+
+// A Lua table cannot be frozen, so `Object.freeze`, `seal` and
+// `preventExtensions` are refused. Without the trap they closed the Proxy's own
+// target, and from then on every key listing broke the rule that a closed
+// target's keys are all there are.
+Napi::Value TableRefPreventExtensionsTrap(const Napi::CallbackInfo& info) {
+  return Napi::Boolean::New(info.Env(), false);
+}
+
+// `delete proxy.key` is Lua's own way of removing a field, `t[key] = nil`, so a
+// `__newindex` sees it. Without the trap the deletion went to the Proxy's empty
+// target, which answered true and removed nothing.
+Napi::Value TableRefDeletePropertyTrap(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  const auto* data = static_cast<LuaTableRefData*>(info.Data());
+  if (RejectIfWorkerBusy(env, data)) return env.Undefined();
+
+  if (!info[1].IsString()) return Napi::Boolean::New(env, true);
+  const std::string key = info[1].As<Napi::String>().Utf8Value();
+
+  // The marker is the target's own, not a field of the table.
+  if (key == "_tableRef") {
+    return Napi::Boolean::New(env, info[0].As<Napi::Object>().Delete("_tableRef"));
+  }
+
+  // See TableRefGetTrap: a released Proxy fails clearly.
+  if (data->table_ref.ref == LUA_NOREF) {
+    Napi::Error::New(env, "table handle has been released").ThrowAsJavaScriptException();
+    return Napi::Boolean::New(env, false);
+  }
+
+  try {
+    const LuaContext::CallScope scope(data->context);
+    data->runtime->SetTableField(data->table_ref.ref, key,
+      std::make_shared<lua_core::LuaValue>(lua_core::LuaValue::nil()));
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
+  }
+  return Napi::Boolean::New(env, true);
+}
+
+// True when a property descriptor asks for something a Lua field cannot be: an
+// accessor, or read-only, hidden or permanent. The engine builds the object a
+// trap is handed, so reading it runs no user code.
+bool IsUnsupportedDescriptor(const Napi::Object& descriptor) {
+  if (descriptor.Has("get") || descriptor.Has("set")) return true;
+  for (const char* attribute : {"writable", "enumerable", "configurable"}) {
+    if (descriptor.Has(attribute) && !descriptor.Get(attribute).ToBoolean().Value()) return true;
+  }
+  return false;
+}
+
+// `Object.defineProperty(proxy, key, { value })` stores the field, as assigning
+// it would. Answering false is how a trap refuses: `Object.defineProperty`
+// throws a TypeError and `Reflect.defineProperty` returns false. Without the
+// trap the property landed on the Proxy's target, where no read could see it.
+Napi::Value TableRefDefinePropertyTrap(const Napi::CallbackInfo& info) {
+  const Napi::Env env = info.Env();
+  const auto* data = static_cast<LuaTableRefData*>(info.Data());
+  if (RejectIfWorkerBusy(env, data)) return env.Undefined();
+  // Open from here: the descriptor is a plain object made for this call, but a
+  // read it does not answer itself falls through to Object.prototype.
+  const LuaContext::CallScope scope(data->context);
+
+  const auto descriptor = info[2].As<Napi::Object>();
+  if (!info[1].IsString() || IsUnsupportedDescriptor(descriptor)) {
+    return Napi::Boolean::New(env, false);
+  }
+  const std::string key = info[1].As<Napi::String>().Utf8Value();
+  if (key == "_tableRef") return Napi::Boolean::New(env, false);
+
+  // See TableRefGetTrap: a released Proxy fails clearly.
+  if (data->table_ref.ref == LUA_NOREF) {
+    Napi::Error::New(env, "table handle has been released").ThrowAsJavaScriptException();
+    return Napi::Boolean::New(env, false);
+  }
+
+  if (!descriptor.Has("value")) return Napi::Boolean::New(env, true);  // nothing to store
+  try {
+    const LuaContext::JsCallbackCollectorScope collector(data->context);
+    data->runtime->SetTableField(data->table_ref.ref, key,
+      std::make_shared<lua_core::LuaValue>(
+        data->context->NapiToCoreInstance(descriptor.Get("value"))));
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
+  }
+  return Napi::Boolean::New(env, true);
 }
 
 // --- Table handle method functions ---
@@ -466,8 +732,8 @@ Napi::Value TableHandleGet(const Napi::CallbackInfo& info) {
     const LuaContext::CallScope scope(data->context);
     const auto result = data->runtime->GetTableFieldKeyed(data->table_ref.ref, key);
     return data->context->CoreToNapi(*result);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return env.Undefined();
   }
 }
@@ -501,13 +767,13 @@ Napi::Value TableHandleGetRef(const Napi::CallbackInfo& info) {
     // get() (CR-8 F5).
     const LuaContext::CallScope scope(data->context);
     result = data->runtime->GetTableFieldRef(data->table_ref.ref, key);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return env.Undefined();
   }
 
   if (const auto* error = std::get_if<std::string>(&result)) {
-    Napi::Error::New(env, *error).ThrowAsJavaScriptException();
+    NewError(env, *error).ThrowAsJavaScriptException();
     return env.Undefined();
   }
   return data->context->CreateTableHandle(env, std::get<int>(result));
@@ -536,11 +802,12 @@ Napi::Value TableHandleSet(const Napi::CallbackInfo& info) {
     // See TableHandleGet: CallScope so a raising __newindex host callback's
     // staged entry can't accumulate (CR-8 F5).
     const LuaContext::CallScope scope(data->context);
+    const LuaContext::JsCallbackCollectorScope collector(data->context);
     const auto value = std::make_shared<lua_core::LuaValue>(
       data->context->NapiToCoreInstance(info[1]));
     data->runtime->SetTableFieldKeyed(data->table_ref.ref, key, value);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
   }
   return env.Undefined();
 }
@@ -569,8 +836,8 @@ Napi::Value TableHandleHas(const Napi::CallbackInfo& info) {
     const LuaContext::CallScope scope(data->context);
     const bool exists = data->runtime->HasTableFieldKeyed(data->table_ref.ref, key);
     return Napi::Boolean::New(env, exists);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return Napi::Boolean::New(env, false);
   }
 }
@@ -590,8 +857,8 @@ Napi::Value TableHandleLength(const Napi::CallbackInfo& info) {
     const LuaContext::CallScope scope(data->context);
     const int64_t len = data->runtime->GetTableLength(data->table_ref.ref);
     return Napi::Number::New(env, static_cast<double>(len));
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return env.Undefined();
   }
 }
@@ -619,6 +886,7 @@ Napi::Value TableHandlePairs(const Napi::CallbackInfo& info) {
     // clears a staged js_error_registry_ entry at the outermost access, which
     // is the half of DEFERRED L7 that named the Proxy traps and missed this.
     const LuaContext::CallScope scope(data->context);
+    const LuaContext::MapConversionScope conversion(data->context);
     auto pairs = data->runtime->TablePairs(data->table_ref.ref);
     Napi::Array result = Napi::Array::New(env, pairs.size());
     for (size_t i = 0; i < pairs.size(); ++i) {
@@ -630,8 +898,8 @@ Napi::Value TableHandlePairs(const Napi::CallbackInfo& info) {
       (void)result.Set(static_cast<uint32_t>(i), entry);
     }
     return result;
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return env.Undefined();
   }
 }
@@ -660,8 +928,8 @@ Napi::Value TableHandleKeys(const Napi::CallbackInfo& info) {
       (void)result.Set(static_cast<uint32_t>(i), data->context->CoreToNapi(*keys[i]));
     }
     return result;
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return env.Undefined();
   }
 }
@@ -763,6 +1031,13 @@ Napi::Value TableIteratorNext(const Napi::CallbackInfo& info) {
       .ThrowAsJavaScriptException();
     return env.Undefined();
   }
+  // The raw read below is on a state a worker thread may own right now. The
+  // cursor does not advance, so it works again once the context is free.
+  if (state->data && state->data->context->IsBusy()) {
+    Napi::Error::New(env, "Lua context is busy with an async operation")
+      .ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
   // Released mid-loop. Ending the iteration is the honest answer: the entries
   // this cursor was walking are no longer reachable, and inventing values for
   // them would be answering with another state's data.
@@ -795,8 +1070,8 @@ Napi::Value TableIteratorNext(const Napi::CallbackInfo& info) {
       (void)out.Set("done", Napi::Boolean::New(env, false));
       return out;
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    state->data->context->ThrowCaught();
     return env.Undefined();
   }
 
@@ -835,8 +1110,8 @@ Napi::Value TableHandleSymbolIterator(const Napi::CallbackInfo& info) {
   try {
     const LuaContext::CallScope scope(data->context);
     state->keys = data->runtime->TableKeys(data->table_ref.ref);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return env.Undefined();
   }
 
@@ -871,6 +1146,7 @@ Napi::Value TableHandleIPairs(const Napi::CallbackInfo& info) {
     // (CR-8 F5). pairs() has one too: it fires no metamethod, but it converts
     // results through user JS like this one does (CR-13 F1).
     const LuaContext::CallScope scope(data->context);
+    const LuaContext::MapConversionScope conversion(data->context);
     auto ipairs = data->runtime->TableIPairs(data->table_ref.ref);
     Napi::Array result = Napi::Array::New(env, ipairs.size());
     for (size_t i = 0; i < ipairs.size(); ++i) {
@@ -882,8 +1158,8 @@ Napi::Value TableHandleIPairs(const Napi::CallbackInfo& info) {
       (void)result.Set(static_cast<uint32_t>(i), entry);
     }
     return result;
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return env.Undefined();
   }
 }
@@ -953,8 +1229,8 @@ Napi::Value LuaFunctionCallbackStatic(const Napi::CallbackInfo& info) {
       args.push_back(std::make_shared<lua_core::LuaValue>(
         data->context->NapiToCoreInstance(info[i])));
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    data->context->ThrowCaught();
     return env.Undefined();
   }
 
@@ -1028,7 +1304,7 @@ void SharedTable::PushValue(const Napi::Object& context, const std::string& name
   // registered type converters, nested-callback handling, the busy guard, and
   // the protected write that turns an OOM into a JS error.
   (void)setter.As<Napi::Function>().Call(context,
-    {Napi::String::New(env, name), value});
+    {NewText(env, name), value});
 }
 
 void SharedTable::PushTo(const Napi::Object& context, const std::string& name) const {
@@ -1104,7 +1380,7 @@ void SharedTable::Propagate(const Napi::Env env) {
   }
 
   if (failed > 0) {
-    throw Napi::Error::New(env,
+    throw NewError(env,
       "shared table update failed for " + std::to_string(failed) + " of " +
       std::to_string(targets.size()) + " contexts (" + failures +
       "). The JS-side value was updated; call sync() to retry.");
@@ -1136,7 +1412,14 @@ Napi::Value SharedTable::Set(const Napi::CallbackInfo& info) {
       .ThrowAsJavaScriptException();
     return env.Undefined();
   }
-  (void)value_.Value().Set(info[0].As<Napi::String>(), info[1]);
+  const std::string key = info[0].As<Napi::String>().Utf8Value();
+  if (!TrySetField(value_.Value(), key, info[1])) {
+    Napi::TypeError::New(env,
+      "set(): the shared object refused property '" + key +
+      "' (it is frozen, or the property is read-only)")
+      .ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
   Propagate(env);  // a failed push throws after every other context is updated
   return env.Undefined();
 }
@@ -1291,24 +1574,34 @@ bool ReadLimitOption(const Napi::Env env, const Napi::Object& options, const cha
   return true;
 }
 
-// `strictConversion`: refuse the silent conversion losses instead of
-// performing them (LIMITATIONS §5). A wrong *type* here is rejected rather
-// than ignored, unlike `binaryStrings` — the option exists to catch mistakes,
-// so `strictConversion: 'yes'` quietly meaning "off" would be the exact
-// failure it is meant to prevent.
-bool ReadStrictConversionOption(const Napi::Env env, const Napi::Object& options,
-                                bool& strict_conversion) {
-  if (!options.Has("strictConversion")) return true;
-  const Napi::Value strict_val = options.Get("strictConversion");
-  if (strict_val.IsBoolean()) {
-    strict_conversion = strict_val.As<Napi::Boolean>().Value();
+// A true/false option, left alone when absent, undefined or null. A wrong *type*
+// is rejected rather than ignored (unlike `binaryStrings`): `strictConversion`
+// exists to catch mistakes and `allowBytecode` to remove a capability, so
+// either one quietly keeping its default would be the exact failure it is meant
+// to prevent.
+bool ReadBooleanOption(const Napi::Env env, const Napi::Object& options, const char* key,
+                       std::optional<bool>& value) {
+  if (!options.Has(key)) return true;
+  const Napi::Value raw = options.Get(key);
+  if (raw.IsBoolean()) {
+    value = raw.As<Napi::Boolean>().Value();
     return true;
   }
-  if (!strict_val.IsUndefined() && !strict_val.IsNull()) {
-    Napi::TypeError::New(env, "strictConversion must be a boolean")
+  if (!raw.IsUndefined() && !raw.IsNull()) {
+    Napi::TypeError::New(env, std::string(key) + " must be a boolean")
       .ThrowAsJavaScriptException();
     return false;
   }
+  return true;
+}
+
+// `strictConversion`: refuse the silent conversion losses instead of
+// performing them (LIMITATIONS §5).
+bool ReadStrictConversionOption(const Napi::Env env, const Napi::Object& options,
+                                bool& strict_conversion) {
+  std::optional<bool> wanted;
+  if (!ReadBooleanOption(env, options, "strictConversion", wanted)) return false;
+  strict_conversion = wanted.value_or(false);
   return true;
 }
 
@@ -1338,6 +1631,7 @@ bool ReadLibrariesOption(const Napi::Env env, const Napi::Object& options,
                          ContextInitOptions& init) {
   if (!options.Has("libraries")) return true;
   const auto libs_val = options.Get("libraries");
+  if (libs_val.IsUndefined() || libs_val.IsNull()) return true;  // as if absent
   if (libs_val.IsArray()) {
     const auto arr = libs_val.As<Napi::Array>();
     init.libraries.reserve(arr.Length());
@@ -1402,10 +1696,11 @@ bool LuaContext::CreateRuntime(ContextInitOptions& init) {
       // No options that matter -> bare state.
       runtime_ = std::make_shared<lua_core::LuaRuntime>();
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return false;
   }
+  strict_conversion_ = init.strict_conversion;
   return true;
 }
 
@@ -1464,8 +1759,8 @@ bool LuaContext::ApplyTableAsOption(const Napi::Object& options) {
 }
 
 // The options that act on a state that already exists, apart from `print`
-// (which the constructor applies itself, last). Applied after callbacks and
-// after libraries are loaded. SetAllowBytecode and SetFilesystemAccess run
+// (which the constructor applies itself, last). Applied after libraries are
+// loaded and before callbacks. SetAllowBytecode and SetFilesystemAccess run
 // protected _G writes that throw on OOM under maxMemory; surface that as a JS
 // error instead of letting a std::runtime_error unwind out of the constructor
 // and terminate the process (the H1 class, CR-6 F1). A hostile _G metatable
@@ -1477,12 +1772,9 @@ bool LuaContext::ApplyStateOptions(const Napi::Object& options, const bool sandb
     // otherwise reach the bytecode loader and undo the point of the preset.
     // An explicit `allowBytecode: true` still wins, so the default is a
     // default and not a lock.
-    const bool bytecode_explicit =
-      options.Has("allowBytecode") && options.Get("allowBytecode").IsBoolean();
-    const bool bytecode_wanted =
-      bytecode_explicit ? options.Get("allowBytecode").As<Napi::Boolean>().Value()
-                        : !sandbox_preset;
-    if (!bytecode_wanted) {
+    std::optional<bool> allow_bytecode;
+    if (!ReadBooleanOption(env_, options, "allowBytecode", allow_bytecode)) return false;
+    if (!allow_bytecode.value_or(!sandbox_preset)) {
       allow_bytecode_ = false;
       runtime_->SetAllowBytecode(false);  // E3
     }
@@ -1492,8 +1784,8 @@ bool LuaContext::ApplyStateOptions(const Napi::Object& options, const bool sandb
       binary_strings_ = true;
     }
     if (!ApplyTableAsOption(options)) return false;
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return false;
   }
   return true;
@@ -1528,7 +1820,7 @@ void LuaContext::SubscribeSharedTables(const Napi::Object& self, const Napi::Obj
   const Napi::Array names = shared_obj.GetPropertyNames();
   for (uint32_t i = 0; i < names.Length(); ++i) {
     const std::string name = names.Get(i).As<Napi::String>().Utf8Value();
-    const Napi::Value entry = shared_obj.Get(name);
+    const Napi::Value entry = GetField(shared_obj, name);
     SharedTable* table = AsSharedTable(env_, entry);
     if (!table) {
       Napi::TypeError::New(env_,
@@ -1542,8 +1834,8 @@ void LuaContext::SubscribeSharedTables(const Napi::Object& self, const Napi::Obj
     } catch (const Napi::Error& e) {
       e.ThrowAsJavaScriptException();
       return;
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    } catch (const std::exception&) {
+      ThrowCaught();
       return;
     }
     // Retained so reset() can re-publish it onto the fresh state.
@@ -1553,9 +1845,9 @@ void LuaContext::SubscribeSharedTables(const Napi::Object& self, const Napi::Obj
 }
 
 // Three phases, each of which can fail with a JS exception pending: build the
-// state the options describe, attach the callbacks, then apply the options
-// that act on a live state. `init.sandbox_preset` is parsed with the libraries
-// in the first phase and consumed in the third, where it sets the
+// state the options describe, apply the options that act on a live state, then
+// attach the callbacks. `init.sandbox_preset` is parsed with the libraries
+// in the first phase and consumed in the second, where it sets the
 // `allowBytecode` default.
 LuaContext::LuaContext(const Napi::CallbackInfo& info)
   : ObjectWrap(info), env_(info.Env()) {
@@ -1568,15 +1860,22 @@ LuaContext::LuaContext(const Napi::CallbackInfo& info)
 
   InstallRuntimeHandlers();
 
+  // Before the callbacks, as reset() has it: an option takes away what the
+  // libraries brought, and a `dofile` the caller supplies is not that.
+  if (has_options &&
+      !ApplyStateOptions(info[1].As<Napi::Object>(), init.sandbox_preset)) {
+    return;
+  }
+
   if (info.Length() > 0 && info[0].IsObject()) {
     // Retained so reset() can re-register the same callbacks on a fresh state.
     callbacks_ref_ = Napi::Persistent(info[0].As<Napi::Object>());
     RegisterCallbacks(info[0].As<Napi::Object>());
+    if (env_.IsExceptionPending()) return;
   }
 
   if (!has_options) return;
   const auto options = info[1].As<Napi::Object>();
-  if (!ApplyStateOptions(options, init.sandbox_preset)) return;
 
   // E1. Last of the state options, so the print override wins over any
   // callback-provided print. Applied here rather than in ApplyStateOptions
@@ -1588,8 +1887,8 @@ LuaContext::LuaContext(const Napi::CallbackInfo& info)
     if (options.Has("print") && options.Get("print").IsFunction()) {
       InstallPrintHandler(options.Get("print").As<Napi::Function>());
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return;
   }
 
@@ -1598,9 +1897,9 @@ LuaContext::LuaContext(const Napi::CallbackInfo& info)
 
 const ClassAccessor* LuaContext::FindClassAccessor(
     const std::string& class_name, const std::string& key) const {
-  constexpr int kMaxClassDepth = 32;  // see the header
+  // Ends: a base class has to exist before a class can name it.
   std::string current = class_name;
-  for (int depth = 0; depth < kMaxClassDepth && !current.empty(); ++depth) {
+  while (!current.empty()) {
     const auto it = class_accessors_.find(current);
     if (it == class_accessors_.end()) return nullptr;
     if (const auto p = it->second.props.find(key); p != it->second.props.end()) {
@@ -1661,7 +1960,7 @@ lua_core::LuaPtr LuaContext::ReadUserdataProperty(const int ref_id, const std::s
   // core's "Error reading property '%s': %s" would end at the colon
   // (CR-18 F2).
   try {
-    const Napi::Value val = it->second.object.Value().Get(key);
+    const Napi::Value val = GetField(it->second.object.Value(), key);
     return std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(val));
   } catch (const Napi::Error& e) {
     throw Napi::Error::New(env_, JsThrowMessage(e));
@@ -1690,9 +1989,8 @@ void LuaContext::WriteUserdataProperty(const int ref_id, const std::string& key,
     // can rehash js_userdata_ (invalidating `it`) or, via a re-entrant
     // register_class, class_accessors_ (invalidating `acc`). Written as
     // named locals rather than relying on C++17's sequencing of a member
-    // call's postfix-expression before its arguments — the plain-property
-    // path below does depend on that rule, and says so precisely because
-    // it is too subtle to leave implicit twice.
+    // call's postfix-expression before its arguments. The plain-property path
+    // below does the same.
     const Napi::Object self = it->second.object.Value();
     const Napi::Function setter = acc->setter.Value();
     try {
@@ -1705,19 +2003,20 @@ void LuaContext::WriteUserdataProperty(const int ref_id, const std::string& key,
   if (!it->second.writable) {
     throw lua_core::PropertyAccessDenied("userdata is not writable");
   }
-  // Order-critical, and correct only because C++17 sequences a member
-  // call's postfix-expression before its arguments: `it` is dereferenced
-  // and the Napi::Object materialized BEFORE CoreToNapi runs the Lua→JS
+  // Order-critical: the object is taken out BEFORE CoreToNapi runs the Lua→JS
   // converters, which can register a userdata and rehash js_userdata_
-  // (invalidating `it`). Do not hoist the argument into a local declared
-  // above this line, and do not rewrite it as `auto& e = it->second; …` —
-  // either form reintroduces a use-after-invalidate that no test can see,
-  // since the language, not the code, is what currently enforces it
-  // (CR-13's "verified and rejected"; comment added by CR-14 F5).
+  // (invalidating `it`). Keep it a named local above the conversion — as an
+  // argument beside it, the order would be unspecified (CR-13's "verified and
+  // rejected", CR-14 F5).
+  const Napi::Object self = it->second.object.Value();
+  bool stored = false;
   try {
-    it->second.object.Value().Set(key, CoreToNapi(*value));
+    stored = TrySetField(self, key, CoreToNapi(*value));
   } catch (const Napi::Error& e) {
     throw Napi::Error::New(env_, JsThrowMessage(e));  // see the getter (CR-18 F2)
+  }
+  if (!stored) {
+    throw std::runtime_error("the object refused it (frozen, or a read-only property)");
   }
 }
 
@@ -1778,7 +2077,23 @@ void LuaContext::DetachRuntimeHandlers() const {
   runtime_->RemoveDebugHook();
 }
 
+// The key under which a function about to become the global `name` is kept.
+//
+// Every registration has a key of its own. They used to share the name's, so
+// setting a global function again also changed what an earlier reference to the
+// old one called — and a function that wrapped the one it replaced called itself
+// until the stack ran out. The first keeps the bare name and the rest add a NUL
+// and a number, which leaves the name alone in every message (they stop at it).
+std::string LuaContext::GlobalFunctionKey(const std::string& name) {
+  std::string key = name;
+  while (js_callbacks_.count(key) != 0) {
+    key = name + '\0' + std::to_string(next_js_callback_id_++);
+  }
+  return key;
+}
+
 void LuaContext::RegisterCallbacks(const Napi::Object& callbacks) {
+  const JsCallbackCollectorScope collector(this);  // see SetGlobal
   Napi::Array keys = callbacks.GetPropertyNames();
 
   for (uint32_t i = 0; i < keys.Length(); i++) {
@@ -1789,14 +2104,17 @@ void LuaContext::RegisterCallbacks(const Napi::Object& callbacks) {
     try {
       if (val.IsFunction()) {
         // Runtime registration first: if the protected _G write throws, no
-        // js_callbacks_/host_functions_ entry is left behind (N5).
-        runtime_->RegisterFunction(key_str, CreateJsCallbackWrapper(key_str));
-        js_callbacks_[key_str] = Napi::Persistent(val.As<Napi::Function>());
+        // js_callbacks_/host_functions_ entry is left behind (N5). It is false
+        // if nothing in Lua kept the function, which then has no use for one.
+        const std::string fn_key = GlobalFunctionKey(key_str);
+        if (runtime_->RegisterFunction(key_str, fn_key, CreateJsCallbackWrapper(fn_key))) {
+          js_callbacks_[fn_key] = Napi::Persistent(val.As<Napi::Function>());
+        }
       } else {
         runtime_->SetGlobal(key_str, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(val)));
       }
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    } catch (const std::exception&) {
+      ThrowCaught();
       return;
     }
   }
@@ -1841,6 +2159,9 @@ Napi::Value LuaContext::SetGlobal(const Napi::CallbackInfo& info) {
   // the CR-8 F5 discipline, applied to the global-access surface it did not
   // sweep (CR-9 F1).
   const CallScope call_scope(this);
+  // The write can fail after the value has been converted, and the callbacks
+  // inside it are then nobody's.
+  const JsCallbackCollectorScope collector(this);
 
   // A dotted name addresses a nested field: config.db.host = value, creating
   // missing intermediate tables. Functions take the reclaimable nested-closure
@@ -1857,8 +2178,8 @@ Napi::Value LuaContext::SetGlobal(const Napi::CallbackInfo& info) {
     try {
       runtime_->SetGlobalPath(
         path, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[1])));
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    } catch (const std::exception&) {
+      ThrowCaught();
     }
     return env_.Undefined();
   }
@@ -1868,15 +2189,16 @@ Napi::Value LuaContext::SetGlobal(const Napi::CallbackInfo& info) {
   // the whole body rather than letting the exception unwind past N-API.
   try {
     if (const Napi::Value value = info[1]; value.IsFunction()) {
-      // Runtime registration first: if the protected _G write throws, no
-      // js_callbacks_/host_functions_ entry is left behind (N5).
-      runtime_->RegisterFunction(name, CreateJsCallbackWrapper(name));
-      js_callbacks_[name] = Napi::Persistent(value.As<Napi::Function>());
+      // As in RegisterCallbacks: Lua first, then the binding's own record.
+      const std::string key = GlobalFunctionKey(name);
+      if (runtime_->RegisterFunction(name, key, CreateJsCallbackWrapper(key))) {
+        js_callbacks_[key] = Napi::Persistent(value.As<Napi::Function>());
+      }
     } else {
       runtime_->SetGlobal(name, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(value)));
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
 
@@ -1910,8 +2232,8 @@ Napi::Value LuaContext::GetGlobal(const Napi::CallbackInfo& info) {
     try {
       const auto result = runtime_->GetGlobalPath(path);
       return CoreToNapi(*result);
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    } catch (const std::exception&) {
+      ThrowCaught();
       return env_.Undefined();
     }
   }
@@ -1922,8 +2244,8 @@ Napi::Value LuaContext::GetGlobal(const Napi::CallbackInfo& info) {
   try {
     const auto result = runtime_->GetGlobal(name);
     return CoreToNapi(*result);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
 }
@@ -1964,8 +2286,8 @@ Napi::Value LuaContext::Call(const Napi::CallbackInfo& info) {
     } else {
       target = runtime_->GetGlobal(name);
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
 
@@ -1987,8 +2309,8 @@ Napi::Value LuaContext::Call(const Napi::CallbackInfo& info) {
     for (size_t i = 1; i < info.Length(); ++i) {
       args.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[i])));
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
 
@@ -2018,7 +2340,7 @@ void ReadUserdataOptions(const Napi::Object& options, bool& readable, bool& writ
   const Napi::Array method_keys = methods_obj.GetPropertyNames();
   for (uint32_t i = 0; i < method_keys.Length(); i++) {
     std::string method_name = method_keys.Get(i).As<Napi::String>().Utf8Value();
-    const Napi::Value method_val = methods_obj.Get(method_name);
+    const Napi::Value method_val = GetField(methods_obj, method_name);
     if (method_val.IsFunction()) {
       method_funcs.emplace_back(method_name, method_val.As<Napi::Function>());
     }
@@ -2109,8 +2431,8 @@ Napi::Value LuaContext::SetUserdata(const Napi::CallbackInfo& info) {
   int ref_id = 0;
   try {
     ref_id = NextUserdataId();
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
 
@@ -2143,9 +2465,9 @@ Napi::Value LuaContext::SetUserdata(const Napi::CallbackInfo& info) {
 
     // Register methods if present
     if (has_methods) RegisterUserdataMethods(ref_id, method_funcs, registered_method_fns);
-  } catch (const std::exception& e) {
+  } catch (const std::exception&) {
     RollBackUserdata(name, ref_id, registered_method_fns, global_installed);
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    ThrowCaught();
     return env_.Undefined();
   }
 
@@ -2211,7 +2533,7 @@ bool ReadClassMetamethods(const Napi::Env env, const Napi::Object& def,
           .ThrowAsJavaScriptException();
         return false;
       }
-      const Napi::Value val = mms.Get(key);
+      const Napi::Value val = GetField(mms, key);
       if (val.IsFunction()) {
         mm_snapshot.emplace_back(std::move(key), val.As<Napi::Function>());
       }
@@ -2240,7 +2562,7 @@ bool ReadClassStatics(const Napi::Env env, const Napi::Object& def,
           .ThrowAsJavaScriptException();
         return false;
       }
-      Napi::Value val = statics.Get(key);
+      Napi::Value val = GetField(statics, key);
       if (val.IsFunction()) {
         static_fn_snapshot.emplace_back(std::move(key), val.As<Napi::Function>());
       } else {
@@ -2261,7 +2583,7 @@ bool ReadClassProperties(const Napi::Env env, const Napi::Object& def,
     const Napi::Array keys = props.GetPropertyNames();
     for (uint32_t i = 0; i < keys.Length(); ++i) {
       std::string key = keys.Get(i).As<Napi::String>().Utf8Value();
-      const Napi::Value entry_val = props.Get(key);
+      const Napi::Value entry_val = GetField(props, key);
       if (!entry_val.IsObject() || entry_val.IsFunction()) {
         Napi::TypeError::New(env,
           "register_class(): property '" + key + "' must be an object with "
@@ -2302,7 +2624,7 @@ void ReadClassMethods(const Napi::Object& def, const uint64_t class_id,
   const Napi::Array keys = methods.GetPropertyNames();
   for (uint32_t i = 0; i < keys.Length(); ++i) {
     const std::string name = keys.Get(i).As<Napi::String>().Utf8Value();
-    const Napi::Value val = methods.Get(name);
+    const Napi::Value val = GetField(methods, name);
     if (val.IsFunction()) {
       std::string func_name = "__class_method_" + std::to_string(class_id) + "_" + name;
       deferred_fns.emplace_back(func_name, val.As<Napi::Function>());
@@ -2348,8 +2670,8 @@ bool LuaContext::BuildClassStatics(
       e.ThrowAsJavaScriptException();
       return false;
     } catch (const std::exception& e) {
-      Napi::Error::New(env_,
-        "register_class(): static '" + key + "': " + e.what())
+      NewError(env_,
+        "register_class(): static '" + key + "': " + lua_core::FailureText(e))
         .ThrowAsJavaScriptException();
       return false;
     }
@@ -2367,6 +2689,8 @@ Napi::Value LuaContext::RegisterClass(const Napi::CallbackInfo& info) {
   // duplicate guard then reported success for a second registration of the same
   // name, and luaL_newmetatable half-merged the two definitions (CR-13 F1).
   const CallScope call_scope(this);
+  // For the callbacks inside a static's value, if the registration fails.
+  const JsCallbackCollectorScope collector(this);
   if (info.Length() < 2 || !info[0].IsString() || !info[1].IsObject()) {
     Napi::TypeError::New(env_,
       "register_class(name, definition) requires a string name and an object")
@@ -2497,8 +2821,8 @@ Napi::Value LuaContext::RegisterClass(const Napi::CallbackInfo& info) {
     // the method-entry scope above already covers it.
     runtime_->RegisterClass(class_name, ctor_name, method_map, metamethods,
                            parent_class, statics);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     // The reservation guard releases the name; nothing was registered, so
     // nothing is stranded (CR-8 F3).
     return env_.Undefined();
@@ -2518,9 +2842,11 @@ Napi::Value LuaContext::RegisterClass(const Napi::CallbackInfo& info) {
   // Accessors go in with the rest, after the core build succeeded — an entry
   // here for a class the core rejected would answer property reads for a class
   // that does not exist.
-  if (!accessors.props.empty() || !accessors.parent.empty()) {
-    class_accessors_.emplace(class_name, std::move(accessors));
-  }
+  // Every class has one, accessors or not: it also says how to take back an
+  // instance (ClassInstanceMarkerToCore).
+  accessors.readable = readable;
+  accessors.writable = writable;
+  class_accessors_.emplace(class_name, std::move(accessors));
 
   reservation.Commit();
   return env_.Undefined();
@@ -2606,7 +2932,7 @@ Napi::Value LuaContext::SetMetatable(const Napi::CallbackInfo& info) {
 
   for (uint32_t i = 0; i < keys.Length(); i++) {
     const std::string key = keys[i].As<Napi::String>().Utf8Value();
-    const Napi::Value val = mt.Get(key);
+    const Napi::Value val = GetField(mt, key);
 
     lua_core::MetatableEntry entry;
     entry.key = key;
@@ -2620,8 +2946,8 @@ Napi::Value LuaContext::SetMetatable(const Napi::CallbackInfo& info) {
       entry.is_function = false;
       try {
         entry.value = std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(val));
-      } catch (const std::exception& e) {
-        Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+      } catch (const std::exception&) {
+        ThrowCaught();
         return env_.Undefined();
       }
     }
@@ -2646,8 +2972,8 @@ Napi::Value LuaContext::SetMetatable(const Napi::CallbackInfo& info) {
     } else {
       runtime_->SetGlobalMetatable(name, entries);
     }
-  } catch (const std::runtime_error& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::runtime_error&) {
+    ThrowCaught();
     return env_.Undefined();  // nothing registered, nothing stranded (CR-8 F3)
   }
 
@@ -2679,8 +3005,8 @@ Napi::Value LuaContext::AddSearchPath(const Napi::CallbackInfo& info) {
     // __index/__newindex here (CR-9 F1).
     const CallScope call_scope(this);
     runtime_->AddSearchPath(path);
-  } catch (const std::runtime_error& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::runtime_error&) {
+    ThrowCaught();
     return env_.Undefined();
   }
   // Recorded only after the core call succeeds, so a rejected path is never
@@ -2718,7 +3044,7 @@ Napi::Value LuaContext::RegisterModule(const Napi::CallbackInfo& info) {
 
   for (uint32_t i = 0; i < keys.Length(); i++) {
     const std::string key = keys[i].As<Napi::String>().Utf8Value();
-    const Napi::Value val = module_obj.Get(key);
+    const Napi::Value val = GetField(module_obj, key);
 
     lua_core::MetatableEntry entry;
     entry.key = key;
@@ -2732,8 +3058,8 @@ Napi::Value LuaContext::RegisterModule(const Napi::CallbackInfo& info) {
       entry.is_function = false;
       try {
         entry.value = std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(val));
-      } catch (const std::exception& e) {
-        Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+      } catch (const std::exception&) {
+        ThrowCaught();
         return env_.Undefined();
       }
     }
@@ -2749,8 +3075,8 @@ Napi::Value LuaContext::RegisterModule(const Napi::CallbackInfo& info) {
     // Reads package / package.loaded, so a metatabled package runs its
     // __index here (CR-9 F1); the method-entry scope above covers it.
     runtime_->RegisterModuleTable(name, entries);
-  } catch (const std::runtime_error& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::runtime_error&) {
+    ThrowCaught();
     return env_.Undefined();  // nothing registered, nothing stranded (CR-8 F3)
   }
 
@@ -2831,7 +3157,7 @@ Napi::Value LuaContext::Compile(const Napi::CallbackInfo& info) {
   const auto result = runtime_->CompileScript(script, strip_debug, chunk_name);
 
   if (std::holds_alternative<std::string>(result)) {
-    Napi::Error::New(env_, std::get<std::string>(result)).ThrowAsJavaScriptException();
+    NewError(env_, std::get<std::string>(result)).ThrowAsJavaScriptException();
     return env_.Undefined();
   }
 
@@ -2852,6 +3178,8 @@ Napi::Value LuaContext::CompileFile(const Napi::CallbackInfo& info) {
   const CallScope call_scope(this);
 
   bool strip_debug = false;
+  std::string chunk_name;
+  if (!ParseChunkName(info, 1, "compile_file()", chunk_name)) return env_.Undefined();
   if (info.Length() >= 2 && info[1].IsObject()) {
     const auto options = info[1].As<Napi::Object>();
     if (options.Has("stripDebug") && options.Get("stripDebug").IsBoolean()) {
@@ -2861,10 +3189,10 @@ Napi::Value LuaContext::CompileFile(const Napi::CallbackInfo& info) {
 
   // The parse allocates and can reach a __gc finalizer (CR-10 F1); the
   // method-entry scope above covers it.
-  const auto result = runtime_->CompileFile(filepath, strip_debug);
+  const auto result = runtime_->CompileFile(filepath, strip_debug, chunk_name);
 
   if (std::holds_alternative<std::string>(result)) {
-    Napi::Error::New(env_, std::get<std::string>(result)).ThrowAsJavaScriptException();
+    NewError(env_, std::get<std::string>(result)).ThrowAsJavaScriptException();
     return env_.Undefined();
   }
 
@@ -2879,8 +3207,17 @@ Napi::Value LuaContext::LoadBytecode(const Napi::CallbackInfo& info) {
     return env_.Undefined();
   }
 
-  const auto buffer = info[0].As<Napi::Buffer<uint8_t>>();
-  const std::vector<uint8_t> bytecode(buffer.Data(), buffer.Data() + buffer.Length());
+  // A DataView passes the check above but cannot be read as a Buffer (see
+  // BinaryBytesToString). Copied once either way: this door exists to be fast.
+  std::vector<uint8_t> bytecode;
+  if (info[0].IsDataView()) {
+    const auto view = info[0].As<Napi::DataView>();
+    const auto* const data = static_cast<const uint8_t*>(view.Data());
+    bytecode.assign(data, data + view.ByteLength());
+  } else {
+    const auto buffer = info[0].As<Napi::Buffer<uint8_t>>();
+    bytecode.assign(buffer.Data(), buffer.Data() + buffer.Length());
+  }
 
   std::string chunk_name = "bytecode";
   if (info.Length() >= 2 && info[1].IsString()) {
@@ -2898,6 +3235,11 @@ Napi::Value LuaContext::LoadBytecode(const Napi::CallbackInfo& info) {
 }
 
 Napi::Object LuaContext::CreateTableHandle(const Napi::Env handle_env, const int registry_ref) {
+  return CreateTableHandle(handle_env, lua_core::LuaTableRef(registry_ref, runtime_->RawState()));
+}
+
+Napi::Object LuaContext::CreateTableHandle(const Napi::Env handle_env,
+                                           lua_core::LuaTableRef table_ref) {
   // Take ownership of the caller's freshly-minted registry ref immediately:
   // LuaTableRef claims a share of the slot in its constructor, and the
   // unique_ptr releases it again if any N-API allocation below throws before
@@ -2910,8 +3252,7 @@ Napi::Object LuaContext::CreateTableHandle(const Napi::Env handle_env, const int
   // takes a share of it (see LuaTableIterState). The unique_ptr guards the
   // External's share — the TableRefOwner — exactly as it used to guard the data.
   auto owner = std::make_unique<TableRefOwner>(std::make_shared<LuaTableRefData>(
-    runtime_, lua_core::LuaTableRef(registry_ref, runtime_->RawState()), this,
-    Liveness()));
+    runtime_, std::move(table_ref), this, Liveness()));
   LuaTableRefData* const data_ptr = owner->get();
 
   const Napi::Object handle = Napi::Object::New(handle_env);
@@ -2960,50 +3301,81 @@ Napi::Object LuaContext::CreateTableHandle(const Napi::Env handle_env, const int
   return handle;
 }
 
+namespace {
+
+// An object whose properties are its contents. The others have none worth the
+// name: a Date gave an empty table, and a Buffer a table of its methods.
+bool IsTableSource(const Napi::Value& value) {
+  return value.IsObject() && !value.IsFunction() && !value.IsDate() &&
+         !value.IsPromise() && !value.IsBuffer() && !value.IsArrayBuffer();
+}
+
+}  // namespace
+
+// create_table()'s argument as what goes into the new table: an array, a table,
+// or a reference to one that `tableAs: 'map'` has built already. Throws for
+// anything else. Runs user JS; the caller holds the CallScope and the collector.
+lua_core::LuaValue LuaContext::ReadTableSource(const Napi::Value& source) {
+  const BuiltinKind kind = source.IsObject() ? BuiltinKindOf(source) : BuiltinKind::None;
+  if (kind == BuiltinKind::Array) {
+    const auto arr = source.As<Napi::Object>();
+    const uint32_t length = ArrayLength(source);
+    lua_core::LuaArray lua_arr;
+    for (uint32_t i = 0; i < length; ++i) {
+      lua_arr.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(arr.Get(i))));
+    }
+    return lua_core::LuaValue::from(std::move(lua_arr));
+  }
+  if (kind == BuiltinKind::Map || kind == BuiltinKind::Set) {
+    lua_core::LuaValue contents = NapiToCoreInstance(source);
+    if (std::holds_alternative<lua_core::LuaArray>(contents.value) ||
+        std::holds_alternative<lua_core::LuaTable>(contents.value) ||
+        std::holds_alternative<lua_core::LuaTableRef>(contents.value)) {
+      return contents;
+    }
+    throw Napi::TypeError::New(env_, "create_table(): a type converter turned the argument "
+                                     "into something other than a table");
+  }
+  if (kind != BuiltinKind::None || !IsTableSource(source)) {
+    throw Napi::TypeError::New(env_,
+      "create_table() argument must be an object, array, Map or Set");
+  }
+  const auto obj = source.As<Napi::Object>();
+  const auto keys = obj.GetPropertyNames();
+  lua_core::LuaTable lua_tbl;
+  for (uint32_t i = 0; i < keys.Length(); ++i) {
+    const std::string key = keys.Get(i).As<Napi::String>().Utf8Value();
+    lua_tbl[key] = std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(GetField(obj, key)));
+  }
+  return lua_core::LuaValue::from(std::move(lua_tbl));
+}
+
 Napi::Value LuaContext::CreateTableMethod(const Napi::CallbackInfo& info) {
   if (RejectIfBusy()) return env_.Undefined();
 
-  int ref = LUA_NOREF;
   // One collector spans the element loop and CreateTableFrom so a failure part
   // way through (or in the core call) sweeps the reclaimable callbacks minted
   // by the elements already converted (F1). The CallScope covers the user JS a
   // registered type converter can run during conversion (CR-9 F1).
   const CallScope call_scope(this);
   const JsCallbackCollectorScope collector(this);
-  if (info.Length() > 0 && !info[0].IsUndefined() && !info[0].IsNull()) {
-    try {
-      if (info[0].IsArray()) {
-        const auto arr = info[0].As<Napi::Array>();
-        lua_core::LuaArray lua_arr;
-        lua_arr.reserve(arr.Length());
-        for (uint32_t i = 0; i < arr.Length(); ++i) {
-          lua_arr.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(arr.Get(i))));
-        }
-        ref = runtime_->CreateTableFrom(lua_arr);
-      } else if (info[0].IsObject()) {
-        const auto obj = info[0].As<Napi::Object>();
-        lua_core::LuaTable lua_tbl;
-        const auto keys = obj.GetPropertyNames();
-        for (uint32_t i = 0; i < keys.Length(); ++i) {
-          const std::string key = keys.Get(i).As<Napi::String>().Utf8Value();
-          lua_tbl[key] = std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(obj.Get(key)));
-        }
-        ref = runtime_->CreateTableFrom(lua_tbl);
-      } else {
-        Napi::TypeError::New(env_, "create_table() argument must be an object or array").ThrowAsJavaScriptException();
-        return env_.Undefined();
-      }
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
-      return env_.Undefined();
-    }
-  } else {
-    try {
+  int ref = LUA_NOREF;
+  try {
+    if (info.Length() == 0 || info[0].IsUndefined() || info[0].IsNull()) {
       ref = runtime_->CreateTable();
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
-      return env_.Undefined();
+    } else {
+      const lua_core::LuaValue contents = ReadTableSource(info[0]);
+      if (const auto* made = std::get_if<lua_core::LuaTableRef>(&contents.value)) {
+        return CreateTableHandle(env_, *made);
+      }
+      const auto* arr = std::get_if<lua_core::LuaArray>(&contents.value);
+      ref = arr != nullptr
+              ? runtime_->CreateTableFrom(*arr)
+              : runtime_->CreateTableFrom(std::get<lua_core::LuaTable>(contents.value));
     }
+  } catch (const std::exception&) {
+    ThrowCaught();
+    return env_.Undefined();
   }
 
   return CreateTableHandle(env_, ref);
@@ -3026,13 +3398,13 @@ Napi::Value LuaContext::GetGlobalRef(const Napi::CallbackInfo& info) {
   try {
     const CallScope call_scope(this);
     result = runtime_->GetGlobalRef(name);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
 
   if (const auto* error = std::get_if<std::string>(&result)) {
-    Napi::Error::New(env_, *error).ThrowAsJavaScriptException();
+    NewError(env_, *error).ThrowAsJavaScriptException();
     return env_.Undefined();
   }
 
@@ -3139,8 +3511,8 @@ Napi::Value LuaContext::CreateEnvironment(const Napi::CallbackInfo& info) {
     // scope lived here until CR-14 F5, which made "find the first CallScope"
     // ambiguous in the one method that had two.
     ref = runtime_->CreateEnvironment(whitelist, inherit);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
 
@@ -3159,6 +3531,11 @@ Napi::Value LuaContext::ExecuteScriptIn(const Napi::CallbackInfo& info) {
       .ThrowAsJavaScriptException();
     return env_.Undefined();
   }
+
+  // Above the marker read, which a Proxy can trap: its trap must not be able to
+  // dispose this context or hand the state to a worker while this method goes on
+  // to use the reference it answered with.
+  const CallScope call_scope(this);
 
   const auto* data = TableRefDataFrom(info[0]);
   if (!data) {
@@ -3183,7 +3560,6 @@ Napi::Value LuaContext::ExecuteScriptIn(const Napi::CallbackInfo& info) {
 
   const std::string script = info[1].As<Napi::String>().Utf8Value();
 
-  const CallScope call_scope(this);
   std::string chunk_name;
   if (!ParseChunkName(info, 2, "execute_script_in()", chunk_name)) return env_.Undefined();
 
@@ -3341,7 +3717,7 @@ bool ReadGCParamValue(const Napi::Env env, const Napi::CallbackInfo& info, int& 
     return false;
   }
   const double raw = info[2].As<Napi::Number>().DoubleValue();
-  if (raw < 0 || raw > lua_core::LuaRuntime::kMaxGCParam) {
+  if (!(raw >= 0 && raw <= lua_core::LuaRuntime::kMaxGCParam)) {  // NaN is neither
     Napi::RangeError::New(env,
       "gc('param', name, value): value must be between 0 and " +
       std::to_string(lua_core::LuaRuntime::kMaxGCParam))
@@ -3422,7 +3798,9 @@ Napi::Value LuaContext::GC(const Napi::CallbackInfo& info) {
       // Lua spells as a negative value.
       int value = -1;
       if (!ReadGCParamValue(env_, info, value)) return env_.Undefined();
-      return Napi::Number::New(env_, runtime_->GarbageCollectParam(param, value));
+      const int previous = runtime_->GarbageCollectParam(param, value);
+      if (value >= 0) gc_settings_.params[param] = value;
+      return Napi::Number::New(env_, previous);
     }
 
     size_t step_size = 0;
@@ -3431,6 +3809,7 @@ Napi::Value LuaContext::GC(const Napi::CallbackInfo& info) {
     }
 
     const auto result = runtime_->GarbageCollect(command, step_size);
+    if (command == "incremental" || command == "generational") gc_settings_.mode = command;
     return std::visit([this](const auto& v) -> Napi::Value {
       using T = std::decay_t<decltype(v)>;
       if constexpr (std::is_same_v<T, double>) {
@@ -3438,13 +3817,13 @@ Napi::Value LuaContext::GC(const Napi::CallbackInfo& info) {
       } else if constexpr (std::is_same_v<T, bool>) {
         return Napi::Boolean::New(env_, v);
       } else if constexpr (std::is_same_v<T, std::string>) {
-        return Napi::String::New(env_, v);
+        return NewText(env_, v);
       } else {
         return env_.Undefined();
       }
     }, result);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
 }
@@ -3560,6 +3939,40 @@ std::string LuaContext::StageJsError(const Napi::Value& value,
   return message;
 }
 
+// The JS error object raised into Lua under `id`, or a new Error saying
+// `fallback`. The id comes back as a plain Lua number, so anything could be
+// sitting in it — a hostile script can forge or mangle it. Negatives are
+// rejected before the cast rather than wrapping into some other live entry's
+// key; a value we never minted simply misses.
+Napi::Value LuaContext::TakeJsError(const int64_t id, const std::string& fallback) {
+  const auto it = id < 0 ? js_error_registry_.end()
+                         : js_error_registry_.find(static_cast<uint64_t>(id));
+  if (it == js_error_registry_.end()) return NewError(env_, fallback).Value();
+  Napi::Object original = it->second.Value();
+  js_error_registry_.erase(it);
+  return original;  // the original JS Error object, fully preserved
+}
+
+// For a `catch` block that reports to JavaScript: raises there what C++ caught.
+// What user JS threw is raised as it was thrown, whether it came straight out of
+// a conversion or through Lua; anything else becomes an Error with its message.
+void LuaContext::ThrowCaught() {
+  try {
+    throw;
+  } catch (const lua_core::RaisedJsError& e) {
+    Napi::Error(env_, TakeJsError(e.id, e.what())).ThrowAsJavaScriptException();
+  } catch (const Napi::Error& e) {
+    if (!e.IsEmpty() && e.Value().IsObject()) {
+      e.ThrowAsJavaScriptException();
+    } else {
+      // Not an object: `throw 'boom'`. what() would be empty (JsThrowMessage).
+      Napi::Error::New(env_, JsThrowMessage(e)).ThrowAsJavaScriptException();
+    }
+  } catch (const std::exception& e) {
+    NewError(env_, lua_core::FailureText(e)).ThrowAsJavaScriptException();
+  }
+}
+
 Napi::Value LuaContext::LuaErrorToJsValue(const std::string& fallback) {
   const lua_core::LuaPtr ev = runtime_->TakeLastErrorValue();
   if (ev && std::holds_alternative<lua_core::LuaTable>(ev->value)) {
@@ -3567,21 +3980,10 @@ Napi::Value LuaContext::LuaErrorToJsValue(const std::string& fallback) {
     const auto it = t.find(lua_core::LuaRuntime::kJsErrorIdField);
     if (it != t.end() && it->second &&
         std::holds_alternative<int64_t>(it->second->value)) {
-      // The field is a plain Lua number by the time it comes back, so anything
-      // could be sitting in it — a hostile script can forge or mangle the id.
-      // Negatives are rejected before the cast rather than wrapping into some
-      // other live entry's key; a value we never minted simply misses.
-      const int64_t raw = std::get<int64_t>(it->second->value);
-      const auto rit = raw < 0 ? js_error_registry_.end()
-                         : js_error_registry_.find(static_cast<uint64_t>(raw));
-      if (rit != js_error_registry_.end()) {
-        Napi::Object original = rit->second.Value();
-        js_error_registry_.erase(rit);
-        return original;  // the original JS Error object, fully preserved
-      }
+      return TakeJsError(std::get<int64_t>(it->second->value), fallback);
     }
   }
-  return Napi::Error::New(env_, fallback).Value();
+  return NewError(env_, fallback).Value();
 }
 
 void LuaContext::ThrowLuaError(const std::string& fallback) {
@@ -3612,7 +4014,7 @@ lua_core::LuaRuntime::Function LuaContext::CreateJsCallbackWrapper(const std::st
       // Throwing is the right shape: the bridge stages it as an ordinary Lua
       // error, and inside a finalizer Lua reports it as a warning.
       throw std::runtime_error(
-        "JS callback '" + name + "' outlived its Lua context");
+        std::string("JS callback '") + name.c_str() + "' outlived its Lua context");
     }
     // Runs inside a Lua C frame; scope the per-call handles (args + result) so a
     // tight Lua loop calling this host function doesn't accumulate millions of
@@ -3623,7 +4025,8 @@ lua_core::LuaRuntime::Function LuaContext::CreateJsCallbackWrapper(const std::st
     // empty FunctionReference for a missing name, and calling that is UB.
     const auto cb_it = js_callbacks_.find(name);
     if (cb_it == js_callbacks_.end()) {
-      throw std::runtime_error("JS callback '" + name + "' is no longer registered");
+      throw std::runtime_error(std::string("JS callback '") + name.c_str() +
+                               "' is no longer registered");
     }
     // Materialize the callback before anything below can run user JS: a nested
     // registration can rehash js_callbacks_, which invalidates iterators (the
@@ -3633,16 +4036,22 @@ lua_core::LuaRuntime::Function LuaContext::CreateJsCallbackWrapper(const std::st
     const Napi::Function callback = cb_it->second.Value();
     std::vector<napi_value> js_args;
     js_args.reserve(args.size());
-    for (const auto& a : args) {
-      js_args.push_back(CoreToNapi(*a));
+    {
+      const MapConversionScope conversion(this);
+      for (const auto& a : args) {
+        js_args.push_back(CoreToNapi(*a));
+      }
     }
     try {
       const Napi::Value result = callback.Call(js_args);
       if (result.IsPromise()) {
-        if (!runtime_->IsAwaitDriverMode()) {
+        // `owner` too: a finalizer of a state that reset() retired can still
+        // call in while a run on the current state is suspended, and that run
+        // would then take this promise for its own.
+        if (owner != runtime_.get() || !runtime_->IsAwaitDriverMode()) {
           throw std::runtime_error(
-            "'" + name + "' returned a Promise; call it inside execute_async(), "
-            "call_async(), or resume_async() to await it");
+            std::string("'") + name.c_str() + "' returned a Promise; call it inside "
+            "execute_async(), call_async(), or resume_async() to await it");
         }
         // Stash the promise and signal LuaCallHostFunction to suspend.
         async_pending_promise_ = Napi::Persistent(result.As<Napi::Object>());
@@ -3687,8 +4096,11 @@ lua_core::LuaRuntime::Function LuaContext::CreateConstructorWrapper(
     const Napi::Function callback = cb_it->second.Value();
     std::vector<napi_value> js_args;
     js_args.reserve(args.size());
-    for (const auto& a : args) {
-      js_args.push_back(CoreToNapi(*a));
+    {
+      const MapConversionScope conversion(this);
+      for (const auto& a : args) {
+        js_args.push_back(CoreToNapi(*a));
+      }
     }
 
     Napi::Value instance;
@@ -3985,9 +4397,16 @@ Napi::Value LuaContext::ExecuteScriptAsync(const Napi::CallbackInfo& info) {
     const CallScope call_scope(this);
     if (!ParseChunkName(info, 1, "execute_script_async()", chunk_name)) return env_.Undefined();
   }
+  const auto deferred = Napi::Promise::Deferred::New(env_);
+  // The commit-point check (see BeginAsyncRun): the read above can run user JS,
+  // and an execute_async it started owns the state now. Without this the worker
+  // ran on a state the suspended run was still holding.
+  if (IsBusy()) {
+    deferred.Reject(Napi::Error::New(env_, kAsyncBusyMessage).Value());
+    return deferred.Promise();
+  }
   is_busy_ = true;
 
-  const auto deferred = Napi::Promise::Deferred::New(env_);
   auto* worker = new LuaScriptAsyncWorker(
     runtime_, script, this, Napi::Persistent(info.This().As<Napi::Object>()), deferred,
     chunk_name);
@@ -4040,13 +4459,13 @@ Napi::Value LuaContext::ExecuteAsync(const Napi::CallbackInfo& info) {
     co = runtime_->CreateCoroutineFromScript(script, chunk_name);
   } catch (const std::exception& e) {
     const auto deferred = Napi::Promise::Deferred::New(env_);
-    deferred.Reject(Napi::Error::New(env_, e.what()).Value());
+    deferred.Reject(NewError(env_, lua_core::FailureText(e)).Value());
     return deferred.Promise();
   }
   if (std::holds_alternative<std::string>(co)) {
     // Reject (rather than throw) so `.catch` and `await` both see the error.
     const auto deferred = Napi::Promise::Deferred::New(env_);
-    deferred.Reject(Napi::Error::New(env_, std::get<std::string>(co)).Value());
+    deferred.Reject(NewError(env_, std::get<std::string>(co)).Value());
     return deferred.Promise();
   }
 
@@ -4086,7 +4505,7 @@ Napi::Value LuaContext::ExecuteAsync(const Napi::CallbackInfo& info) {
 // that forgets fail in the debug build the suite runs. Until November 24, 2026
 // no door had the check, and the async cursor had no entry check either.
 const lua_core::LuaThreadRef& LuaContext::AsyncDrivenThread() const {
-  return async_co_ ? *async_co_ : async_borrowed_->thread_ref;
+  return async_co_ ? *async_co_ : *async_borrowed_;
 }
 
 Napi::Value LuaContext::BeginAsyncRun(const Napi::Object& self,
@@ -4097,7 +4516,8 @@ Napi::Value LuaContext::BeginAsyncRun(const Napi::Object& self,
          "commit-point check");
   is_busy_ = true;
   ++async_generation_;  // invalidate any stale settlement from a prior run
-  js_error_registry_.clear();
+  // js_error_registry_ is not cleared here. The door's CallScope has done it, if
+  // this is not inside another call; if it is, that call's errors are in it.
   runtime_->ClearCancel();
   runtime_->SetAwaitDriverMode(true);
   // Tell the core which thread is the driver so a promise awaited from a
@@ -4173,7 +4593,7 @@ std::optional<lua_core::LuaFunctionRef> LuaContext::ResolveAsyncCallTarget(
       target = runtime_->GetGlobal(name);
     }
   } catch (const std::exception& e) {
-    reject_reason = e.what();
+    reject_reason = lua_core::FailureText(e);
     return std::nullopt;
   }
   // Only a genuine Lua function. A callable table (__call) arrives as a
@@ -4211,7 +4631,7 @@ Napi::Value LuaContext::CallAsync(const Napi::CallbackInfo& info) {
   // makes for a chunk that fails to load.
   const auto reject = [this](const std::string& msg) -> Napi::Value {
     const auto deferred = Napi::Promise::Deferred::New(env_);
-    deferred.Reject(Napi::Error::New(env_, msg).Value());
+    deferred.Reject(NewError(env_, msg).Value());
     return deferred.Promise();
   };
 
@@ -4252,14 +4672,14 @@ Napi::Value LuaContext::CallAsync(const Napi::CallbackInfo& info) {
       args.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[i])));
     }
   } catch (const std::exception& e) {
-    return reject(e.what());
+    return reject(lua_core::FailureText(e));
   }
 
   std::variant<lua_core::LuaThreadRef, std::string> co = std::string();
   try {
     co = runtime_->CreateCoroutine(*func_ref);
   } catch (const std::exception& e) {
-    return reject(e.what());
+    return reject(lua_core::FailureText(e));
   }
   if (std::holds_alternative<std::string>(co)) {
     return reject(std::get<std::string>(co));
@@ -4342,14 +4762,14 @@ void LuaContext::SettlePlainYield(const lua_core::AsyncStepResult& step) {
                                      step.values, std::nullopt);
     } catch (const std::exception& e) {
       ok = false;
-      conv_err = e.what();
+      conv_err = lua_core::FailureText(e);
     }
     if (AsyncRunSuperseded(yield_gen)) return;
     FinishAsync();
     if (ok) {
       yield_deferred.Resolve(resolved);
     } else {
-      yield_deferred.Reject(Napi::Error::New(env_,
+      yield_deferred.Reject(NewError(env_,
         std::string("failed to convert yielded values: ") + conv_err).Value());
     }
     return;
@@ -4392,12 +4812,19 @@ void LuaContext::AttachToAwaitedPromise() {
   // tear down a run that already ended — or a newer one started meanwhile.
   const uint64_t attach_gen = async_generation_;
   try {
-    const Napi::Value then_val = promise.Get("then");
+    Napi::Value then_val;
+    {
+      const StateHold hold(this);
+      then_val = promise.Get("then");
+    }
+    // The lookup can run user JS that ends this run, or ends it and starts
+    // another. Nothing here belongs to that one.
+    if (AsyncRunSuperseded(attach_gen)) return;
     if (!then_val.IsFunction()) {
       attach_err = "awaited Promise has no callable 'then'";
     } else {
       const auto then_fn = then_val.As<Napi::Function>();
-      auto* cookie = new AwaitCookie{this, async_generation_, false, alive_};
+      auto* cookie = new AwaitCookie{this, attach_gen, false, alive_};
       // Hand ownership to the External before anything else can throw, so a
       // failure below cannot leak the cookie (it is reclaimed with the
       // then-unrooted handles).
@@ -4411,12 +4838,12 @@ void LuaContext::AttachToAwaitedPromise() {
       attached = true;
     }
   } catch (const std::exception& e) {
-    attach_err = e.what();
+    attach_err = lua_core::FailureText(e);
   }
   if (!attached && !AsyncRunSuperseded(attach_gen)) {
     const auto deferred = ActiveAsyncDeferred();
     FinishAsync();
-    deferred.Reject(Napi::Error::New(env_,
+    deferred.Reject(NewError(env_,
       "failed to attach to the awaited Promise: " + attach_err).Value());
   }
 }
@@ -4454,21 +4881,26 @@ void LuaContext::SettleFinishedRun(const lua_core::AsyncStepResult& step) {
     bool ok = true;
     std::string conv_err;
     const bool errored = step.state != lua_core::AsyncStepResult::State::Finished;
+    // An error does not always end the coroutine: one refused before it ran (an
+    // argument that would not convert) is still suspended, as resume() reports.
+    const auto status = errored
+      ? lua_core::LuaRuntime::GetCoroutineStatus(AsyncDrivenThread())
+      : lua_core::CoroutineStatus::Dead;
     try {
       resolved = CoroutineResultToJs(
-        async_coro_obj_.Value(), lua_core::CoroutineStatus::Dead,
+        async_coro_obj_.Value(), status,
         errored ? std::vector<lua_core::LuaPtr>{} : step.values,
         errored ? std::optional<std::string>(step.error) : std::nullopt);
     } catch (const std::exception& e) {
       ok = false;
-      conv_err = e.what();
+      conv_err = lua_core::FailureText(e);
     }
     if (AsyncRunSuperseded(settle_gen)) return;
     FinishAsync();
     if (ok) {
       deferred.Resolve(resolved);
     } else {
-      deferred.Reject(Napi::Error::New(env_,
+      deferred.Reject(NewError(env_,
         std::string("failed to convert async result: ") + conv_err).Value());
     }
     return;
@@ -4479,17 +4911,17 @@ void LuaContext::SettleFinishedRun(const lua_core::AsyncStepResult& step) {
     bool ok = true;
     std::string conv_err;
     try {
-      resolved = ResultsToJs(step.values);
+      resolved = ResultsToPromiseValue(step.values);
     } catch (const std::exception& e) {
       ok = false;
-      conv_err = e.what();
+      conv_err = lua_core::FailureText(e);
     }
     if (AsyncRunSuperseded(settle_gen)) return;  // cancel() already settled it
     FinishAsync();
     if (ok) {
       deferred.Resolve(resolved);
     } else {
-      deferred.Reject(Napi::Error::New(env_,
+      deferred.Reject(NewError(env_,
         std::string("failed to convert async result: ") + conv_err).Value());
     }
   } else {
@@ -4513,9 +4945,15 @@ void LuaContext::DriveAsync(const std::vector<lua_core::LuaPtr>& args, bool is_e
   // (see Cancel()). Tearing down here would free the running coroutine. RAII so
   // the flag is cleared even if the resume unexpectedly throws (H1).
   lua_core::AsyncStepResult step;
-  {
+  try {
     const ScopedFlag resuming(async_resuming_);
-    step = runtime_->ResumeAsyncStep(AsyncDrivenThread(), args, is_error, arg_role);
+    // A run that owns its thread ends with it, `__close` handlers and all.
+    step = runtime_->ResumeAsyncStep(AsyncDrivenThread(), args, is_error, arg_role,
+                                     /*close_on_error=*/async_co_.has_value());
+  } catch (const std::exception& e) {
+    // Only for want of memory. Past here it would leave the context busy with a
+    // run that nothing can end; `step` still says Error, which ends this one.
+    step.error = lua_core::FailureText(e);
   }
 
   // Honor a cancel() that arrived during the resume, now that the coroutine has
@@ -4523,7 +4961,20 @@ void LuaContext::DriveAsync(const std::vector<lua_core::LuaPtr>& args, bool is_e
   // continuation.
   if (runtime_->IsCancelRequested()) {
     const auto deferred = ActiveAsyncDeferred();
+    const Napi::Value coro = async_coroutine_mode_ ? async_coro_obj_.Value() : Napi::Value();
+    const auto status = lua_core::LuaRuntime::GetCoroutineStatus(AsyncDrivenThread());
     FinishAsync();
+    // The step ran to its end before the request was seen, so the coroutine may
+    // have finished. Its object can refuse the write, or run user JS for it; the
+    // run is over either way.
+    if (!coro.IsEmpty()) {
+      try {
+        (void)coro.As<Napi::Object>().Set("status",
+          Napi::String::New(env_, CoroutineStatusName(status)));
+      } catch (const Napi::Error&) {
+        // The rejection below is the answer.
+      }
+    }
     deferred.Reject(Napi::Error::New(env_, "execution cancelled").Value());
     return;
   }
@@ -4546,6 +4997,9 @@ Napi::Value LuaContext::OnAwaitSettled(const Napi::Value& value, bool is_error, 
   if (AsyncRunSuperseded(gen)) {
     return env_.Undefined();
   }
+  // A cancel() from the conversion below drops the run's own root on the
+  // wrapper; this handle keeps `this` alive until the callback returns.
+  [[maybe_unused]] const Napi::Value self = async_self_ref_.Value();
 
   std::vector<lua_core::LuaPtr> args;
   // Collect any reclaimable callback entries minted while converting the
@@ -4562,6 +5016,7 @@ Napi::Value LuaContext::OnAwaitSettled(const Napi::Value& value, bool is_error, 
     // generic message and deliver the rejection to Lua anyway (CR-8 F1),
     // mirroring the guarded resolve path below.
     std::string msg;
+    const StateHold hold(this);
     try {
       if (value.IsObject() && value.As<Napi::Object>().Get("message").IsString()) {
         msg = value.As<Napi::Object>().Get("message").As<Napi::String>().Utf8Value();
@@ -4589,10 +5044,13 @@ Napi::Value LuaContext::OnAwaitSettled(const Napi::Value& value, bool is_error, 
     try {
       args.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(value)));
     } catch (const std::exception& e) {
+      // The throw does not mean the run is still ours to fail: a getter can
+      // cancel() and then throw, or start another run first.
+      if (AsyncRunSuperseded(gen)) return env_.Undefined();
       const auto deferred = ActiveAsyncDeferred();
       FinishAsync();
-      deferred.Reject(Napi::Error::New(env_,
-        std::string("failed to convert awaited value: ") + e.what()).Value());
+      deferred.Reject(NewError(env_,
+        std::string("failed to convert awaited value: ") + lua_core::FailureText(e)).Value());
       return env_.Undefined();
     }
   }
@@ -4620,13 +5078,13 @@ void LuaContext::FinishAsync() {
   // Borrowed threads are never released here — the caller still holds the
   // coroutine object and may resume it again. Dropping the root is all this
   // run is entitled to do.
-  async_borrowed_ = nullptr;
+  async_borrowed_.reset();
   async_coro_obj_.Reset();
   async_coroutine_mode_ = false;
   async_deferred_.reset();
   async_pending_promise_.Reset();
   async_self_ref_.Reset();  // release the wrapper root taken in ExecuteAsync
-  js_error_registry_.clear();
+  if (call_depth_ == 0) js_error_registry_.clear();  // see BeginAsyncRun
   is_busy_ = false;
 }
 
@@ -4752,8 +5210,8 @@ Napi::Value LuaContext::Abort(const Napi::CallbackInfo& info) {
     const Napi::Error error = Napi::Error::New(env_, message);
     StageJsError(error.Value(), message);
     runtime_->RequestAbort(runtime_->TakePendingErrorValue());
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
   }
   return env_.Undefined();
 }
@@ -4831,6 +5289,7 @@ Napi::Value LuaContext::Release(const Napi::CallbackInfo& info) {
       .ThrowAsJavaScriptException();
     return env_.Undefined();
   }
+  const CallScope call_scope(this);  // above the marker reads, as execute_script_in
 
   const Napi::Value target = info[0];
 
@@ -4949,7 +5408,7 @@ Napi::Value LuaContext::Dispose(const Napi::CallbackInfo& /*info*/) {
     async_co_->release();
     async_co_.reset();
   }
-  async_borrowed_ = nullptr;
+  async_borrowed_.reset();
   async_coro_obj_.Reset();
   async_coroutine_mode_ = false;
 
@@ -4973,6 +5432,7 @@ Napi::Value LuaContext::Dispose(const Napi::CallbackInfo& /*info*/) {
   }
   return env_.Undefined();
 }
+
 // reset()'s replay of runtime settings and shared tables. Both run under the
 // CallScope reset() opens after the swap: they run user JS while reset() holds
 // the fresh state (CR-15 F1c). ReplayRuntimeSettings returns false with a JS
@@ -4991,6 +5451,13 @@ bool LuaContext::ReplayRuntimeSettings() {
     // one-way rather than a toggle.
     if (filesystem_denied_) runtime_->SetFilesystemAccess(false);
     if (table_as_map_) runtime_->SetPreserveTableKeys(true);
+    // The collector mode and parameters gc() has set, for the same reason. What a
+    // *script* told collectgarbage goes with the script, and a stopped collector
+    // is not carried over at all: a fresh state inheriting one would leak.
+    for (const auto& [param, value] : gc_settings_.params) {
+      (void)runtime_->GarbageCollectParam(param, value);
+    }
+    if (!gc_settings_.mode.empty()) (void)runtime_->GarbageCollect(gc_settings_.mode);
     for (const auto& path : search_paths_) runtime_->AddSearchPath(path);
     // Replay the JS searchers too (CR-9 F3): they are context configuration in
     // exactly the way the search paths above are, so dropping them made the two
@@ -5005,8 +5472,8 @@ bool LuaContext::ReplayRuntimeSettings() {
       js_callbacks_[name] = Napi::Persistent(searcher.Value());
       runtime_->StoreHostFunction(name, CreateJsCallbackWrapper(name));
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return false;
   }
   return true;
@@ -5026,8 +5493,8 @@ void LuaContext::ReplaySharedTables() {
     } catch (const Napi::Error& e) {
       e.ThrowAsJavaScriptException();
       return;
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    } catch (const std::exception&) {
+      ThrowCaught();
       return;
     }
   }
@@ -5069,7 +5536,7 @@ Napi::Value LuaContext::Reset(const Napi::CallbackInfo& /*info*/) {
   try {
     fresh = std::make_shared<lua_core::LuaRuntime>(runtime_->GetConfig());
   } catch (const std::exception& e) {
-    Napi::Error::New(env_, std::string("reset failed: ") + e.what())
+    NewError(env_, std::string("reset failed: ") + lua_core::FailureText(e))
       .ThrowAsJavaScriptException();
     return env_.Undefined();
   }
@@ -5091,7 +5558,7 @@ Napi::Value LuaContext::Reset(const Napi::CallbackInfo& /*info*/) {
   // Borrowed threads are never released here — the caller still holds the
   // coroutine object and may resume it again. Dropping the root is all this
   // run is entitled to do.
-  async_borrowed_ = nullptr;
+  async_borrowed_.reset();
   async_coro_obj_.Reset();
   async_coroutine_mode_ = false;
 
@@ -5134,29 +5601,46 @@ Napi::Value LuaContext::Reset(const Napi::CallbackInfo& /*info*/) {
 
   InstallRuntimeHandlers();
 
+  // Every step below runs, whatever became of the ones before it, and the first
+  // failure is the one reported. The old state is gone by now, so stopping part
+  // way left a context with no print handler and no file reader: a script's
+  // output went to the real stdout.
+  std::optional<Napi::Error> failure;
+  const auto keep_failure = [&] {
+    if (!env_.IsExceptionPending()) return;
+    const Napi::Error error = env_.GetAndClearPendingException();
+    if (!failure) failure.emplace(error);
+  };
+
   // Replay context-level configuration in the same order the constructor
   // applies it, so the print override still wins over a callback-provided
   // print.
-  if (!ReplayRuntimeSettings()) return env_.Undefined();
+  (void)ReplayRuntimeSettings();
+  keep_failure();
 
   // The callbacks object and the four installed handlers are replayed here,
   // not in a helper: tools/invariants/liveness-guarding scores each installer
   // by whether its *caller* holds a guard, and this is the function that does.
   if (!callbacks_ref_.IsEmpty()) {
-    RegisterCallbacks(callbacks_ref_.Value());  // throws a JS error on failure
-    if (env_.IsExceptionPending()) return env_.Undefined();
+    const Napi::Object callbacks = callbacks_ref_.Value();
+    try {
+      RegisterCallbacks(callbacks);
+    } catch (const std::exception&) {
+      ThrowCaught();
+    }
+    keep_failure();
   }
 
+  // Each takes the function out first: the installers reassign the member they
+  // are given the value of, and the handle keeps it alive across that.
   if (!print_handler_.IsEmpty()) {
-    // Take the function out first: InstallPrintHandler reassigns print_handler_,
-    // and the local keeps the value alive across that.
     const Napi::Function handler = print_handler_.Value();
     try {
       InstallPrintHandler(handler);
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
-      return env_.Undefined();
+    } catch (const std::exception&) {
+      ThrowCaught();
     }
+    keep_failure();
   }
 
   // The read handler and file reader replay for the same reason the print
@@ -5164,22 +5648,22 @@ Napi::Value LuaContext::Reset(const Napi::CallbackInfo& /*info*/) {
   // A sandbox context that reset() without this would silently lose its virtual
   // filesystem while still holding the JS callback.
   if (!read_handler_.IsEmpty()) {
-    const Napi::Function handler = read_handler_.Value();  // see the print handler
+    const Napi::Function handler = read_handler_.Value();
     try {
-      InstallReadHandler(handler);
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
-      return env_.Undefined();
+      (void)InstallReadHandler(handler);
+    } catch (const std::exception&) {
+      ThrowCaught();
     }
+    keep_failure();
   }
   if (!file_reader_.IsEmpty()) {
     const Napi::Function reader = file_reader_.Value();
     try {
       InstallFileReader(reader);
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
-      return env_.Undefined();
+    } catch (const std::exception&) {
+      ThrowCaught();
     }
+    keep_failure();
   }
 
   // Re-arm the debug hook on the fresh state. Like the print handler, it is a
@@ -5187,16 +5671,18 @@ Napi::Value LuaContext::Reset(const Napi::CallbackInfo& /*info*/) {
   // — and DetachRuntimeHandlers has just removed it from the outgoing runtime.
   if (!debug_hook_.IsEmpty()) {
     const Napi::Function hook = debug_hook_.Value();
-    // Guarded for the same reason as set_hook's call site (CR-9 F4).
     try {
       InstallDebugHook(hook, debug_hook_mask_, debug_hook_count_);
-    } catch (const std::exception& e) {
-      Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
-      return env_.Undefined();
+    } catch (const std::exception&) {
+      ThrowCaught();
     }
+    keep_failure();
   }
 
   ReplaySharedTables();
+  keep_failure();
+
+  if (failure) failure->ThrowAsJavaScriptException();
   return env_.Undefined();
 }
 
@@ -5213,7 +5699,7 @@ void LuaContext::InstallPrintHandler(const Napi::Function& fn) {
     // and scope the per-call handles so a hot print loop doesn't accumulate them.
     const Napi::HandleScope scope(env_);
     try {
-      print_handler_.Call({Napi::String::New(env_, text)});
+      print_handler_.Call({NewText(env_, text)});
     } catch (...) {
       // A throwing print handler is swallowed rather than corrupting the VM.
       // The script continues as though print() succeeded, which is a real
@@ -5249,7 +5735,7 @@ void LuaContext::InstallDebugHook(const Napi::Function& fn, const int mask,
         debug_hook_.Call({
           Napi::String::New(env_, event),
           Napi::Number::New(env_, line),
-          Napi::String::New(env_, name)
+          NewText(env_, name)
         });
       } catch (...) {
         // A throwing hook is swallowed rather than corrupting the VM. See
@@ -5343,11 +5829,30 @@ Napi::Value LuaContext::SetHook(const Napi::CallbackInfo& info) {
   // the process (the H1 class, CR-9 F4).
   try {
     InstallDebugHook(info[0].As<Napi::Function>(), mask, count);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
   }
   return env_.Undefined();
 }
+
+namespace {
+
+// A stack level for the debug readers and writers, or a pending RangeError. The
+// conversion to an int would otherwise turn NaN into 0 and 1.7 into 1, and
+// answer about a frame nobody asked for.
+bool ReadStackLevel(const Napi::Number& raw, int& level) {
+  const double value = raw.DoubleValue();
+  if (!(value >= 0) || value != std::trunc(value) ||
+      value > static_cast<double>(std::numeric_limits<int>::max())) {
+    Napi::RangeError::New(raw.Env(), "level must be a non-negative integer")
+      .ThrowAsJavaScriptException();
+    return false;
+  }
+  level = static_cast<int>(value);
+  return true;
+}
+
+}  // namespace
 
 // remove_hook() — stop tracing. A no-op when no hook is set. The instruction
 // limit's own use of lua_sethook survives (the core re-installs it).
@@ -5376,13 +5881,15 @@ Napi::Value LuaContext::GetStack(const Napi::CallbackInfo& info) {
     if (info.Length() > 0 && info[0].IsObject()) {
       const Napi::Value lv = info[0].As<Napi::Object>().Get("maxLevels");
       if (lv.IsNumber()) {
-        const int want = lv.As<Napi::Number>().Int32Value();
-        if (want < 0) {
+        const double want = lv.As<Napi::Number>().DoubleValue();
+        if (!(want >= 0) || want != std::trunc(want)) {
           Napi::RangeError::New(env_, "maxLevels must be a non-negative integer")
             .ThrowAsJavaScriptException();
           return env_.Undefined();
         }
-        max_levels = want;
+        // Infinity asks for every level.
+        max_levels = static_cast<int>(
+          std::min(want, static_cast<double>(std::numeric_limits<int>::max())));
       }
     }
   }
@@ -5390,8 +5897,8 @@ Napi::Value LuaContext::GetStack(const Napi::CallbackInfo& info) {
   std::vector<lua_core::LuaRuntime::StackFrame> frames;
   try {
     frames = runtime_->GetStack(max_levels);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
 
@@ -5400,13 +5907,13 @@ Napi::Value LuaContext::GetStack(const Napi::CallbackInfo& info) {
     const auto& f = frames[i];
     const Napi::Object o = Napi::Object::New(env_);
     (void)o.Set("level", Napi::Number::New(env_, f.level));
-    (void)o.Set("source", Napi::String::New(env_, f.source));
-    (void)o.Set("shortSource", Napi::String::New(env_, f.short_src));
+    (void)o.Set("source", NewText(env_, f.source));
+    (void)o.Set("shortSource", NewText(env_, f.short_src));
     (void)o.Set("currentLine", Napi::Number::New(env_, f.current_line));
     (void)o.Set("lineDefined", Napi::Number::New(env_, f.line_defined));
-    (void)o.Set("name", Napi::String::New(env_, f.name));
-    (void)o.Set("nameWhat", Napi::String::New(env_, f.name_what));
-    (void)o.Set("what", Napi::String::New(env_, f.what));
+    (void)o.Set("name", NewText(env_, f.name));
+    (void)o.Set("nameWhat", NewText(env_, f.name_what));
+    (void)o.Set("what", NewText(env_, f.what));
     (void)out.Set(static_cast<uint32_t>(i), o);
   }
   return out;
@@ -5419,12 +5926,8 @@ Napi::Value LuaContext::GetLocals(const Napi::CallbackInfo& info) {
       .ThrowAsJavaScriptException();
     return env_.Undefined();
   }
-  const int level = info[0].As<Napi::Number>().Int32Value();
-  if (level < 0) {
-    Napi::RangeError::New(env_, "level must be a non-negative integer")
-      .ThrowAsJavaScriptException();
-    return env_.Undefined();
-  }
+  int level = 0;
+  if (!ReadStackLevel(info[0].As<Napi::Number>(), level)) return env_.Undefined();
 
   // The conversion below runs registered from-Lua converters, i.e. user JS, so
   // the scope is not optional (CR-9 F1 / CR-13 F1).
@@ -5432,8 +5935,8 @@ Napi::Value LuaContext::GetLocals(const Napi::CallbackInfo& info) {
   std::optional<std::vector<lua_core::LuaRuntime::DebugVariable>> locals;
   try {
     locals = runtime_->GetLocals(level);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
   if (!locals) {
@@ -5446,11 +5949,12 @@ Napi::Value LuaContext::GetLocals(const Napi::CallbackInfo& info) {
     return env_.Undefined();
   }
 
+  const MapConversionScope conversion(this);
   Napi::Array out = Napi::Array::New(env_, locals->size());
   for (size_t i = 0; i < locals->size(); ++i) {
     const auto& var = (*locals)[i];
     const Napi::Object o = Napi::Object::New(env_);
-    (void)o.Set("name", Napi::String::New(env_, var.name));
+    (void)o.Set("name", NewText(env_, var.name));
     (void)o.Set("value", CoreToNapi(*var.value));
     (void)o.Set("index", Napi::Number::New(env_, var.index));
     (void)out.Set(static_cast<uint32_t>(i), o);
@@ -5468,20 +5972,16 @@ Napi::Value LuaContext::GetUpvalues(const Napi::CallbackInfo& info) {
       .ThrowAsJavaScriptException();
     return env_.Undefined();
   }
-  const int level = info[0].As<Napi::Number>().Int32Value();
-  if (level < 0) {
-    Napi::RangeError::New(env_, "level must be a non-negative integer")
-      .ThrowAsJavaScriptException();
-    return env_.Undefined();
-  }
+  int level = 0;
+  if (!ReadStackLevel(info[0].As<Napi::Number>(), level)) return env_.Undefined();
 
   // The conversion runs from-Lua converters, i.e. user JS (CR-9 F1 / CR-13 F1).
   const CallScope call_scope(this);
   std::optional<std::vector<lua_core::LuaRuntime::DebugVariable>> upvalues;
   try {
     upvalues = runtime_->GetUpvalues(level);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
   if (!upvalues) {
@@ -5491,11 +5991,12 @@ Napi::Value LuaContext::GetUpvalues(const Napi::CallbackInfo& info) {
     return env_.Undefined();
   }
 
+  const MapConversionScope conversion(this);
   Napi::Array out = Napi::Array::New(env_, upvalues->size());
   for (size_t i = 0; i < upvalues->size(); ++i) {
     const auto& var = (*upvalues)[i];
     const Napi::Object o = Napi::Object::New(env_);
-    (void)o.Set("name", Napi::String::New(env_, var.name));
+    (void)o.Set("name", NewText(env_, var.name));
     (void)o.Set("value", CoreToNapi(*var.value));
     (void)o.Set("index", Napi::Number::New(env_, var.index));
     (void)out.Set(static_cast<uint32_t>(i), o);
@@ -5515,13 +6016,7 @@ bool ReadDebugWriteArgs(const Napi::CallbackInfo& info, const std::string& metho
       "an index and a value").ThrowAsJavaScriptException();
     return false;
   }
-  const double raw_level = info[0].As<Napi::Number>().DoubleValue();
-  if (!(raw_level >= 0) || raw_level != std::trunc(raw_level) ||
-      raw_level > static_cast<double>(std::numeric_limits<int>::max())) {
-    Napi::RangeError::New(env, "level must be a non-negative integer")
-      .ThrowAsJavaScriptException();
-    return false;
-  }
+  if (!ReadStackLevel(info[0].As<Napi::Number>(), level)) return false;
   const double raw_index = info[1].As<Napi::Number>().DoubleValue();
   if (!(raw_index >= 1) || raw_index != std::trunc(raw_index) ||
       raw_index > static_cast<double>(std::numeric_limits<int>::max())) {
@@ -5529,7 +6024,6 @@ bool ReadDebugWriteArgs(const Napi::CallbackInfo& info, const std::string& metho
       "and get_upvalues() report it").ThrowAsJavaScriptException();
     return false;
   }
-  level = static_cast<int>(raw_level);
   index = static_cast<int>(raw_index);
   return true;
 }
@@ -5579,8 +6073,8 @@ Napi::Value LuaContext::SetLocal(const Napi::CallbackInfo& info) {
   try {
     result = runtime_->SetLocal(
       level, index, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[2])));
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
   ThrowDebugWriteRefusal(env_, result, "set_local", "local", level, index);
@@ -5601,8 +6095,8 @@ Napi::Value LuaContext::SetUpvalue(const Napi::CallbackInfo& info) {
   try {
     result = runtime_->SetUpvalue(
       level, index, std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(info[2])));
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
   ThrowDebugWriteRefusal(env_, result, "set_upvalue", "upvalue", level, index);
@@ -5637,8 +6131,8 @@ Napi::Value LuaContext::SetPrintHandler(const Napi::CallbackInfo& info) {
       print_handler_.Reset();
       runtime_->SetOutputHandler(nullptr);
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
   return env_.Undefined();
@@ -5668,7 +6162,7 @@ bool LuaContext::InstallReadHandler(const Napi::Function& fn) {
       Napi::Value format_js = env_.Undefined();
       if (format) {
         if (const auto* spec = std::get_if<std::string>(&format->value)) {
-          format_js = Napi::String::New(env_, *spec);
+          format_js = NewText(env_, *spec);
         } else if (const auto* count = std::get_if<double>(&format->value)) {
           format_js = Napi::Number::New(env_, *count);
         } else if (const auto* n = std::get_if<int64_t>(&format->value)) {
@@ -5704,6 +6198,9 @@ bool LuaContext::InstallReadHandler(const Napi::Function& fn) {
       if (result.IsBuffer() || result.IsTypedArray() || result.IsArrayBuffer()) {
         return BinaryBytesToString(result);
       }
+      if (result.IsPromise()) {
+        throw std::runtime_error("it returned a Promise, and io.read cannot wait for one");
+      }
       return result.ToString().Utf8Value();
     });
   // Not committed when the core refused to wire io.read: retaining the JS
@@ -5738,9 +6235,9 @@ Napi::Value LuaContext::SetReadHandler(const Napi::CallbackInfo& info) {
       runtime_->SetInputHandler(nullptr);
       read_handler_.Reset();
     }
-  } catch (const std::exception& e) {
+  } catch (const std::exception&) {
     // A core throw must not unwind past N-API (the H1 class, CR-6 F1).
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    ThrowCaught();
     return env_.Undefined();
   }
   return Napi::Boolean::New(env_, wired);
@@ -5753,7 +6250,7 @@ void LuaContext::InstallFileReader(const Napi::Function& fn) {
       const Napi::HandleScope scope(env_);
       Napi::Value result;
       try {
-        result = file_reader_.Call({Napi::String::New(env_, path)});
+        result = file_reader_.Call({NewText(env_, path)});
       } catch (const Napi::Error& e) {
         throw Napi::Error::New(env_, JsThrowMessage(e));  // see the read handler (CR-18 F2)
       }
@@ -5762,6 +6259,14 @@ void LuaContext::InstallFileReader(const Napi::Function& fn) {
       // a valid empty module, so it is not folded into the same answer.
       if (result.IsNull() || result.IsUndefined() || result.IsBoolean()) {
         return std::nullopt;
+      }
+      // Bytes are taken as bytes, for the reason the read handler gives: a host
+      // that reads its files as Buffers was answered with "114,101,…".
+      if (result.IsBuffer() || result.IsTypedArray() || result.IsArrayBuffer()) {
+        return BinaryBytesToString(result);
+      }
+      if (result.IsPromise()) {
+        throw std::runtime_error("it returned a Promise, and dofile cannot wait for one");
       }
       return result.ToString().Utf8Value();
     });
@@ -5781,8 +6286,8 @@ Napi::Value LuaContext::SetFileReader(const Napi::CallbackInfo& info) {
       file_reader_.Reset();
       runtime_->SetFileReader(nullptr);
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
   return env_.Undefined();
@@ -5807,8 +6312,8 @@ Napi::Value LuaContext::AddSearcher(const Napi::CallbackInfo& info) {
     // searchers table runs its __index/__len/__newindex here (CR-9 F1).
     const CallScope call_scope(this);
     runtime_->AddJsSearcher(name);
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
   js_callbacks_[name] = Napi::Persistent(info[0].As<Napi::Function>());
@@ -5848,17 +6353,18 @@ void LuaScriptAsyncWorker::OnOK() {
   const LuaContext::CallScope call_scope(context_);
 
   if (std::holds_alternative<std::string>(result_)) {
-    deferred_.Reject(Napi::Error::New(env, std::get<std::string>(result_)).Value());
+    deferred_.Reject(NewError(env, std::get<std::string>(result_)).Value());
     return;
   }
   // Marshalling can throw (e.g. a result string exceeding V8's maximum string
   // length). Unwinding out of OnOK is an uncaughtException with the promise
   // never settled; reject it instead (CR-8 F4, mirroring DriveAsync's guard).
   try {
-    deferred_.Resolve(context_->ResultsToJs(std::get<std::vector<lua_core::LuaPtr>>(result_)));
+    deferred_.Resolve(
+      context_->ResultsToPromiseValue(std::get<std::vector<lua_core::LuaPtr>>(result_)));
   } catch (const std::exception& e) {
-    deferred_.Reject(Napi::Error::New(env,
-      std::string("failed to convert async result: ") + e.what()).Value());
+    deferred_.Reject(NewError(env,
+      std::string("failed to convert async result: ") + lua_core::FailureText(e)).Value());
   }
 }
 
@@ -5876,16 +6382,17 @@ void LuaFileAsyncWorker::OnOK() {
   const LuaContext::CallScope call_scope(context_);
 
   if (std::holds_alternative<std::string>(result_)) {
-    deferred_.Reject(Napi::Error::New(env, std::get<std::string>(result_)).Value());
+    deferred_.Reject(NewError(env, std::get<std::string>(result_)).Value());
     return;
   }
   // See LuaScriptAsyncWorker::OnOK: a marshalling failure must reject, not
   // unwind (CR-8 F4).
   try {
-    deferred_.Resolve(context_->ResultsToJs(std::get<std::vector<lua_core::LuaPtr>>(result_)));
+    deferred_.Resolve(
+      context_->ResultsToPromiseValue(std::get<std::vector<lua_core::LuaPtr>>(result_)));
   } catch (const std::exception& e) {
-    deferred_.Reject(Napi::Error::New(env,
-      std::string("failed to convert async result: ") + e.what()).Value());
+    deferred_.Reject(NewError(env,
+      std::string("failed to convert async result: ") + lua_core::FailureText(e)).Value());
   }
 }
 
@@ -5918,14 +6425,33 @@ Napi::Value CreateSharedTable(const Napi::CallbackInfo& info) {
   return ctor.New({});
 }
 
+// The getter behind `ctor.prototype[property]`.
+Napi::Function PrototypeGetter(const Napi::Env env, const char* ctor, const char* property) {
+  const auto prototype =
+      env.Global().Get(ctor).As<Napi::Object>().Get("prototype").As<Napi::Object>();
+  const auto describe = env.Global().Get("Object").As<Napi::Object>()
+      .Get("getOwnPropertyDescriptor").As<Napi::Function>();
+  return describe.Call({prototype, Napi::String::New(env, property)})
+      .As<Napi::Object>().Get("get").As<Napi::Function>();
+}
+
 Napi::Object InitModule(const Napi::Env env, const Napi::Object exports) {
   const auto result = LuaContext::Init(env, exports);
   const Napi::Function shared_ctor = SharedTable::DefineSharedTable(env);
-  // Both constructors are kept alive here for the life of the addon instance;
+  const auto object_prototype =
+      env.Global().Get("Object").As<Napi::Object>().Get("prototype").As<Napi::Object>();
+  // The constructors are kept alive here for the life of the addon instance;
   // the SharedTable one is also what AsSharedTable checks against.
   env.SetInstanceData(new AddonData{
     Napi::Persistent(exports.Get("init").As<Napi::Function>()),
-    Napi::Persistent(shared_ctor)
+    Napi::Persistent(shared_ctor),
+    Napi::Persistent(
+      env.Global().Get("Reflect").As<Napi::Object>().Get("set").As<Napi::Function>()),
+    Napi::Persistent(object_prototype),
+    Napi::Persistent(object_prototype.Get("toString").As<Napi::Function>()),
+    Napi::Persistent(PrototypeGetter(env, "Map", "size")),
+    Napi::Persistent(PrototypeGetter(env, "Set", "size")),
+    Napi::Persistent(PrototypeGetter(env, "RegExp", "source"))
   });
   (void)result.Set("createSharedTable",
     Napi::Function::New(env, CreateSharedTable, "createSharedTable"));
@@ -5944,8 +6470,20 @@ bool LuaContext::IsOnConversionPath(const Napi::Value& v) const {
                      [&v](const auto& seen) { return seen.StrictEquals(v); });
 }
 
-lua_core::LuaValue LuaContext::NapiToCoreInstance(const Napi::Value& value, int depth) {
-  if (depth > 0) return NapiToCoreImpl(value, depth);
+// NapiToCoreImpl from the top. A getter or a trap can throw anything, and what()
+// is empty for a throw that is not an Error, so every caller that puts it in a
+// message would report nothing. An object thrown is left as it is.
+lua_core::LuaValue LuaContext::ConvertNamingThrow(const Napi::Value& value) {
+  try {
+    return NapiToCoreImpl(value, 0);
+  } catch (const Napi::Error& e) {
+    if (e.Value().IsObject()) throw;
+    throw Napi::Error::New(env_, JsThrowMessage(e));
+  }
+}
+
+lua_core::LuaValue LuaContext::NapiToCoreInstance(const Napi::Value& value) {
+  const StateHold hold(this);
   // Top-level conversion: if it aborts partway (a sibling value throwing after
   // a function was already registered), sweep the reclaimable entries it
   // minted — they will never be pushed and would otherwise live until context
@@ -5955,7 +6493,7 @@ lua_core::LuaValue LuaContext::NapiToCoreInstance(const Napi::Value& value, int 
   // A fresh cycle-detection path per logical tree: a converter re-entering here
   // is converting something else, and a value in both trees is not a cycle.
   const ConversionPathScope path(this);
-  lua_core::LuaValue result = NapiToCoreImpl(value, 0);
+  lua_core::LuaValue result = ConvertNamingThrow(value);
   // Success: hand the names to any enclosing method-level scope, which may
   // still discard this value. A throw instead leaves them for the collector's
   // destructor to sweep.
@@ -6022,6 +6560,24 @@ lua_core::LuaValue NumberToCore(const double num) {
 
 }  // namespace
 
+// Puts back the record of an instance that Lua has let go of and JavaScript has
+// not: the record goes with the last userdata, and the object is still an
+// instance. Without this it crossed back as a plain table, with no methods.
+// False if this state has no such class.
+bool LuaContext::ReadmitInstance(const Napi::Object& obj, const int ref_id,
+                                 const std::string& class_name) {
+  const auto it = class_accessors_.find(class_name);
+  // Its own markers only: an object that inherits them is not the instance.
+  if (it == class_accessors_.end() || !obj.HasOwnProperty("__luaClassRef")) return false;
+  UserdataEntry entry;
+  entry.object = Napi::Persistent(obj);
+  entry.readable = it->second.readable;
+  entry.writable = it->second.writable;
+  entry.class_name = class_name;
+  js_userdata_[ref_id] = std::move(entry);
+  return true;
+}
+
 // A registered class instance round-tripping back to Lua, recognised by its
 // `__luaClass*` markers. nullopt for anything else — including a *foreign*
 // instance, which deliberately falls through to a deep copy (M6).
@@ -6065,10 +6621,12 @@ std::optional<lua_core::LuaValue> LuaContext::ClassInstanceMarkerToCore(
     const bool owned = id_matches && owner_ptr == runtime_.get();
     if (owned && r.IsNumber() && cn.IsString()) {
       const int ref_id = r.As<Napi::Number>().Int32Value();
-      if (js_userdata_.find(ref_id) != js_userdata_.end()) {
+      const std::string class_name = cn.As<Napi::String>().Utf8Value();
+      if (js_userdata_.find(ref_id) != js_userdata_.end() ||
+          ReadmitInstance(obj, ref_id, class_name)) {
         return lua_core::LuaValue::from(lua_core::LuaUserdataRef(
           ref_id, runtime_->RawState(), /*is_opaque=*/false, LUA_NOREF,
-          /*is_proxy=*/false, cn.As<Napi::String>().Utf8Value()));
+          /*is_proxy=*/false, class_name));
       }
     }
     // A foreign class instance still deep-copies, and that is deliberate
@@ -6203,7 +6761,7 @@ std::optional<lua_core::LuaValue> LuaContext::ApplyTypeConverters(const Napi::Va
     // (CR-18 F2).
     try {
       if (match.Call({value}).ToBoolean().Value()) {
-        return NapiToCoreInstance(convert.Call({value}), depth + 1);
+        return NapiToCoreImpl(convert.Call({value}), depth + 1);
       }
     } catch (const Napi::Error& e) {
       throw Napi::Error::New(env_, JsThrowMessage(e));
@@ -6261,22 +6819,24 @@ lua_core::LuaValue LuaContext::ObjectToCore(const Napi::Value& value, const int 
   // one-way. The default is untouched: "keys are stringified, matching
   // plain-object behaviour" is documented, and a caller relying on it would
   // break.
-  if (table_as_map_ && IsInstanceOfGlobal(value, "Map")) {
+  const BuiltinKind kind = BuiltinKindOf(value);
+  if (table_as_map_ && kind == BuiltinKind::Map) {
     return MapToTableRef(value.As<Napi::Object>(), depth);
   }
 
   // B1: common built-in JS types (binary data, Date, Map, Set, RegExp)
-  if (auto builtin = ConvertBuiltinType(value, depth,
-        [this](const Napi::Value& v, const int d) { return NapiToCoreInstance(v, d); })) {
+  if (auto builtin = ConvertBuiltinType(value, kind, depth,
+        strict_conversion_,
+        [this](const Napi::Value& v, const int d) { return NapiToCoreImpl(v, d); })) {
     return std::move(*builtin);
   }
 
-  if (value.IsArray()) {
-    const auto arr = value.As<Napi::Array>();
+  if (kind == BuiltinKind::Array) {
+    const auto arr = value.As<Napi::Object>();
     lua_core::LuaArray core_arr;
-    core_arr.reserve(arr.Length());
-    for (uint32_t i = 0; i < arr.Length(); ++i) {
-      core_arr.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(arr.Get(i), depth + 1)));
+    if (value.IsArray()) core_arr.reserve(ArrayLength(value));  // a Proxy can say anything
+    for (uint32_t i = 0; i < ArrayLength(value); ++i) {
+      core_arr.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreImpl(arr.Get(i), depth + 1)));
     }
     return lua_core::LuaValue::from(std::move(core_arr));
   }
@@ -6286,7 +6846,7 @@ lua_core::LuaValue LuaContext::ObjectToCore(const Napi::Value& value, const int 
   for (uint32_t i = 0; i < keys.Length(); i++) {
     const Napi::Value key = keys[i];
     std::string key_str = key.ToString().Utf8Value();
-    tbl.emplace(std::move(key_str), std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(obj.Get(key), depth + 1)));
+    tbl.emplace(std::move(key_str), std::make_shared<lua_core::LuaValue>(NapiToCoreImpl(obj.Get(key), depth + 1)));
   }
   return lua_core::LuaValue::from(std::move(tbl));
 }
@@ -6345,9 +6905,29 @@ lua_core::LuaValue LuaContext::NapiToCoreImpl(const Napi::Value& value, int dept
 Napi::Value LuaContext::ResultsToJs(const std::vector<lua_core::LuaPtr>& values) {
   if (values.empty()) return env_.Undefined();
   if (values.size() == 1) return CoreToNapi(*values[0]);
+  const StateHold hold(this);
+  const MapConversionScope conversion(this);
   const Napi::Array array = Napi::Array::New(env_, values.size());
   for (size_t i = 0; i < values.size(); ++i) array.Set(i, CoreToNapi(*values[i]));
   return array;
+}
+
+// ResultsToJs, for a result that a promise will be resolved with. JavaScript
+// takes any object with a callable `then` for a promise itself, and calls it:
+// a Lua table with a function in that field was called, never answered, and the
+// caller waited for ever. There is no way to deliver one, so this refuses it.
+Napi::Value LuaContext::ResultsToPromiseValue(const std::vector<lua_core::LuaPtr>& values) {
+  const Napi::Value result = ResultsToJs(values);
+  if (values.size() != 1 || !result.IsObject()) return result;
+  const auto* table = std::get_if<lua_core::LuaTable>(&values[0]->value);
+  if (table == nullptr || table->count("then") == 0) return result;
+  const StateHold hold(this);  // a from-Lua converter may have made the object
+  if (result.As<Napi::Object>().Get("then").IsFunction()) {
+    throw Napi::Error::New(env_,
+      "the returned table has a function in its field 'then', so JavaScript would "
+      "take it for a Promise; return it inside another table");
+  }
+  return result;
 }
 
 // Converts a Lua value to JS, then gives the registered Lua->JS converters
@@ -6399,7 +6979,7 @@ lua_core::LuaValue LuaContext::MapToTableRef(const Napi::Object& map, const int 
   try {
     ref = runtime_->CreateTable();
   } catch (const std::exception& e) {
-    throw Napi::Error::New(env_, e.what());
+    throw NewError(env_, lua_core::FailureText(e));
   }
   lua_core::LuaTableRef handle(ref, runtime_->RawState());
   for (uint32_t i = 0; i < entries.Length(); ++i) {
@@ -6412,11 +6992,20 @@ lua_core::LuaValue LuaContext::MapToTableRef(const Napi::Object& map, const int 
         "cannot be a Lua table key this API can address");
     }
     const auto val = std::make_shared<lua_core::LuaValue>(
-      NapiToCoreInstance(pair.Get(static_cast<uint32_t>(1)), depth + 1));
+      NapiToCoreImpl(pair.Get(static_cast<uint32_t>(1)), depth + 1));
+    // The one field write that does not go through PushMapValue, whose rule and
+    // reason this is.
+    if (strict_conversion_ &&
+        std::holds_alternative<std::monostate>(val->value)) {
+      throw std::runtime_error(
+        "strict conversion: null/undefined at Map key \"" + k.ToString().Utf8Value() +
+        "\" becomes a Lua nil, which removes the key rather than storing a "
+        "value. Omit it, or use false.");
+    }
     try {
       runtime_->SetTableFieldKeyed(ref, key, val);
     } catch (const std::exception& e) {
-      throw Napi::Error::New(env_, e.what());
+      throw NewError(env_, lua_core::FailureText(e));
     }
   }
   return lua_core::LuaValue::from(std::move(handle));
@@ -6446,11 +7035,17 @@ Napi::Value LuaContext::TableRefToMap(const lua_core::LuaTableRef& ref, const in
   // class again, this time for an OOM under `maxMemory` rather than for a deep
   // table. The depth guard above had already been caught aborting; this is the
   // same hazard on the same path, found by the machine rather than by a crash.
+  //
+  // Asked of the state the ref belongs to, which in a finalizer that reset() set
+  // off is the retired one (see RefForThisRuntime): the same number in the new
+  // state's registry is some other table.
+  const auto* const runtime = lua_core::detail::OwningRuntime(ref.L);
+  if (runtime == nullptr) throw Napi::Error::New(env_, "table reference has been released");
   std::vector<std::pair<lua_core::LuaPtr, lua_core::LuaPtr>> pairs;
   try {
-    pairs = runtime_->TablePairs(ref.ref);
+    pairs = runtime->TablePairs(ref.ref, map_conversion_);
   } catch (const std::exception& e) {
-    throw Napi::Error::New(env_, e.what());
+    throw NewError(env_, lua_core::FailureText(e));
   }
   const Napi::Array entries = Napi::Array::New(env_, pairs.size());
   for (size_t i = 0; i < pairs.size(); ++i) {
@@ -6463,7 +7058,7 @@ Napi::Value LuaContext::TableRefToMap(const lua_core::LuaTableRef& ref, const in
     const lua_core::LuaValue& val = *pairs[i].second;
     if (std::holds_alternative<lua_core::LuaTableRef>(val.value)) {
       const auto& nested = std::get<lua_core::LuaTableRef>(val.value);
-      if (!runtime_->RefHasMetatable(nested.ref)) {
+      if (!runtime->RefHasMetatable(nested.ref)) {
         (void)entry.Set(static_cast<uint32_t>(1), TableRefToMap(nested, depth + 1));
         (void)entries.Set(static_cast<uint32_t>(i), entry);
         continue;
@@ -6482,6 +7077,7 @@ Napi::Value LuaContext::TableRefToMap(const lua_core::LuaTableRef& ref, const in
 }
 
 Napi::Value LuaContext::CoreToNapi(const lua_core::LuaValue& value) {
+  const StateHold hold(this);
   Napi::Value result = CoreToNapiBuiltin(value);
   if (from_lua_converters_.empty()) return result;
   if (!result.IsObject() || result.IsFunction()) return result;
@@ -6600,7 +7196,7 @@ Napi::Value LuaContext::StringToNapi(const std::string& v) {
     // Value, so `return x;` is exact for them.
     return {env_, bytes};
   }
-  return Napi::String::New(env_, v);
+  return NewText(env_, v);
 }
 
 // A sequence, converted element by element.
@@ -6616,7 +7212,7 @@ Napi::Value LuaContext::ArrayToNapi(const lua_core::LuaArray& v) {
 Napi::Value LuaContext::TableToNapi(const lua_core::LuaTable& v) {
   Napi::Object obj = Napi::Object::New(env_);
   for (const auto& [k, val] : v) {
-    obj.Set(k, CoreToNapi(*val));
+    SetField(obj, k, CoreToNapi(*val));
   }
   return obj;
 }
@@ -6680,7 +7276,10 @@ Napi::Value LuaContext::TableRefToNapi(const lua_core::LuaTableRef& v) {
   // its real keys. A metatabled table is a live Proxy in every mode and
   // falls through: the option governs how a table is *converted*, and a
   // metatabled one deliberately is not.
-  if (table_as_map_ && !runtime_->RefHasMetatable(v.ref)) {
+  const auto* const runtime = table_as_map_ ? lua_core::detail::OwningRuntime(v.L) : nullptr;
+  if (runtime != nullptr && !runtime->RefHasMetatable(v.ref)) {
+    if (map_conversion_ != nullptr) return TableRefToMap(v, 0);
+    const MapConversionScope conversion(this);
     return TableRefToMap(v, 0);
   }
 
@@ -6724,6 +7323,9 @@ Napi::Value LuaContext::TableRefToNapi(const lua_core::LuaTableRef& v) {
   add_trap("has", TableRefHasTrap);
   add_trap("ownKeys", TableRefOwnKeysTrap);
   add_trap("getOwnPropertyDescriptor", TableRefGetOwnPropertyDescriptorTrap);
+  add_trap("deleteProperty", TableRefDeletePropertyTrap);
+  add_trap("defineProperty", TableRefDefinePropertyTrap);
+  add_trap("preventExtensions", TableRefPreventExtensionsTrap);
 
   // Create Proxy
   const auto proxy_ctor = env_.Global().Get("Proxy").As<Napi::Function>();
@@ -6846,7 +7448,20 @@ Napi::Value CoroIteratorNext(const Napi::CallbackInfo& info) {
   }
   if (state->done) return CoroIterResult(env, env.Undefined(), true);
 
+  // First, ahead of the status probe: a worker thread may be running this very
+  // coroutine, and the probe reads its call stack.
+  if (state->context->IsBusy()) {
+    Napi::Error::New(env, "Lua context is busy with an async operation")
+      .ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+
   const Napi::Object coro = state->coro.Value();
+
+  // Same outermost-entry bookkeeping resume() does (L7), opened above the marker
+  // read, the argument handling and the resume it feeds — ResumeCoroutineObject
+  // converts those arguments through user JS (CR-13 F1).
+  const LuaContext::CallScope scope(state->context);
 
   // A coroutine that is already dead — exhausted by an earlier loop, or driven
   // to completion by hand — simply ends the iteration, rather than surfacing
@@ -6862,17 +7477,6 @@ Napi::Value CoroIteratorNext(const Napi::CallbackInfo& info) {
     state->done = true;
     return CoroIterResult(env, env.Undefined(), true);
   }
-
-  if (state->context->IsBusy()) {
-    Napi::Error::New(env, "Lua context is busy with an async operation")
-      .ThrowAsJavaScriptException();
-    return env.Undefined();
-  }
-
-  // Same outermost-entry bookkeeping resume() does (L7), opened above the
-  // argument handling and the resume it feeds — ResumeCoroutineObject converts
-  // those arguments through user JS (CR-13 F1).
-  const LuaContext::CallScope scope(state->context);
 
   // `next(v)` forwards its arguments as the resume values, so a caller can feed
   // a generator-style coroutine from JS.
@@ -6963,7 +7567,7 @@ Napi::Value CoroAsyncIteratorNext(const Napi::CallbackInfo& info) {
   };
   const auto rejected = [&env](const std::string& msg) -> Napi::Value {
     const auto d = Napi::Promise::Deferred::New(env);
-    d.Reject(Napi::Error::New(env, msg).Value());
+    d.Reject(NewError(env, msg).Value());
     return d.Promise();
   };
 
@@ -6972,17 +7576,36 @@ Napi::Value CoroAsyncIteratorNext(const Napi::CallbackInfo& info) {
                     (state ? state->liveness.DeadReason()
                            : "its Lua context has been destroyed"));
   }
+  // A context that nothing refers to any more is collected before its finalizer
+  // runs, and until then it still reads as live. A run started in between has
+  // nothing to root, so the finalizer took the context away under it and the
+  // promise never settled. Held from here, it cannot go.
+  const Napi::Object self = state->context->Value();
+  if (self.IsEmpty()) {
+    return rejected("Lua coroutine is not usable: its Lua context has been destroyed");
+  }
   if (state->done) return settled(CoroIterResult(env, env.Undefined(), true));
+
+  // As CoroIteratorNext: ahead of the status probe, which reads the thread. Not
+  // marked done, so the cursor works again once the context is free.
+  if (state->context->IsBusy()) return rejected(kAsyncBusyMessage);
 
   const Napi::Object coro = state->coro.Value();
 
   // An already-dead coroutine ends the iteration rather than surfacing Lua's
   // "cannot resume dead coroutine" — see CoroIteratorNext for the branding note.
-  if (const auto* thread_data =
-        TaggedData<LuaThreadData>(coro.Get("_coroutine"), lua_tags::kThreadData);
-      thread_data && thread_data->thread_ref.ref != LUA_NOREF &&
+  // Scoped to the probe: the marker read is user JS, and the status read after it
+  // needs the state that JS could otherwise have retired.
+  bool dead = false;
+  {
+    const LuaContext::CallScope scope(state->context);
+    const auto* thread_data =
+      TaggedData<LuaThreadData>(coro.Get("_coroutine"), lua_tags::kThreadData);
+    dead = thread_data && thread_data->thread_ref.ref != LUA_NOREF &&
       lua_core::LuaRuntime::GetCoroutineStatus(thread_data->thread_ref) ==
-        lua_core::CoroutineStatus::Dead) {
+        lua_core::CoroutineStatus::Dead;
+  }
+  if (dead) {
     state->done = true;
     return settled(CoroIterResult(env, env.Undefined(), true));
   }
@@ -6996,11 +7619,11 @@ Napi::Value CoroAsyncIteratorNext(const Napi::CallbackInfo& info) {
   // execute_async scopes only its chunk load (CR-10 F1). The argument conversion
   // inside ResumeCoroutineObjectAsync opens its own collector.
   //
-  // No busy check here either, unlike CoroIteratorNext: ResumeCoroutineObjectAsync
-  // makes it, and answers with a rejected promise — which the `then` below
-  // passes through without calling the mapper, so `done` stays false.
+  // ResumeCoroutineObjectAsync repeats the busy check at its commit point and
+  // answers with a rejected promise — which the `then` below passes through
+  // without calling the mapper, so `done` stays false.
   const Napi::Value promise =
-    state->context->ResumeCoroutineObjectAsync(coro, args, state->context->Value());
+    state->context->ResumeCoroutineObjectAsync(coro, args, self);
   if (env.IsExceptionPending()) {
     state->done = true;  // a broken cursor must not be resumable
     return env.Undefined();
@@ -7222,6 +7845,9 @@ LuaFunctionData* LuaFunctionDataFrom(const Napi::Value& value) {
 // without being re-sourced as text.
 Napi::Value LuaContext::CreateCoroutine(const Napi::CallbackInfo& info) {
   if (RejectIfBusy()) return env_.Undefined();
+  // Above both branches: the marker read in the first is as much user JS as the
+  // chunkName read in the second.
+  const CallScope call_scope(this);
 
   std::optional<lua_core::LuaFunctionRef> func_ref;
 
@@ -7259,7 +7885,6 @@ Napi::Value LuaContext::CreateCoroutine(const Napi::CallbackInfo& info) {
 
     // Execute script and get function
     const std::string script = info[0].As<Napi::String>().Utf8Value();
-    const CallScope call_scope(this);
     std::string chunk_name;
     if (!ParseChunkName(info, 1, "create_coroutine()", chunk_name)) return env_.Undefined();
 
@@ -7279,7 +7904,7 @@ Napi::Value LuaContext::CreateCoroutine(const Napi::CallbackInfo& info) {
 
   auto result = runtime_->CreateCoroutine(*func_ref);
   if (std::holds_alternative<std::string>(result)) {
-    Napi::Error::New(env_, std::get<std::string>(result)).ThrowAsJavaScriptException();
+    NewError(env_, std::get<std::string>(result)).ThrowAsJavaScriptException();
     return env_.Undefined();
   }
 
@@ -7356,10 +7981,10 @@ Napi::Value LuaContext::CloseCoroutine(const Napi::CallbackInfo& info) {
   std::optional<std::string> err;
   try {
     err = runtime_->CloseCoroutine(thread_data->thread_ref);
-  } catch (const std::exception& e) {
+  } catch (const std::exception&) {
     // A __close handler can reach the host, so this inherits the whole
     // exception surface a resume has; it must not unwind past N-API (H1).
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+    ThrowCaught();
     return env_.Undefined();
   }
 
@@ -7409,7 +8034,7 @@ Napi::Value LuaContext::ResumeCoroutineObjectAsync(
     const Napi::Object& self) {
   const auto reject = [this](const std::string& msg) -> Napi::Value {
     const auto deferred = Napi::Promise::Deferred::New(env_);
-    deferred.Reject(Napi::Error::New(env_, msg).Value());
+    deferred.Reject(NewError(env_, msg).Value());
     return deferred.Promise();
   };
 
@@ -7467,7 +8092,7 @@ Napi::Value LuaContext::ResumeCoroutineObjectAsync(
       args.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(arg)));
     }
   } catch (const std::exception& e) {
-    return reject(e.what());
+    return reject(lua_core::FailureText(e));
   }
   }  // CallScope closes here — nothing below runs user JS before the drive
 
@@ -7475,10 +8100,11 @@ Napi::Value LuaContext::ResumeCoroutineObjectAsync(
   // conversion above ran user JS, which may have started a run of its own.
   if (IsBusy()) return reject(kAsyncBusyMessage);
 
-  // Borrowed, not owned: async_co_ stays disengaged so FinishAsync releases
-  // nothing, and the coroutine object is rooted for the run because
-  // async_borrowed_ points into data owned by that object's External finalizer.
-  async_borrowed_ = thread_data;
+  // Borrowed, not owned: async_co_ stays disengaged, so FinishAsync releases
+  // nothing. This is a share of the thread's registry slot rather than a pointer
+  // into the caller's object: `_coroutine` can be deleted from that object, or
+  // answered by a getter, so rooting the object does not keep the thread alive.
+  async_borrowed_.emplace(thread_data->thread_ref);
   async_coro_obj_ = Napi::Persistent(coro_obj);
   async_coroutine_mode_ = true;
   // `self` is the context wrapper, not the coroutine: async_self_ref_ exists to
@@ -7531,8 +8157,8 @@ Napi::Value LuaContext::ResumeCoroutineObject(const Napi::Object& coro_obj,
     for (const auto& arg : args_js) {
       args.push_back(std::make_shared<lua_core::LuaValue>(NapiToCoreInstance(arg)));
     }
-  } catch (const std::exception& e) {
-    Napi::Error::New(env_, e.what()).ThrowAsJavaScriptException();
+  } catch (const std::exception&) {
+    ThrowCaught();
     return env_.Undefined();
   }
 
@@ -7551,6 +8177,10 @@ Napi::Value LuaContext::CoroutineResultToJs(
     lua_core::CoroutineStatus status,
     const std::vector<lua_core::LuaPtr>& values,
     const std::optional<std::string>& error) {
+  // Held for the writes to `coro_obj` too: it is the caller's object, so
+  // `status` can be a setter.
+  const StateHold hold(this);
+  const MapConversionScope conversion(this);
   const Napi::Object result_obj = Napi::Object::New(env_);
 
   const std::string status_str = CoroutineStatusName(status);
@@ -7573,7 +8203,7 @@ Napi::Value LuaContext::CoroutineResultToJs(
     // coroutine API surfaces the error as a string, so the reconstructed Error
     // object LuaErrorToJsValue returns is intentionally discarded.
     (void)LuaErrorToJsValue(error.value());
-    result_obj.Set("error", Napi::String::New(env_, error.value()));
+    result_obj.Set("error", ErrorText(env_, error.value()));
   }
 
   return result_obj;

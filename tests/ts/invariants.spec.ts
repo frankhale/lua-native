@@ -24,6 +24,8 @@ import {
   score, mappedCoverage, valueBearingTypes, methodSignatures, inboundMarkers,
   hostCallbackMembers, hostReachingCoreMethods,
 } from '../../tools/invariants/surface-census.mjs';
+import { functionsIn } from '../../tools/invariants/guarded-paths.mjs';
+import { conversionMetering, raisingCalls, reentryGuarding } from '../../tools/invariants/root-causes.mjs';
 
 // Wraps a body in a function definition the scanner will pick up, and returns
 // whether the marker call `boom()` is scored as inside a try block.
@@ -212,6 +214,89 @@ describe('surface census: positive controls', () => {
     // 23 and missed the print, io, dofile and searcher bridges.
     expect(reaching.has('Indirect')).toBe(true);
     expect(reaching.has('Unrelated')).toBe(false);
+  });
+});
+
+// The three root causes, each given source that has the bug and the same source
+// with the fix. What must not happen is a scan that passes both.
+describe('root causes: positive controls', () => {
+  type Rows = Record<string, unknown>;
+  const reentry = (src: string): Rows =>
+    reentryGuarding({ fns: functionsIn(src), covered: {}, rulings: {} });
+  const raising = (src: string): Rows =>
+    raisingCalls({ fns: functionsIn(src), rulings: {}, trusted: {} });
+  const metering = (src: string): Rows =>
+    conversionMetering({ fns: functionsIn(src), covered: {} });
+  const flagged = (rows: Rows) =>
+    Object.keys(rows).filter((k) => /^(EXPOSED|UNCHECKED|UNRESERVED)/.test(String(rows[k])));
+
+  it('sees user JS that runs before the claim is opened', () => {
+    const read = 'const auto v = obj.Get("chunkName");';
+    const claim = 'const CallScope scope(this);';
+    expect(flagged(reentry(`void Door() {\n  ${read}\n  ${claim}\n}\n`))).toEqual(['Door -> Get']);
+    expect(flagged(reentry(`void Door() {\n  ${claim}\n  ${read}\n}\n`))).toEqual([]);
+  });
+
+  it('ends a claim with the block it was opened in', () => {
+    const src = 'void Door() {\n  {\n    const CallScope scope(this);\n    obj.Get("a");\n  }\n  obj.Has("b");\n}\n';
+    expect(flagged(reentry(src))).toEqual(['Door -> Has']);
+  });
+
+  it('follows a read through a helper to the entry points that reach it', () => {
+    const helper = 'int Helper() {\n  return obj.Get("a");\n}\n\n';
+    const guarded = 'void Guarded() {\n  const StateHold hold(this);\n  Helper();\n}\n\n';
+    expect(flagged(reentry(helper + guarded))).toEqual([]);
+    const rows = reentry(`${helper}${guarded}void Bare() {\n  Helper();\n}\n`);
+    expect(rows['Helper -> Get']).toBe('EXPOSED via Bare');
+  });
+
+  it('sees a run started or ended after user JS without looking again', () => {
+    const body = (check: string) =>
+      `void Door() {\n  const CallScope scope(this);\n  obj.Get("a");\n${check}  is_busy_ = true;\n}\n`;
+    expect(flagged(reentry(body('')))).toEqual(['Door: is_busy_ = true after user JS']);
+    expect(flagged(reentry(body('  if (IsBusy()) return;\n')))).toEqual([]);
+    const settle = (check: string) =>
+      `void Settle() {\n  const StateHold hold(this);\n  obj.Get("a");\n${check}  FinishAsync();\n}\n`;
+    expect(flagged(reentry(settle('')))).toEqual(['Settle: FinishAsync after user JS']);
+    expect(flagged(reentry(settle('  if (AsyncRunSuperseded(gen)) return;\n')))).toEqual([]);
+  });
+
+  it('does not carry user JS past a branch that returned', () => {
+    const src = 'void Door() {\n  const CallScope scope(this);\n  if (a) {\n    obj.Get("a");\n    return;\n  }\n  FinishAsync();\n}\n';
+    expect(flagged(reentry(src))).toEqual([]);
+  });
+
+  it('sees a raising Lua call outside a protected one', () => {
+    expect(flagged(raising('void Set() {\n  lua_pushstring(L_, name);\n}\n'))).toEqual(['Set -> lua_pushstring']);
+    expect(flagged(raising('void Set() {\n  RunProtected([&]() { lua_pushstring(L_, name); });\n}\n'))).toEqual([]);
+    expect(flagged(raising('int Frame(lua_State* L) {\n  lua_pushstring(L, name);\n  return 1;\n}\n'))).toEqual([]);
+  });
+
+  it('accepts a string read only where the type was asked first', () => {
+    expect(flagged(raising('void Text() {\n  lua_tostring(L_, -1);\n}\n'))).toEqual(['Text -> lua_tostring']);
+    expect(flagged(raising('void Text() {\n  if (lua_type(L_, -1) == LUA_TSTRING) lua_tostring(L_, -1);\n}\n'))).toEqual([]);
+  });
+
+  it('sees a loop that leaves values on a stack nobody reserved', () => {
+    const loop = 'for (int i = 0; i < n; ++i) lua_pushnil(L);';
+    const row = 'a loop that leaves values: Fill';
+    expect(raising(`int Fill(lua_State* L) {\n  ${loop}\n  return n;\n}\n`)[row]).toBe('UNRESERVED');
+    expect(raising(`int Fill(lua_State* L) {\n  luaL_checkstack(L, n, "x");\n  ${loop}\n  return n;\n}\n`)[row]).toBe('RESERVED');
+    expect(raising(`void Fill(lua_State* L) {\n  ${loop}\n}\n\nint Outer(lua_State* L) {\n  luaL_checkstack(L, n, "x");\n  Fill(L);\n  return n;\n}\n`)[row]).toBe('RESERVED BY Outer');
+    expect(raising('int Fill(lua_State* L) {\n  while (i < n) {\n    lua_pushnil(L);\n    lua_pop(L, 1);\n  }\n  return 0;\n}\n')[row]).toBeUndefined();
+  });
+
+  it('sees a copy out of Lua that no meter counts', () => {
+    expect(flagged(metering('void Read() {\n  out = ToLuaValue(L_, -1);\n}\n'))).toEqual(['Read -> ToLuaValue']);
+    expect(flagged(metering('void Read() {\n  const ConversionMeter meter(this);\n  out = ToLuaValue(L_, -1);\n}\n'))).toEqual([]);
+  });
+
+  it('reports a ruling that no longer refers to anything', () => {
+    const rows = reentryGuarding({
+      fns: functionsIn('void Door() {\n}\n'), covered: { Gone: 'why' }, rulings: { 'Door -> Get': 'why' },
+    }) as Rows;
+    expect(rows['ruling: Door -> Get']).toBe('STALE RULING');
+    expect(rows['covered: Gone']).toBe('STALE RULING');
   });
 });
 

@@ -1126,9 +1126,11 @@ the initial implementation simple.
 The existing `GetTableField` and `SetTableField` methods already handle
 integer key detection (they parse the string key as an integer if possible
 and use `lua_geti`/`lua_seti` for numeric keys). The `LuaTableHandle.get()`
-and `set()` methods accept `string | number`, converting numbers to strings
-before passing to the core layer. This leverages the existing integer
-detection logic.
+and `set()` methods do **not** go through that detection. They pass an
+explicitly typed key (`TableKey`, via `GetTableFieldKeyed`/`SetTableFieldKeyed`):
+a JS number is an integer key when it is integral and a float key otherwise, a
+JS string is always a string key, and a boolean is a boolean key. So
+`handle.get("123")` and `handle.get(123)` address different fields.
 
 ---
 

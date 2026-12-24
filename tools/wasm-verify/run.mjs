@@ -20,8 +20,8 @@
 //      not pass and is not ledgered is red; a ledgered test that passes, or is
 //      gone, is STALE.
 //
-// **What it is not.** It is not an eleventh search. It finds nothing by
-// itself: the suite and the ten instruments do the searching, and this is the
+// **What it is not.** It is not one more search. It finds nothing by
+// itself: the suite and the thirteen instruments do the searching, and this is the
 // rule for reading their answer on the second target.
 //
 // Exit 0 means: the controls fired, the ledger is well formed, every probe
@@ -266,6 +266,9 @@ const HARNESSES = [
   ['exec-parity', ['tools/exec-parity/run.mjs']],
   ['cross-context', ['tools/cross-context/run.mjs']],
   ['capability-matrix', ['tools/capability-matrix/run.mjs']],
+  ['reentry-matrix', ['tools/reentry-matrix/run.mjs']],
+  ['oom-sweep', ['tools/oom-sweep/run.mjs']],
+  ['conversion-limits', ['tools/conversion-limits/run.mjs']],
   // An unoptimised module's cost per crossing swamps the work this one's
   // control injects, so it refuses on the debug build. Always the release one.
   ['crossing-cost', ['tools/crossing-cost/run.mjs'], { target: 'wasm-release' }],

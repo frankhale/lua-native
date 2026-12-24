@@ -15,6 +15,30 @@
 // report a clean column that searched nothing. `proves` must demonstrate the
 // configuration is in effect before its cells are counted.
 
+// Every function in `io` and `os`, asked whether it is closed or ruled to be no
+// door to the disk. The list of closed ones was written by hand, and
+// `io.tmpfile` was not on it: a script under `filesystem: 'deny'` could fill the
+// disk until December 2026. Here the libraries say what there is, so a function
+// on neither list comes back by name and the config's cells do not count.
+//
+// The refusal has to be the policy's own. The path does not exist, so that a
+// door left open fails for that reason instead and is told apart by it.
+const EVERY_FILE_FUNCTION = `
+  local no_door = { io = 'close flush read write popen type', os = 'clock date difftime execute exit getenv setlocale time' }
+  local function unruled()
+    local found = {}
+    for _, lib in ipairs({ 'io', 'os' }) do
+      for name, fn in pairs(_G[lib]) do
+        if type(fn) == 'function' and not (' ' .. no_door[lib] .. ' '):find(' ' .. name .. ' ', 1, true) then
+          local ok, first, second = pcall(fn, '/lua-native/no/such/file', '/lua-native/no/such/file')
+          local why = tostring(ok and second or first)
+          if not why:find('filesystem access denied', 1, true) then found[#found + 1] = lib .. '.' .. name end
+        end
+      end
+    end
+    return table.concat(found, ' ')
+  end`;
+
 export const CONFIGS = [
   {
     id: 'all',
@@ -103,11 +127,13 @@ export const CONFIGS = [
       // `pcall(...) == false` and failed here — correctly: it was pinning the
       // wrong contract, and the run refused to count the config's cells rather
       // than scoring them against a claim nobody had checked.
-      describe: 'the strongest door refuses: package.loadlib linked a native library until today',
+      describe: 'the strongest door refuses (package.loadlib linked a native library until T2), and '
+        + 'so does every function of io and os that opens or changes a file',
       run: (lua) => lua.execute_script(
         'local lib = package.loadlib("/usr/lib/libSystem.B.dylib", "*")\n'
         + 'local fh = io.open("/etc/hosts")\n'
-        + 'return lib == nil and fh == nil'),
+        + `${EVERY_FILE_FUNCTION}\n`
+        + 'return lib == nil and fh == nil and unruled() == ""'),
     },
   },
   {

@@ -6,6 +6,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <map>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -418,6 +419,8 @@ struct ClassAccessor {
 // constructor and statics live on the class table, which has no lookup chain.
 struct ClassAccessorTable {
   std::string parent;  // empty when the class has no base
+  bool readable = false;  // what the definition said, for ReadmitInstance
+  bool writable = false;
   std::unordered_map<std::string, ClassAccessor> props;
 };
 
@@ -497,6 +500,13 @@ private:
 struct AddonData {
   Napi::FunctionReference context_constructor;
   Napi::FunctionReference shared_table_constructor;
+  // The language's own functions, as the module found them.
+  Napi::FunctionReference reflect_set;
+  Napi::ObjectReference object_prototype;
+  Napi::FunctionReference object_to_string;
+  Napi::FunctionReference map_size;       // getters, each of which throws on an
+  Napi::FunctionReference set_size;       // object that is not its own kind
+  Napi::FunctionReference regexp_source;
 };
 
 class LuaContext final : public Napi::ObjectWrap<LuaContext> {
@@ -540,6 +550,7 @@ public:
     Napi::Value CompileFile(const Napi::CallbackInfo& info);
     Napi::Value LoadBytecode(const Napi::CallbackInfo& info);
     Napi::Value CreateTableMethod(const Napi::CallbackInfo& info);
+    lua_core::LuaValue ReadTableSource(const Napi::Value& source);
     Napi::Value GetGlobalRef(const Napi::CallbackInfo& info);
     Napi::Value CreateEnvironment(const Napi::CallbackInfo& info);
     Napi::Value ExecuteScriptIn(const Napi::CallbackInfo& info);
@@ -583,12 +594,13 @@ public:
 
     // Public so LuaFunctionCallbackStatic can use it
     Napi::Value CoreToNapi(const lua_core::LuaValue& value);
-    lua_core::LuaValue NapiToCoreInstance(const Napi::Value& value, int depth = 0);
+    lua_core::LuaValue NapiToCoreInstance(const Napi::Value& value);
 
     // Marshals a Lua result list to a JS value: undefined for none, the value
     // itself for one, an array for many. Public so the async workers and the
     // Lua-function trampoline can share it.
     Napi::Value ResultsToJs(const std::vector<lua_core::LuaPtr>& values);
+    Napi::Value ResultsToPromiseValue(const std::vector<lua_core::LuaPtr>& values);
 
     // Resumes `coro` with `args` and returns the CoroutineResult object
     // ({ status, values, error? }), or throws a JS exception and returns
@@ -603,6 +615,9 @@ public:
     // so the handle's own `get_ref` free function can mint the nested handle it
     // returns.
     Napi::Object CreateTableHandle(Napi::Env handle_env, int registry_ref);
+    Napi::Object CreateTableHandle(Napi::Env handle_env, lua_core::LuaTableRef table_ref);
+    // For a catch block: raises the exception being handled in JavaScript.
+    void ThrowCaught();
 
     // Wraps `data` (whose ownership passes to the returned object's finalizer)
     // as the JS coroutine object: the `_coroutine` marker, a `status` string,
@@ -617,6 +632,7 @@ public:
     // Error from the string) and throws it. Public so LuaFunctionCallbackStatic
     // can use it.
     Napi::Value LuaErrorToJsValue(const std::string& fallback);
+    Napi::Value TakeJsError(int64_t id, const std::string& fallback);
     void ThrowLuaError(const std::string& fallback);
 
     // RAII: raises `call_depth_`, and clears the JS-error registry at the
@@ -748,6 +764,11 @@ public:
     // invariant actually uses is `SPLIT_HELPERS` in tools/invariants/invariants.mjs;
     // a helper extracted later belongs there too, or its caller silently drops
     // out of the classification.
+    //
+    // December 2026 added `ReadTableSource`, and the functions that ask an
+    // object what it is: `BuiltinKindOf` (a `Symbol.toStringTag` getter, a Proxy
+    // trap), `ArrayLength` and `RejectIfDetached`. `ResultsToPromiseValue`, which
+    // looks for a `then`, holds a StateHold of its own.
     // And, since August 7, 2026, `ParseChunkName`, whose `Get("chunkName")` on
     // a caller-supplied options object can be an accessor. Its five callers all
     // hold a scope across the call, and `execute_script_async` grew one for
@@ -791,12 +812,59 @@ public:
     // it is what three passes of repairing this enumeration by hand bought.
     struct CallScope {
       LuaContext* ctx;
-      explicit CallScope(LuaContext* c) : ctx(c) {
+      // A call made from inside a conversion (a converter calling back in) is not
+      // part of it, and starts its own. See MapConversionScope.
+      lua_core::LuaRuntime::ConversionTally* outer_conversion;
+      explicit CallScope(LuaContext* c)
+          : ctx(c), outer_conversion(std::exchange(c->map_conversion_, nullptr)) {
         if (ctx->call_depth_++ == 0) ctx->js_error_registry_.clear();
       }
-      ~CallScope() { --ctx->call_depth_; }
+      ~CallScope() {
+        --ctx->call_depth_;
+        ctx->map_conversion_ = outer_conversion;
+      }
       CallScope(const CallScope&) = delete;
       CallScope& operator=(const CallScope&) = delete;
+    };
+
+    // RAII: the claim half of CallScope without the registry half. It raises
+    // `call_depth_`, so nothing can retire the state or hand it to a worker while
+    // user JS runs, and leaves js_error_registry_ alone.
+    //
+    // The conversions hold this themselves (NapiToCoreInstance, CoreToNapi,
+    // ResultsToJs, CoroutineResultToJs), so a value cannot cross in either
+    // direction without the claim being held, whoever asked for it. That used to
+    // be each caller's job, and the async driver's callers did not do it: they
+    // relied on `is_busy_`, which `cancel()` clears from inside the very
+    // conversion it was protecting. An entry point still opens a CallScope
+    // before it reads a marker or an option off a caller's object, because the
+    // claim has to last until the value it read has been used.
+    // `reentry-guarding` in tools/invariants computes both halves of that rule.
+    struct StateHold {
+      LuaContext* ctx;
+      explicit StateHold(LuaContext* c) : ctx(c) { ++ctx->call_depth_; }
+      ~StateHold() { --ctx->call_depth_; }
+      StateHold(const StateHold&) = delete;
+      StateHold& operator=(const StateHold&) = delete;
+    };
+
+    // RAII: one conversion's cost under `tableAs: 'map'`, where the binding reads a
+    // table of tables a level at a time and each read is a core conversion of its
+    // own. Everything that converts a list opens one, as the core's own lists do
+    // (LuaRuntime::ConversionMeter), and TableRefToNapi opens one for a table
+    // converted alone. In the default mode the core has already made the whole
+    // copy, and this does nothing.
+    struct MapConversionScope {
+      LuaContext* ctx;
+      lua_core::LuaRuntime::ConversionTally tally;
+      lua_core::LuaRuntime::ConversionTally* outer;
+      explicit MapConversionScope(LuaContext* c) : ctx(c), outer(c->map_conversion_) {
+        if (ctx->table_as_map_) tally = ctx->runtime_->BeginConversion();
+        ctx->map_conversion_ = &tally;
+      }
+      ~MapConversionScope() { ctx->map_conversion_ = outer; }
+      MapConversionScope(const MapConversionScope&) = delete;
+      MapConversionScope& operator=(const MapConversionScope&) = delete;
     };
 
     // RAII: collects the reclaimable __js_callback_ names minted while a
@@ -910,17 +978,18 @@ private:
     //    and FinishAsync releases it.
     //  * **Caller-owned** (resume_async, P1b): the thread belongs to a
     //    coroutine object the caller still holds and may resume again later.
-    //    `async_co_` stays disengaged, `async_borrowed_` points at the caller's
-    //    LuaThreadData, and FinishAsync releases *nothing* — abandoning the run
+    //    `async_co_` stays disengaged, `async_borrowed_` shares the caller's
+    //    registry slot, and FinishAsync releases *nothing* — abandoning the run
     //    must leave the coroutine suspended and resumable, matching what an
     //    early `break` out of `for..of` already leaves behind.
     //
-    // `async_borrowed_` points into an object owned by an External finalizer, so
-    // the run roots that object in `async_coro_obj_` for its whole duration —
-    // otherwise a suspended await could outlive the coroutine object and resume
-    // through freed memory.
+    // `async_borrowed_` is a share of the slot and not a pointer into the
+    // caller's object, because that object does not keep the thread alive:
+    // `_coroutine` can be deleted from it, or answered by a getter, and a
+    // suspended await then resumed through freed memory. The object itself is
+    // rooted in `async_coro_obj_` for its `status` to be written back.
     std::optional<lua_core::LuaThreadRef> async_co_;
-    LuaThreadData* async_borrowed_ = nullptr;
+    std::optional<lua_core::LuaThreadRef> async_borrowed_;
     Napi::ObjectReference async_coro_obj_;
     // True when the run was started by resume_async. It changes exactly one
     // decision — what a plain `coroutine.yield` means. For execute_async and
@@ -934,7 +1003,7 @@ private:
     // True while a main-thread coroutine-driven run is in flight. Distinct from
     // is_busy_, which is also true for the worker-thread doors.
     [[nodiscard]] bool AsyncDriverEngaged() const {
-      return (async_co_.has_value() || async_borrowed_ != nullptr) &&
+      return (async_co_.has_value() || async_borrowed_.has_value()) &&
              async_deferred_.has_value();
     }
     std::optional<Napi::Promise::Deferred> async_deferred_;
@@ -1128,6 +1197,7 @@ private:
     // round trip stays exact.
     std::unordered_map<uint64_t, Napi::ObjectReference> js_error_registry_;
     uint64_t next_js_error_id_ = 1;
+    lua_core::LuaRuntime::ConversionTally* map_conversion_ = nullptr;  // see MapConversionScope
     int call_depth_ = 0;  // clears the registry when the outermost call starts
 
     // True for the duration of Reset(). Guards the one reentrancy window the
@@ -1288,11 +1358,19 @@ private:
     // same reason as the flag above: the seal is applied after the libraries
     // are open, so reset() has to re-apply it to the fresh state.
     bool filesystem_denied_ = false;
+    // The mode and parameters gc() has set, which reset() applies to the state it
+    // builds. Not `gc('stop')`: see ReplayRuntimeSettings.
+    struct GcSettings {
+      std::string mode;  // empty until gc() has chosen one
+      std::map<std::string, int> params;
+    };
+    GcSettings gc_settings_;
 
     // `tableAs: 'map'` (T1). The core keeps plain tables by reference under
     // this mode; this flag is what tells CoreToNapiBuiltin to materialize one
     // as a Map rather than hand back a live Proxy.
     bool table_as_map_ = false;
+    bool strict_conversion_ = false;  // as the runtime's config has it
 
     // C2: set by close(), never cleared. Every guard consults it, so a closed
     // context refuses instead of touching a state that is gone. The shared flag
@@ -1371,6 +1449,8 @@ private:
     lua_core::LuaValue ObjectToCore(const Napi::Value& value, int depth);
     std::optional<lua_core::LuaValue> RoundTripMarkerToCore(const Napi::Object& obj);
     std::optional<lua_core::LuaValue> ClassInstanceMarkerToCore(const Napi::Object& obj);
+    bool ReadmitInstance(const Napi::Object& obj, int ref_id, const std::string& class_name);
+    lua_core::LuaValue ConvertNamingThrow(const Napi::Value& value);
     std::optional<lua_core::LuaValue> ApplyTypeConverters(const Napi::Value& value,
                                                           int depth);
     // CoreToNapiBuiltin, one function per kind of value.
@@ -1393,6 +1473,7 @@ private:
     void DetachRuntimeHandlers() const;
 
     void RegisterCallbacks(const Napi::Object& callbacks);
+    std::string GlobalFunctionKey(const std::string& name);
     lua_core::LuaRuntime::Function CreateJsCallbackWrapper(const std::string& name);
     lua_core::LuaRuntime::Function CreateConstructorWrapper(
         const std::string& name, const std::string& class_name,
