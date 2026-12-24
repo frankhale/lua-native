@@ -8,7 +8,7 @@ review programme uses to search for defect classes the test suites do not cover.
 instrument here asks whether an answer is **right**; it asks what the answer
 **cost**, which is a different kind of question with a different kind of
 evidence. A cost defect returns the correct value, slowly, so it is invisible to
-all nine of the others and to every sanitizer.
+all twelve of the others and to every sanitizer.
 
 Each harness is a directory named for **what it does**, with `run.mjs` as its
 entry point and an `npm` script as the usual way in. (They were originally named
@@ -24,7 +24,9 @@ tools/
                           (incl. surface-census.mjs: is each harness below
                            pointed at everything it should be? and
                            wasm-binding.mjs: the same questions asked of the
-                           second binding, and whether the two agree)
+                           second binding, and whether the two agree;
+                           root-causes.mjs: is every place the December 2026
+                           audit's three mistakes could be made again guarded?)
   exception-matrix/       can a C++ exception escape into the process?
   diff-oracle/            does lua-native agree with stock Lua?
   roundtrip-matrix/       does a JS value survive the crossing into Lua and back?
@@ -35,6 +37,11 @@ tools/
                           `filesystem` config grant?
   binding-balance/        does the addon's own bookkeeping return to baseline?
   crossing-cost/          what does it cost, and are the docs right about that?
+  reentry-matrix/         what if the host's own JavaScript retires the state in
+                          the middle of an operation?
+  oom-sweep/              what does each door do with no memory left, or with
+                          more values than Lua's stack holds?
+  conversion-limits/      do the limits hold while a value is copied out of Lua?
   gc-stress/              not a search: makes the addon do dangerous things
                           so a sanitizer has something to watch
   lint/                   not a search either: clang-tidy over src/, with the
@@ -65,6 +72,9 @@ tools/
 | **lifecycle-matrix** | `npm run lifecycle-matrix` | 12 handle kinds × lifecycle events (reset, double reset, re-alias, GC, churn, release, double release, close, double close, close+release, release+close), one process per cell: a handle must stay valid or refuse — never answer with another state's data | `docs/reviews/CODE-REVIEW-22.md` |
 | **crossing-cost** | `npm run crossing-cost` | 10 documented performance claims, 21 doors, 5 value kinds and 5 scaling knobs: does the binding cost what the docs say, and is any crossing accidentally the wrong complexity class. The **only harness here that measures time**, and the only one whose `expected.json` share holds no measurement — every verdict is a ratio or a shape taken in one process, because a frozen nanosecond baseline on a laptop reports dirt that is its own. Its `perf-claims` census rides `check-invariants`, so a new claim in shipped docs fails closed | `docs/reviews/PERFORMANCE-PLAN.md`, `tools/crossing-cost/FINDINGS.md` |
 | **binding-balance** | `npm run binding-balance` | 13 bookkeeping containers × 4 series (repeat the same registration; a fixed population across pure resets; reset-and-re-register; reclaim the GC-reclaimable form), plus every counter watched in every context: does the **binding's own** retained-reference bookkeeping obey its declared lifetime policy, or strand an entry per cycle | `docs/CORRECTNESS.md` §15.10 |
+| **reentry-matrix** | `npm run reentry-matrix` | 83 doors × 11 actions, one process per cell: a getter, trap, converter or `then` that runs in the middle of an operation and calls `reset`, `dispose`, `cancel` or starts a run. The operation must answer as usual or say why not, everything started must settle, and the context must work afterwards | `docs/CORRECTNESS.md` §15.11 |
+| **oom-sweep** | `npm run oom-sweep` | 272 doors, one process each. 258 run with the state filled to within *k* bytes of `maxMemory`, for 80 values of *k*; 14 move up to 900,000 values at once. Each must answer as it does with room to spare or refuse, and never abort the process | `docs/CORRECTNESS.md` §15.11 |
+| **conversion-limits** | `npm run conversion-limits` | 25 doors × 3 limits × 2 table modes: a value whose copy is out of proportion to what Lua holds is refused by the limit that was set, and one that shares nothing goes through however tight the limit | `docs/CORRECTNESS.md` §15.11 |
 
 ## Conventions every harness follows
 
@@ -119,6 +129,13 @@ that reported clean while measuring nothing.
   stock Lua rather than asserting a value. Four of the six defects found building
   it were measurement artefacts that a stored baseline would have shipped as
   product findings (`crossing-cost/FINDINGS.md` H2–H4, H6).
+- **A search must be able to reach the thing it was built for.** The first
+  `oom-sweep` was written about a known abort and passed the code that had it,
+  three times over: the fill left up to 200 bytes to spare; its helper function
+  gave a call frame back as the error unwound; and its own prelude contained the
+  word `message`, which Lua then had no need to allocate. Every control passed
+  throughout. A control shows that an instrument can report *something* dirty.
+  Only running it on the code before the fix shows that it reports *this*.
 - **A shared helper is shared semantics.** `js-canonical.mjs`'s `canon` is used
   by `diff-oracle`, `exec-parity` and `roundtrip-matrix`. Teaching it about
   `binaryStrings` for the oracle's new column made byte views canonicalise as
@@ -205,7 +222,7 @@ way. Because it lives in the loader, the one-process-per-cell harnesses get it
 in every cell. `target.mjs` exports the result as `observed`.
 
 The WASM binding (`docs/reviews/WASM-TARGET-PLAN.md`, Phase 2) has every method the
-native one has, and all ten harnesses run under `LUA_NATIVE_TARGET=wasm` with
+native one has, and all thirteen harnesses run under `LUA_NATIVE_TARGET=wasm` with
 the native target's totals. One caveat: `crossing-cost` needs
 `LUA_NATIVE_TARGET=wasm-release`, because on the unoptimised build its control
 `product/injected-slowdown` fails and it refuses to proceed.
@@ -220,7 +237,7 @@ node tools/wasm-verify/run.mjs --harnesses            # ...then every instrument
 node tools/wasm-verify/run.mjs --closing              # also fail on what is not yet ruled on
 ```
 
-Not an eleventh search. The suite and the ten instruments do the searching;
+Not one more search. The suite and the thirteen instruments do the searching;
 this is the rule for reading their answer when the module under them is the
 WASM one. `LUA_NATIVE_TARGET=wasm npm test` on its own shows six red tests and
 three skipped ones; whether that is the expected nine is what this decides.
@@ -365,7 +382,7 @@ path. Each now has a ruling for `src/wasm/`, recorded at the top of
 
 - **Extended**, under an id beginning `wasm:` — the CallScope classification,
   the occupancy policy set, the exception surface, core-call guarding,
-  liveness guarding and the scanner's own coverage. Each calls the *native
+  re-entry guarding, liveness guarding and the scanner's own coverage. Each calls the *native
   invariant's own function* with the WASM binding's file and its spelling of
   the same things, so the analysis is shared and only the answers are
   separate. Nothing there can move a native answer.
@@ -427,7 +444,7 @@ out and the result line says so; without it, a missing Emscripten is a failed
 run and not a smaller clean one. Also `tests/cpp/lua-native-test.cpp`, held to
 the **naming rules only** — the suite is gtest macros end to end, which the full
 check set reads as findings. Exit 0 means zero findings. It is not counted
-among the ten instruments above — it searches no boundary and runs no code —
+among the thirteen instruments above — it searches no boundary and runs no code —
 but it obeys the first convention for the same reason they do: it lints
 `lint/control.cpp` first, a file that is deliberately wrong, and refuses to go
 on unless the checks named there fire — the naming check once per kind of
@@ -477,5 +494,5 @@ The differential oracle needs stock Lua from the same vcpkg port that supplies
 vcpkg install lua[tools]
 ```
 
-Nothing else here needs anything the addon build does not already need. All ten
+Nothing else here needs anything the addon build does not already need. All thirteen
 expect a current `npm run build-debug`.

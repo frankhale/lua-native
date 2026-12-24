@@ -10,7 +10,7 @@ macOS/Linux (clang/gcc); they are no-ops on MSVC.
 |--------|--------------------|-----------------|-----------|
 | `npm run test-cpp-asan` | the standalone C++ **test binary** (`LuaRuntime` core) | use-after-free, buffer overflow, double-free, UB | Core-layer memory/UB. |
 | `npm run test-ts-asan` | the **`.node` addon** (`LuaContext` binding), run under the full vitest suite | same, on the binding layer | **Highest** — the binding is where handle/finalizer UAFs live. |
-| `npm run test-harness-asan` | the **addon**, run under four `tools/` harnesses instead of the suite | same, on the *adversarial* paths | Added August 6, 2026 (W3.1). The suite exercises the happy paths; released handles, double reset, re-alias, GC churn, throws from C frames and two contexts trading handles live in the harnesses, and those ran uninstrumented until now. |
+| `npm run test-harness-asan` | the **addon**, run under seven `tools/` harnesses instead of the suite | same, on the *adversarial* paths | Added August 6, 2026 (W3.1). The suite exercises the happy paths; released handles, double reset, re-alias, GC churn, throws from C frames and two contexts trading handles live in the harnesses, and those ran uninstrumented until then. `reentry-matrix`, `oom-sweep` and `conversion-limits` joined in December 2026: a state retired in the middle of an operation is a use-after-free that often survives by luck. |
 | `npm run test-cpp-tsan` | the C++ **test binary** under ThreadSanitizer | data races | Low — the core suite is single-threaded, so this finds nothing. Regression guard only. |
 | `npm run test-ts-tsan` | the **addon** under TSan, run under the async vitest suite | data races between the main thread and libuv worker threads | The real threading target, but see the caveat. |
 
@@ -80,6 +80,10 @@ inherited (W3.3).
   while released handles, double reset, re-alias, GC churn and throws from C
   frames live here. See the third preload note above for what had to change to
   make it work at all.
+- **All of them again, December 2026 — clean**, after the fixes in
+  [`CORRECTNESS.md`](CORRECTNESS.md) §15.11: 312 C++ tests under each sanitizer,
+  1451 TypeScript tests under each, and the seven harnesses and `gc-stress` under
+  ASan.
 - **`gc-stress` — clean.** `tools/gc-stress/run.mjs`, 100 iterations: 9 patterns
   over all **12** handle kinds, ~1,200 handle operations plus 5,000
   `__gc`-finalizer re-entries and 2,500 abandoned contexts. **This replaces the

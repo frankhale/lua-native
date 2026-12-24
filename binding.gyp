@@ -198,7 +198,11 @@
       "defines": [
         "NAPI_VERSION=8",
         "NODE_ADDON_API_DISABLE_DEPRECATED",
-        "NODE_ADDON_API_CPP_EXCEPTIONS"
+        "NODE_ADDON_API_CPP_EXCEPTIONS",
+        # A worker_thread that is terminated while Lua runs in it: every N-API
+        # call fails, reporting that failure fails too, and node-addon-api throws
+        # it where nothing can catch it. With this it lets the thread end.
+        "NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS"
       ],
       "cflags_cc": [
         "-std=c++17",

@@ -31,6 +31,7 @@ import {
 import { surfaceCensus } from './surface-census.mjs';
 import { perfClaims } from './perf-claims.mjs';
 import { livenessGuarding } from './liveness-guarding.mjs';
+import { ROOT_CAUSE_INVARIANTS } from './root-causes.mjs';
 import { WASM_INVARIANTS } from './wasm-binding.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -72,6 +73,10 @@ const SPLIT_HELPERS = [
   'ReleaseObjectHandle',                                                 // Release
   'ObjectToCore',                                                        // NapiToCoreImpl
   'ArrayToNapi', 'TableToNapi', 'FunctionRefToNapi', 'TableRefToNapi',   // CoreToNapiBuiltin
+  'ReadTableSource',                                                     // CreateTableMethod
+  // What an object is, which only the object can say, and the size of one:
+  'BuiltinKindOf', 'ArrayLength', 'RejectIfDetached',
+  'ResultsToPromiseValue',                                               // the promise doors
 ];
 const USER_JS = new RegExp(
   '\\.Get\\(|\\.Call\\(|\\.Has\\(|GetPropertyNames\\(|NapiToCoreInstance\\(|CoreToNapi\\(|'
@@ -688,6 +693,9 @@ export const INVARIANTS = [
     note: 'UNCLAIMED must stay 0 — a cost claim nobody has measured is how C1–C9 reached the shipped README and types.d.ts. Add a `tools/crossing-cost` Axis A cell, or a CLAIM_LEDGER entry with a reason; a false claim may never be ledgered, it gets fixed or deleted. If "claim-shaped lines examined" drops sharply, suspect the scanner before believing the zero.',
   },
 ];
+
+// The root causes of the December 2026 audit (`root-causes.mjs`).
+INVARIANTS.push(...ROOT_CAUSE_INVARIANTS);
 
 // The second binding's invariants (`wasm-binding.mjs`), under ids of their own
 // so that nothing about them can move a native answer. Imported here, at the

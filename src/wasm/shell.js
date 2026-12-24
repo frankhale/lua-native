@@ -68,6 +68,10 @@ const getPrototypeOf = Object.getPrototypeOf;
 const hasOwn = Object.hasOwn;
 const ignore = () => {};
 const objectPrototype = Object.prototype;
+const objectToString = Object.prototype.toString;
+const mapSize = getter(Map.prototype, 'size');
+const setSize = getter(Set.prototype, 'size');
+const regExpSource = getter(RegExp.prototype, 'source');
 const arrayPrototype = Array.prototype;
 const asIntN = BigInt.asIntN;
 const asUintN = BigInt.asUintN;
@@ -118,6 +122,14 @@ const makeError = (Ctor, message, door) => {
 const encoder = new TextEncoder();
 // `ignoreBOM: true` keeps a leading U+FEFF, which the default strips.
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+
+// Read off the global at call time and tested with the `instanceof` operator,
+// because that is what the native binding does (IsInstanceOfGlobal). Both can
+// run user code, so a caller guards this.
+const isInstance = (value, name) => {
+  const ctor = globalThis[name];
+  return typeof ctor === 'function' && value instanceof ctor;
+};
 
 const brand = (probe, value) => {
   try {
@@ -524,6 +536,9 @@ const host = {
   setPending(value) {
     pending = { value };
   },
+  takePending() {
+    return takePending();
+  },
 
   // What `Napi::Error::what()` reads: `.message` when it is a string.
   errorMessage(value) {
@@ -545,10 +560,42 @@ const host = {
     return kind === 8 && reflectApply(weakSetHas, externals, [value]) ? KIND_EXTERNAL : kind;
   },
   // 0 plain, 1 array, 2 binary (an ArrayBuffer view or an ArrayBuffer), 3 Date.
+  // Guarded for `isArray`, which throws on a revoked Proxy.
   objectKind(value) {
-    if (isView(value) || brand(arrayBufferLength, value)) return 2;
-    if (brand(dateGetTime, value)) return 3;
-    return isArray(value) ? 1 : 0;
+    try {
+      if (isView(value) || brand(arrayBufferLength, value)) return 2;
+      if (brand(dateGetTime, value)) return 3;
+      return isArray(value) ? 1 : 0;
+    } catch (error) {
+      thrown = { value: error };
+      return FAILED;
+    }
+  },
+  // Not Embind's `val::isArray`, which is `instanceof Array`: that runs a Proxy's
+  // getPrototypeOf trap from where nothing catches it, and answers for the
+  // prototype rather than the value — no to an array from an iframe, yes to an
+  // object whose prototype happens to be one.
+  isArray(value) {
+    try { return isArray(value); } catch (error) { thrown = { value: error }; return FAILED; }
+  },
+  // Native: BuiltinKindOf, whose reasons these are. 0 none, 1 array, 2 Map,
+  // 3 Set, 4 RegExp. The prototype and the tag can each run a trap or a getter.
+  builtinKind(value) {
+    try {
+      if (isArray(value)) return 1;
+      if (getPrototypeOf(value) === objectPrototype) return 0;
+      if (isInstance(value, 'Map')) return 2;
+      if (isInstance(value, 'Set')) return 3;
+      if (isInstance(value, 'RegExp')) return 4;
+    } catch (error) {
+      thrown = { value: error };
+      return FAILED;
+    }
+    let tag;
+    try { tag = reflectApply(objectToString, value, []); } catch { return 0; }
+    if (tag === '[object Map]' && brand(mapSize, value)) return 2;
+    if (tag === '[object Set]' && brand(setSize, value)) return 3;
+    return tag === '[object RegExp]' && brand(regExpSource, value) ? 4 : 0;
   },
   // N-API asks V8 whether the value *is* a promise. JavaScript has two ways to
   // put that question to the engine, and each has an effect on one of the two
@@ -845,8 +892,14 @@ const host = {
     try { return encoder.encode(string); } catch (error) { thrown = { value: error }; return FAILED; }
   },
   // An invalid sequence decodes as U+FFFD, as it does in napi_create_string_utf8.
+  // Only length can stop it, which every engine words in its own way. Native:
+  // NewText.
   string(view) {
-    try { return decoder.decode(view); } catch (error) { thrown = { value: error }; return FAILED; }
+    try { return decoder.decode(view); } catch {
+      thrown = { value: makeError(ErrorCtor,
+        `a string of ${view.length} bytes is too long for JavaScript`, currentDoor ?? host.string) };
+      return FAILED;
+    }
   },
   bytesView(value) {
     try {
@@ -858,7 +911,12 @@ const host = {
       return new U8(reflectApply(dataViewBuffer, value, []),
         reflectApply(dataViewOffset, value, []), reflectApply(dataViewLength, value, []));
     } catch (error) {
-      thrown = { value: error };
+      // A TypeError can only be a detached buffer, which every engine words in
+      // its own way. Native: RejectIfDetached.
+      thrown = { value: error instanceof TypeError
+        ? makeError(ErrorCtor, 'cannot read binary data from a detached ArrayBuffer',
+          currentDoor ?? host.bytesView)
+        : error };
       return FAILED;
     }
   },
@@ -867,11 +925,19 @@ const host = {
   },
 
   // --- guarded: each of these can run user code -----------------------------
+  // A length that will not become a number throws here, inside the guard, and
+  // not in Embind's own conversion of it.
+  length(object) {
+    try { return object.length >>> 0; } catch (error) { thrown = { value: error }; return FAILED; }
+  },
   get(object, key) {
     try { return object[key]; } catch (error) { thrown = { value: error }; return FAILED; }
   },
   has(object, key) {
     try { return key in object; } catch (error) { thrown = { value: error }; return FAILED; }
+  },
+  hasOwn(object, key) {
+    try { return hasOwn(object, key); } catch (error) { thrown = { value: error }; return FAILED; }
   },
   // `Reflect.set`, not assignment: N-API's set does not throw when the write
   // is refused (a frozen object, a non-writable property), and neither may this.
@@ -923,17 +989,6 @@ const host = {
   // The abstract ToString: throws for a Symbol, runs `toString`/`@@toPrimitive`.
   toString(value) {
     try { return `${value}`; } catch (error) { thrown = { value: error }; return FAILED; }
-  },
-  // Read off the global at call time and tested with the `instanceof`
-  // operator, because that is what the native binding does (IsInstanceOfGlobal).
-  instanceOfGlobal(value, name) {
-    try {
-      const ctor = globalThis[name];
-      return typeof ctor === 'function' && value instanceof ctor;
-    } catch (error) {
-      thrown = { value: error };
-      return FAILED;
-    }
   },
   arrayFrom(value) {
     try { return globalThis.Array.from(value); } catch (error) { thrown = { value: error }; return FAILED; }
@@ -1194,7 +1249,11 @@ class SharedTableImpl {
         if (args.length < 2 || typeof args[0] !== 'string') {
           throw makeError(TypeError, 'set(key, value) requires a string key and a value', door);
         }
-        storeField(this.#value, args[0], args[1]);
+        if (!storeField(this.#value, args[0], args[1])) {
+          throw makeError(TypeError,
+            `set(): the shared object refused property '${args[0]}' ` +
+            '(it is frozen, or the property is read-only)', door);
+        }
         this.#propagate(door);  // a failed push throws after every other context is updated
         return undefined;
       },

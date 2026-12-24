@@ -915,6 +915,10 @@ export interface LuaContext {
    * number), or if the path is malformed (a leading, trailing, or doubled dot).
    * A name with no dot sets a single global whose key may itself contain dots.
    *
+   * Setting a global function again replaces the global and nothing else. What
+   * already refers to the old function, in Lua or in JavaScript, goes on calling
+   * it, so a new one can wrap the one it replaces.
+   *
    * **Cross-context values.** A table handle, environment, coroutine or Lua
    * function belonging to a *different* context is rejected — its registry
    * index addresses an unrelated state. To copy data between contexts, read it
@@ -1144,8 +1148,8 @@ export interface LuaContext {
    * the documented API rather than an edge case — so closing is worth doing
    * whenever a coroutine you abandoned might hold a resource.
    *
-   * Idempotent: closing an already-closed, finished, or released coroutine
-   * succeeds and does nothing. Throws if a `__close` handler raises — the
+   * Idempotent: closing an already-closed, finished, failed or released
+   * coroutine succeeds and does not report again how it ended. Throws if a `__close` handler raises — the
    * thread is dead either way, since a failed close still closed everything it
    * reached before failing.
    *
@@ -1418,8 +1422,9 @@ export interface LuaContext {
   compile(script: string, options?: CompileOptions): Buffer;
 
   /**
-   * Compiles a Lua file to bytecode without executing it.
-   * The chunk name defaults to "@filepath" matching Lua convention.
+   * Compiles a Lua file to bytecode without executing it. Takes the same options
+   * as {@link compile}; the chunk name defaults to "@filepath", matching Lua
+   * convention.
    *
    * @param filepath Path to the Lua source file
    * @param options Optional compilation settings
@@ -1451,8 +1456,11 @@ export interface LuaContext {
    * Create a new Lua table, optionally pre-populated with values.
    * Returns a handle for direct manipulation without execute_script.
    *
-   * @param initial Optional initial values — a JS object for string keys,
-   *   or an array for 1-indexed integer keys
+   * @param initial Optional initial values — a JS object for string keys, an
+   *   array or a `Set` for 1-indexed integer keys, or a `Map`, whose keys cross
+   *   as they do anywhere else (see {@link LuaContextOptions.tableAs})
+   * @throws TypeError If `initial` is none of these: a function, a `Date`, a
+   *   `RegExp`, binary data or a Promise has no contents to fill a table with
    * @returns A live table handle
    * @example
    * const t = lua.create_table({ x: 1, y: 2 });
@@ -1460,7 +1468,9 @@ export interface LuaContext {
    * lua.set_global('point', t);
    * t.release();
    */
-  create_table(initial?: { [key: string]: LuaInput } | LuaInput[]): LuaTableHandle;
+  create_table(
+    initial?: { [key: string]: LuaInput } | LuaInput[] | Map<unknown, LuaInput> | Set<LuaInput>
+  ): LuaTableHandle;
 
   /**
    * Get a live reference to a global table.
@@ -1646,10 +1656,13 @@ export interface LuaContext {
    *     length: (self) => Math.hypot(self.x, self.y),
    *   },
    *   metamethods: {
-   *     __add: (a, b) => new Vec(a.x + b.x, a.y + b.y),
+   *     // An instance has to come from the class's own constructor: a `new Vec`
+   *     // made here would reach Lua as a plain table.
+   *     __add: (a, b) => makeVec(a.x + b.x, a.y + b.y),
    *     __tostring: (self) => `(${self.x}, ${self.y})`,
    *   },
    * });
+   * const makeVec = lua.get_global_ref('Vec').get('new') as LuaFunction;
    * lua.execute_script(`
    *   local a = Vec.new(3, 4)
    *   print(a:length())        -- 5
@@ -1697,7 +1710,8 @@ export interface LuaContext {
    * contained and the script continues exactly as though the output had
    * succeeded. Nothing is reported to the caller, and `execute_script` returns
    * normally. If the handler can fail in a way you need to know about, catch
-   * inside it and record the failure yourself.
+   * inside it and record the failure yourself. Text too long for a JavaScript
+   * string (about 512 MB) is lost the same way: the handler is not called.
    */
   set_print_handler(handler?: ((text: string) => void) | null): void;
 
@@ -1758,7 +1772,7 @@ export interface LuaContext {
    * Unlike the print handler, **a throwing read handler is not swallowed** — it
    * surfaces as a Lua error (`io.read handler failed: …`), because a read that
    * failed has no sensible value to continue with, whereas a print that failed
-   * does.
+   * does. So does a handler that returns a Promise: `io.read` cannot wait for one.
    *
    * **The `format` argument is always a `string` or a `number`, in every mode.**
    * It is protocol metadata the binding mints (`'l'`, `'n'`, `'a'`, or a byte
@@ -1808,11 +1822,14 @@ export interface LuaContext {
    * The reader returns Lua **source** for a path, or `null`/`undefined` for
    * "no such file", which `loadfile` reports as `nil, message` and `dofile`
    * raises — the shapes the real ones use. (From untyped JS, a boolean return
-   * is also treated as "no such file" rather than coerced to text.) A
+   * is also treated as "no such file" rather than coerced to text, and a Promise
+   * is an error, because neither door can wait for one.) A
    * `Uint8Array`/`Buffer` is taken as the file's exact bytes. An empty
    * string is a valid empty file. A UTF-8 byte order mark and a first line
-   * starting with `#` are skipped, as the real ones do. Source is loaded in text-only mode, so a reader cannot hand back
-   * bytecode and route around {@link LuaInitOptions.allowBytecode}.
+   * starting with `#` are skipped, as the real ones do, `loadfile` honours its
+   * `mode` and `env` arguments, and the chunk that `dofile` runs may yield. Source
+   * is loaded in text-only mode, so a reader cannot hand back bytecode and route
+   * around {@link LuaInitOptions.allowBytecode}.
    *
    * Pass `null` to remove the reader; the overrides are cleared back to `nil`
    * (which is what they were under `'sandbox'`, and what they must be rather
@@ -2107,7 +2124,9 @@ export interface LuaContext {
    * **Replayed automatically** onto the new state: the callbacks object passed
    * to `init()`, the print handler, the debug hook, the `allowBytecode` guard,
    * every path added with `add_search_path`, every searcher added with
-   * `add_searcher`, and the globals published from any `shared` table.
+   * `add_searcher`, the globals published from any `shared` table, and the
+   * collector's mode and parameters as last set with `gc()` (a collector that
+   * was stopped runs again).
    * Registered type converters are pure JavaScript-side policy and are
    * unaffected.
    *
@@ -2126,6 +2145,9 @@ export interface LuaContext {
    * state: the object is mid-collection and will not exist a moment later. The old state itself is kept alive until the last such wrapper is
    * garbage-collected, so its memory is only reclaimed once they are gone —
    * `release()` them first to reclaim it immediately.
+   *
+   * If replaying something fails (a getter on the callbacks object throws, say),
+   * the rest is still replayed, and the first error is thrown at the end.
    *
    * **Throws in three distinct situations**, deliberately reported with three
    * distinct messages — they are different facts, and collapsing them into
@@ -2372,6 +2394,11 @@ export interface LuaInitOptions {
    * When the limit is reached, Lua throws an out-of-memory error.
    * Set to 0 or omit for unlimited memory.
    *
+   * It also bounds the copy made of a value that leaves Lua. A table a script
+   * holds once and refers to many times is copied for each, so the copy can be
+   * far larger than the original; one larger than this limit fails with the same
+   * `"not enough memory"`. A value that shares nothing is never refused for it.
+   *
    * @example
    * // Limit to 10 MB
    * { maxMemory: 10 * 1024 * 1024 }
@@ -2404,6 +2431,12 @@ export interface LuaInitOptions {
    * **Nested entries share the enclosing budget.** A Lua loop whose body calls
    * a JS callback that re-enters Lua does not restart the counter, so the limit
    * bounds the whole call tree rather than each re-entry separately.
+   *
+   * **It covers what a script hands you**, not only what it runs: a result, a
+   * yielded value, an argument to a callback and a read of a global are copied
+   * value by value, and a copy of more values than the limit (plus one for every
+   * 8 bytes the state holds) fails with the same error. Set `maxMemory` too if
+   * the script is not yours: it is what bounds the size of a copy.
    *
    * Best set at construction so every coroutine created afterward inherits the
    * limit.
@@ -2442,8 +2475,9 @@ export interface LuaInitOptions {
    * {@link maxInstructions}; it cannot use that to keep running.
    *
    * Enforcement is hook-driven, with two consequences: the deadline is checked
-   * between VM instructions (so a single long-running C call — a huge
-   * `string.rep`, or a host callback that blocks — is not interrupted), and
+   * between VM instructions, and while a value is copied out of Lua (so a single
+   * long-running C call — a huge `string.rep`, or a host callback that blocks —
+   * is not interrupted), and
    * granularity is the hook's sampling interval rather than exactness. That
    * interval is every 1000 VM instructions, so the overshoot to expect is
    * however long 1000 instructions take on your hardware for the code being
@@ -2515,7 +2549,8 @@ export interface LuaInitOptions {
    * | Direction | Refused under `strictConversion` |
    * |---|---|
    * | JS → Lua | `null`/`undefined` inside an **array** (it becomes a Lua nil, which ends the sequence there) |
-   * | JS → Lua | `null`/`undefined` as an **object value** (a nil removes the key rather than storing one) |
+   * | JS → Lua | `null`/`undefined` as an **object value**, or as the value of a `Map` entry (a nil removes the key rather than storing one) |
+   * | JS → Lua | two `Map` keys with the same text (`1` and `"1"` become one string key; not under `tableAs: 'map'`, which keeps both) |
    * | Lua → JS | a table key that is neither string nor number (dropped — JS cannot key an object by boolean, table or function) |
    * | Lua → JS | a string key and a number key with the same text (`"1"` and `1` collapse to one property, and *which* value survives depends on table order) |
    * | Lua → JS | a table key whose **bytes** are not valid UTF-8 — each bad byte becomes U+FFFD, so two distinct Lua keys can collapse into one JS property |
@@ -2653,7 +2688,7 @@ export interface LuaInitOptions {
    * |---|---|
    * | `base` | `dofile`, `loadfile` |
    * | `package` | `searchers[2]` (path), `searchers[3]`/`[4]` (cpath → **native code**), `loadlib`, `searchpath` |
-   * | `io` | `open`, `lines`, `input`, `output` |
+   * | `io` | `open`, `lines`, `input`, `output`, `tmpfile` |
    * | `os` | `remove`, `rename`, `tmpname` |
    *
    * **`require` keeps working** for {@link LuaContext.register_module} modules
@@ -2662,8 +2697,8 @@ export interface LuaInitOptions {
    * `'safe'` reaches the disk and `'sandbox'` has no `require` at all.
    *
    * **Each door refuses in its own idiom**, so scripts that already handle a
-   * missing file keep working: `loadfile`, `io.open`, `os.remove`, `os.rename`,
-   * `package.loadlib` and `package.searchpath` return `nil, message`, while
+   * missing file keep working: `loadfile`, `io.open`, `io.tmpfile`, `os.remove`,
+   * `os.rename`, `package.loadlib` and `package.searchpath` return `nil, message`, while
    * `dofile`, `io.lines`, `io.input`, `io.output` and `os.tmpname` raise — the
    * same shapes the real functions use to report failure. Every message names
    * the door and the policy. {@link LuaContext.add_search_path} refuses too,
@@ -2754,6 +2789,8 @@ export interface SharedTable {
    *
    * @throws If a subscriber rejects the update. The JS-side value is still
    *   updated and the other contexts still receive it; call `sync()` to retry.
+   * @throws TypeError If the shared object itself refuses the write (it is
+   *   frozen, say). Nothing is published then.
    */
   set(key: string, value: LuaInput): void;
 

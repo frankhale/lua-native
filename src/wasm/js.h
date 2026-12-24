@@ -59,6 +59,9 @@ enum class ObjectKind : int {
   Date = 3,
 };
 
+// Native: BuiltinKind. What converts by its contents rather than its properties.
+enum class BuiltinKind : int { None = 0, Array = 1, Map = 2, Set = 3, RegExp = 4 };
+
 enum class ErrorType : int { Error = 0, TypeError = 1, RangeError = 2 };
 
 // The shell's `host` object, attached once before anything else runs.
@@ -81,6 +84,10 @@ class JsError : public std::exception {
   std::string message_;
 };
 
+// An error's message as a JavaScript string. An error has to arrive whatever its
+// message is, so one that is too long is replaced; this never throws.
+val ErrorText(const std::string& message);
+
 // `Napi::Error::New(env, message)` as a throwable C++ exception.
 JsError MakeError(const std::string& message, ErrorType type = ErrorType::Error);
 val NewErrorValue(const std::string& message, ErrorType type = ErrorType::Error);
@@ -98,8 +105,13 @@ void ThrowRangeError(const std::string& message);
 [[nodiscard]] bool HasPending();
 // Clears the flag; the value itself is already with the shell.
 void ClearPending();
+// Native: GetAndClearPendingException.
+val TakePending();
 
-// --- classification: none of these runs user JS -----------------------------
+// --- classification ---------------------------------------------------------
+//
+// None of these runs user JS, but two can throw all the same: a revoked Proxy
+// refuses even to be asked whether it is an array.
 
 Kind KindOf(const val& value);
 ObjectKind ObjectKindOf(const val& value);
@@ -122,6 +134,7 @@ val Get(const val& object, const std::string& key);
 val Get(const val& object, const val& key);
 val GetIndex(const val& object, uint32_t index);
 bool Has(const val& object, const char* key);
+bool HasOwn(const val& object, const char* key);
 void Set(const val& object, const std::string& key, const val& value);
 // Native: GetField and SetField. For a field named by a Lua or JS string: the
 // whole key counts, a NUL included, and storing `__proto__` makes an own
@@ -143,7 +156,8 @@ void DefineHidden(const val& object, const char* key, const val& value, bool wri
 val Construct(const val& constructor, const std::vector<val>& args);
 // The abstract ToString: throws for a Symbol, runs `toString`/`@@toPrimitive`.
 std::string ToString(const val& value);
-bool InstanceOfGlobal(const val& value, const char* constructor_name);
+// Native: BuiltinKindOf.
+BuiltinKind BuiltinKindOf(const val& value);
 // A shared table publishing its value into `context` as the global `name`,
 // through the context's public `set_global`; `SharedSubscribe` also records
 // the context as a subscriber. (Native: SharedTable::Subscribe / PushTo.)

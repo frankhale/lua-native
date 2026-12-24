@@ -277,6 +277,7 @@ endif()
 # behaviourally different binary from the gyp build (F2).
 target_compile_definitions(lua-native PRIVATE
         NODE_ADDON_API_CPP_EXCEPTIONS
+        NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS
         NAPI_VERSION=8  # Set appropriate NAPI version
         NODE_ADDON_API_DISABLE_DEPRECATED
 )

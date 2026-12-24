@@ -65,6 +65,13 @@ const D4 = 'Bytecode is a `Uint8Array`, not a `Buffer`';
 const FUNCTIONS =
   '`String(fn)` of a function the binding hands out is `[native code]` without the function\'s name';
 
+const PLATFORM =
+  '`string.pack`\'s native sizes, the sign of a printed NaN and the rounding of `%.0a` are the platform\'s';
+const LAST_DIGIT =
+  'The last digit of `^`, `math.exp`, `math.log` and the trigonometric functions is the C library\'s';
+const MEMORY = 'All contexts together have 2 GB of memory';
+const LONGEST = 'The longest string that can reach JavaScript is counted in characters, not bytes';
+
 export const LEDGER = [
   // ------------------------------------------- the rows the target began with
   {
@@ -173,6 +180,112 @@ export const LEDGER = [
       observe: (module) => {
         const lua = new module.init({}, {});
         const text = String(lua.execute_script('return function() end'));
+        lua.dispose();
+        return text;
+      },
+    },
+  },
+
+  // ------------------------------------- the rows added December 23, 2026
+  {
+    id: 'platform-sizes-and-formats',
+    class: 'target-semantics',
+    row: PLATFORM,
+    reason:
+      'Lua takes these from the C compiler and library it is built with. `long` and `size_t` are ' +
+      '4 bytes on wasm32, and Emscripten\'s printf (musl) shows the sign of a NaN and rounds a tie ' +
+      'to even. The probe also asks for `j`, `n` and `i4`, which are the same everywhere: a change ' +
+      'in one of those is not this difference.',
+    probe: {
+      native: 'l=8 T=8 s=8; j=8 n=8 i4=4; nan nan; 0x1p+0',
+      wasm: 'l=4 T=4 s=4; j=8 n=8 i4=4; nan -nan; 0x2p+0',
+      observe: (module) => {
+        const lua = new module.init({}, { libraries: 'all' });
+        const text = lua.execute_script(`
+          local size = string.packsize
+          return ("l=%d T=%d s=%d; j=%d n=%d i4=%d; %s %s; %.0a"):format(
+            size("l"), size("T"), #string.pack("s", ""), size("j"), size("n"), size("i4"),
+            math.abs(0/0), -math.abs(0/0), 1.5)`);
+        lua.dispose();
+        return text;
+      },
+    },
+  },
+  {
+    id: 'math-library-last-digit',
+    class: 'target-semantics',
+    row: LAST_DIGIT,
+    reason:
+      'musl\'s math functions here, macOS\'s natively. Two arguments they are known to round ' +
+      'differently, and three operations IEEE 754 does fix, which must not differ. A new version of ' +
+      'either library may move the first two: read the new answers, and freeze them if they are ' +
+      'still within two units in the last place of each other.',
+    probe: {
+      native: 'asin 0.30469265401539747, tan -0.55834963781124192; '
+        + 'sqrt 1.4142135623730951, fmod 2.2999999999999998, mod 0.40000000000000013',
+      wasm: 'asin 0.30469265401539752, tan -0.55834963781124181; '
+        + 'sqrt 1.4142135623730951, fmod 2.2999999999999998, mod 0.40000000000000013',
+      observe: (module) => {
+        const lua = new module.init({}, { libraries: 'all' });
+        const text = lua.execute_script(`
+          return ("asin %.17g, tan %.17g; sqrt %.17g, fmod %.17g, mod %.17g"):format(
+            math.asin(0.3), math.tan(1e10), math.sqrt(2), math.fmod(5.3, 3), 5.3 % 0.7)`);
+        lua.dispose();
+        return text;
+      },
+    },
+  },
+  {
+    id: 'two-gigabytes-in-all',
+    class: 'target-semantics',
+    row: MEMORY,
+    reason:
+      'The module\'s memory is one block that grows to 2 GB and no further. It was found with a ' +
+      'string of 2 GB, but the probe reserves a table of 2.4 GB instead: Lua writes a ninth of ' +
+      'one, where a string is written twice, which took the native binding three seconds.',
+    probe: {
+      native: 'the table was made; the context still works',
+      wasm: 'not enough memory; the context still works',
+      observe: (module) => {
+        const lua = new module.init({}, { libraries: 'all' });
+        const [ok, error] = lua.execute_script(`
+          local ok, made = pcall(table.create, 2^28)
+          return ok, ok and "" or tostring(made)`);
+        const after = lua.execute_script('return 6 * 7') === 42 ? 'the context still works' : 'the context answers wrongly';
+        lua.dispose();
+        return `${ok ? 'the table was made' : error}; ${after}`;
+      },
+    },
+  },
+  {
+    id: 'longest-string-in-characters',
+    class: 'target-semantics',
+    row: LONGEST,
+    reason:
+      'N-API compares the UTF-8 with V8\'s limit before decoding it, and TextDecoder finds out ' +
+      'from the text it made. The probe is the shortest that tells them apart: 2^28 characters ' +
+      'of two bytes, which is 24 bytes over. The ASCII beside it, of as many bytes, is refused ' +
+      'by both, so a target that stopped refusing at all would not pass.',
+    probe: {
+      native:
+        'two bytes to a character: a string of 536870912 bytes is too long for JavaScript; ' +
+        'one: a string of 536870912 bytes is too long for JavaScript',
+      wasm:
+        'two bytes to a character: 268435456 characters; ' +
+        'one: a string of 536870912 bytes is too long for JavaScript',
+      observe: (module) => {
+        const lua = new module.init({}, { libraries: 'all' });
+        const outcome = (script) => {
+          try {
+            return `${lua.execute_script(script).length} characters`;
+          } catch (error) {
+            return error.message;
+          } finally {
+            lua.gc('collect');
+          }
+        };
+        const text = `two bytes to a character: ${outcome('return ("\\u{E9}"):rep(2^28)')}; ` +
+          `one: ${outcome('return ("x"):rep(2^29)')}`;
         lua.dispose();
         return text;
       },

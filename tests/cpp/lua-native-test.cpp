@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <thread>
 
 #include "core/lua-runtime.h"
@@ -5474,6 +5476,230 @@ TEST(LuaRuntimeMemory, CompileReportsRunningOutWhileSerializing) {
   }
   EXPECT_GT(refused, 0);
   EXPECT_GT(compiled, 0);
+}
+
+// A table Lua holds once is copied for every path that reaches it, and no
+// instruction runs while it is.
+TEST(LuaRuntimeLimits, ConversionIsCountedAgainstEveryLimit) {
+  const std::string doubling = "local t = { 1 } for i = 1, 40 do t = { t, t } end ";
+  struct Case { std::uint64_t memory, instructions, timeout; const char* message; };
+  for (const Case& c : {Case{0, 100000, 0, "instruction limit exceeded"},
+                        Case{2000000, 0, 0, "not enough memory"},
+                        Case{0, 0, 50, "execution timeout"}}) {
+    RuntimeConfig config;
+    config.libraries = LuaRuntime::AllLibraries();
+    config.max_memory = c.memory;
+    config.max_instructions = c.instructions;
+    config.timeout_ms = c.timeout;
+    LuaRuntime rt(config);
+    rt.RegisterFunction("host", [](const std::vector<LuaPtr>&) -> LuaPtr {
+      return std::make_shared<LuaValue>(LuaValue::from(int64_t{1}));
+    });
+
+    for (const std::string& script : {doubling + "return t", doubling + "return host(t)"}) {
+      const auto r = rt.ExecuteScript(script);
+      ASSERT_TRUE(std::holds_alternative<std::string>(r)) << c.message;
+      EXPECT_NE(std::get<std::string>(r).find(c.message), std::string::npos) << std::get<std::string>(r);
+    }
+    ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(rt.ExecuteScript(doubling + "v = t")));
+    EXPECT_THROW((void)rt.GetGlobal("v"), std::runtime_error) << c.message;
+
+    const auto after = rt.ExecuteScript("return 6 * 7");
+    ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(after)) << c.message;
+    EXPECT_EQ(std::get<int64_t>(std::get<std::vector<LuaPtr>>(after)[0]->value), 42);
+  }
+}
+
+// What Lua holds without sharing any of it always fits: the bound is what the
+// value costs in Lua, and it is already in there.
+TEST(LuaRuntimeLimits, ConversionLetsThroughWhatTheScriptCouldBuild) {
+  for (int n : {10, 1000, 20000}) {
+    RuntimeConfig config;
+    config.libraries = LuaRuntime::AllLibraries();
+    config.max_memory = 4000000;
+    config.max_instructions = 1000000;
+    const LuaRuntime rt(config);
+    const auto r = rt.ExecuteScript("local t = {} for i = 1, " + std::to_string(n) + " do t[i] = { i } end return t");
+    ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(r)) << std::get<std::string>(r);
+    EXPECT_EQ(std::get<LuaArray>(std::get<std::vector<LuaPtr>>(r)[0]->value).size(), static_cast<size_t>(n));
+  }
+}
+
+// One push per format, on a stack nobody had asked for room on.
+TEST(LuaRuntimeMemory, ReadHandlerWithMoreFormatsThanTheStackHas) {
+  RuntimeConfig config;
+  config.libraries = LuaRuntime::AllLibraries();
+  LuaRuntime rt(config);
+  rt.SetInputHandler([](const LuaPtr&) -> std::optional<std::string> { return "5"; });
+  const auto read = [&rt](const int n) {
+    return rt.ExecuteScript("local t = {} for i = 1, " + std::to_string(n) +
+                            " do t[i] = 'n' end return select('#', io.read(table.unpack(t)))");
+  };
+  for (const int n : {30, 5000, 200000}) {
+    const auto r = read(n);
+    ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(r)) << std::get<std::string>(r);
+    EXPECT_EQ(std::get<int64_t>(std::get<std::vector<LuaPtr>>(r)[0]->value), n);
+  }
+  EXPECT_TRUE(std::holds_alternative<std::string>(read(990000)));
+}
+
+namespace {
+RuntimeConfig AllLibrariesConfig() {
+  RuntimeConfig config;
+  config.libraries = LuaRuntime::AllLibraries();
+  return config;
+}
+
+// The values a script returned, or an empty vector and a test failure.
+std::vector<LuaPtr> ValuesOf(const ScriptResult& result) {
+  if (const auto* error = std::get_if<std::string>(&result)) {
+    ADD_FAILURE() << *error;
+    return {};
+  }
+  return std::get<std::vector<LuaPtr>>(result);
+}
+
+LuaRuntime::Function Answering(const int64_t answer) {
+  return [answer](const std::vector<LuaPtr>&) {
+    return std::make_shared<LuaValue>(LuaValue::from(answer));
+  };
+}
+}  // namespace
+
+// A global function set again used to change what earlier references to the old
+// one called: both looked their function up under the same key.
+TEST(LuaRuntimeHostFunctions, EachRegistrationKeepsItsOwnFunction) {
+  LuaRuntime rt(AllLibrariesConfig());
+  EXPECT_TRUE(rt.RegisterFunction("f", "f", Answering(1)));
+  ASSERT_EQ(ValuesOf(rt.ExecuteScript("old = f")).size(), 0U);
+  EXPECT_TRUE(rt.RegisterFunction("f", std::string("f\0001", 3), Answering(2)));
+  const auto values = ValuesOf(rt.ExecuteScript("return old(), f()"));
+  ASSERT_EQ(values.size(), 2U);
+  EXPECT_EQ(std::get<int64_t>(values[0]->value), 1);
+  EXPECT_EQ(std::get<int64_t>(values[1]->value), 2);
+}
+
+// And is let go of when Lua lets go of it, whether it was replaced or a
+// `__newindex` never kept it.
+TEST(LuaRuntimeHostFunctions, ARegistrationNothingKeepsIsReleased) {
+  LuaRuntime rt(AllLibrariesConfig());
+  const auto registered = [&rt](const std::string& key) {
+    auto held = std::make_shared<int>(1);
+    const std::weak_ptr<int> watch = held;
+    (void)rt.RegisterFunction("f", key, [held = std::move(held)](const std::vector<LuaPtr>&) {
+      return std::make_shared<LuaValue>(LuaValue::from(static_cast<int64_t>(*held)));
+    });
+    return watch;
+  };
+  const auto first = registered("f");
+  const auto second = registered(std::string("f\0001", 3));
+  EXPECT_FALSE(first.expired());
+  ASSERT_EQ(ValuesOf(rt.ExecuteScript("collectgarbage() collectgarbage()")).size(), 0U);
+  EXPECT_TRUE(first.expired());
+  EXPECT_FALSE(second.expired());
+
+  ASSERT_EQ(ValuesOf(rt.ExecuteScript(
+    "f = nil setmetatable(_G, { __newindex = function() end })")).size(), 0U);
+  const auto swallowed = registered(std::string("f\0002", 3));
+  ASSERT_EQ(ValuesOf(rt.ExecuteScript("collectgarbage() collectgarbage()")).size(), 0U);
+  EXPECT_TRUE(second.expired());
+  EXPECT_TRUE(swallowed.expired());
+}
+
+// What the host threw comes back out of a protected operation as what it was,
+// not as its text.
+TEST(LuaRuntimeHostFunctions, AHostErrorKeepsItsIdentityThroughAMetamethod) {
+  LuaRuntime rt(AllLibrariesConfig());
+  rt.RegisterFunction("fail", [](const std::vector<LuaPtr>&) -> LuaPtr {
+    throw std::runtime_error("plain");
+  });
+  ASSERT_EQ(ValuesOf(rt.ExecuteScript(
+    "setmetatable(_G, { __index = function() fail() end })")).size(), 0U);
+  try {
+    (void)rt.GetGlobal("missing");
+    FAIL() << "nothing was thrown";
+  } catch (const RaisedJsError&) {
+    FAIL() << "an error with no JavaScript error behind it claimed to have one";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("plain"), std::string::npos) << e.what();
+  }
+}
+
+TEST(LuaRuntimeClasses, AFailedRegistrationLeavesNothingBehind) {
+  LuaRuntime rt(AllLibrariesConfig());
+  rt.StoreHostFunction("ctor", Answering(1));
+  rt.StoreHostFunction("hello", Answering(5));
+  rt.RegisterClass("Base", "ctor", {{"hello", "hello"}}, {});
+  ASSERT_EQ(ValuesOf(rt.ExecuteScript("setmetatable(_G, { __newindex = function() error('no') end })")).size(), 0U);
+  EXPECT_THROW(rt.RegisterClass("P", "ctor", {}, {}, "Base"), std::runtime_error);
+  ASSERT_EQ(ValuesOf(rt.ExecuteScript("setmetatable(_G, nil)")).size(), 0U);
+  // Not even as a base class for something else.
+  EXPECT_THROW(rt.RegisterClass("Q", "ctor", {}, {}, "P"), std::runtime_error);
+  rt.RegisterClass("P", "ctor", {}, {});
+  EXPECT_NO_THROW(rt.RegisterClass("Q", "ctor", {}, {}, "P"));
+  EXPECT_THROW(rt.RegisterClass(std::string("P\0x", 3), "ctor", {}, {}), std::runtime_error);
+}
+
+// `loadfile` read its mode and environment only without a file reader.
+TEST(LuaRuntimeFileReader, LoadFileHonoursItsModeAndEnvironment) {
+  LuaRuntime rt(AllLibrariesConfig());
+  rt.SetFileReader([](const std::string&) -> std::optional<std::string> { return "return x"; });
+  const auto env = ValuesOf(rt.ExecuteScript("x = 1 return loadfile('a', 't', { x = 2 })()"));
+  ASSERT_EQ(env.size(), 1U);
+  EXPECT_EQ(std::get<int64_t>(env[0]->value), 2);
+  const auto mode = ValuesOf(rt.ExecuteScript("return loadfile('a', 'b')"));
+  ASSERT_EQ(mode.size(), 2U);
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(mode[0]->value));
+  EXPECT_NE(std::get<std::string>(mode[1]->value).find("attempt to load a text chunk"), std::string::npos);
+}
+
+TEST(LuaRuntimeFileReader, AChunkRunByDofileCanYield) {
+  LuaRuntime rt(AllLibrariesConfig());
+  rt.SetFileReader([](const std::string&) -> std::optional<std::string> {
+    return "return coroutine.yield(1) + 1";
+  });
+  const auto values = ValuesOf(rt.ExecuteScript(
+    "local co = coroutine.create(function() return dofile('a') end)"
+    " local _, first = coroutine.resume(co) local _, second = coroutine.resume(co, 41)"
+    " return first, second"));
+  ASSERT_EQ(values.size(), 2U);
+  EXPECT_EQ(std::get<int64_t>(values[0]->value), 1);
+  EXPECT_EQ(std::get<int64_t>(values[1]->value), 42);
+}
+
+// A `__close` handler that raises, run while a failed coroutine is closed, was
+// an error with nothing to catch it: the process ended.
+TEST(LuaRuntimeCoroutines, ACloseHandlerThatRaisesIsContained) {
+  LuaRuntime rt(AllLibrariesConfig());
+  auto result = rt.CreateCoroutineFromScript(
+    "local x <close> = setmetatable({}, { __close = function() error('from the closer') end })"
+    " error('first')");
+  auto* thread = std::get_if<LuaThreadRef>(&result);
+  ASSERT_NE(thread, nullptr);
+  const auto step = rt.ResumeAsyncStep(*thread, {}, false, "resume value", true);
+  EXPECT_EQ(step.state, AsyncStepResult::State::Error);
+  EXPECT_NE(step.error.find("from the closer"), std::string::npos) << step.error;
+  const auto after = ValuesOf(rt.ExecuteScript("return 6 * 7"));
+  ASSERT_EQ(after.size(), 1U);
+  EXPECT_EQ(std::get<int64_t>(after[0]->value), 42);
+}
+
+// Running out of memory in C++ is reported in Lua's words, whichever side ran out.
+TEST(LuaRuntimeErrors, FailureTextNamesNoCppClass) {
+  EXPECT_STREQ(FailureText(std::bad_alloc()), "not enough memory");
+  EXPECT_STREQ(FailureText(std::runtime_error("as written")), "as written");
+}
+
+// Only the table that stands for a JS error is worth keeping beside the message.
+// A string would be a second copy of it, and a long one can be more than there is
+// memory for.
+TEST(LuaRuntimeErrors, AStringErrorIsNotKeptAsAValue) {
+  const LuaRuntime rt(AllLibrariesConfig());
+  EXPECT_TRUE(std::holds_alternative<std::string>(rt.ExecuteScript("error('text', 0)")));
+  EXPECT_EQ(rt.TakeLastErrorValue(), nullptr);
+  const std::string raise = std::string("error({ ") + LuaRuntime::kJsErrorIdField + " = 7 })";
+  EXPECT_TRUE(std::holds_alternative<std::string>(rt.ExecuteScript(raise)));
+  EXPECT_NE(rt.TakeLastErrorValue(), nullptr);
 }
 
 int main(int argc, char **argv) {

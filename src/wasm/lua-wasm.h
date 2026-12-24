@@ -40,6 +40,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -306,6 +307,8 @@ struct ClassAccessor {
 // Native: ClassAccessorTable. One class's accessors plus its base-class link.
 struct ClassAccessorTable {
   std::string parent;  // empty when the class has no base
+  bool readable = false;  // what the definition said, for ReadmitInstance
+  bool writable = false;
   std::unordered_map<std::string, ClassAccessor> props;
 };
 
@@ -363,6 +366,7 @@ class LuaContext final {
   val Pcall(const Args& info);
 
   val CreateTableMethod(const Args& info);
+  lua_core::LuaValue ReadTableSource(const val& source);
   val GetGlobalRef(const Args& info);
   val CreateEnvironment(const Args& info);
   val ExecuteScriptIn(const Args& info);
@@ -424,12 +428,43 @@ class LuaContext final {
   // Native: LuaContext::CallScope.
   struct CallScope {
     LuaContext* ctx;
-    explicit CallScope(LuaContext* c) : ctx(c) {
+    // A call made from inside a conversion (a converter calling back in) is not
+    // part of it, and starts its own. See MapConversionScope.
+    lua_core::LuaRuntime::ConversionTally* outer_conversion;
+    explicit CallScope(LuaContext* c)
+        : ctx(c), outer_conversion(std::exchange(c->map_conversion_, nullptr)) {
       if (ctx->call_depth_++ == 0) ctx->js_error_registry_.clear();
     }
-    ~CallScope() { --ctx->call_depth_; }
+    ~CallScope() {
+      --ctx->call_depth_;
+      ctx->map_conversion_ = outer_conversion;
+    }
     CallScope(const CallScope&) = delete;
     CallScope& operator=(const CallScope&) = delete;
+  };
+
+  // Native: LuaContext::StateHold, which says why the conversions hold it
+  // themselves. The claim half of CallScope without the registry half.
+  struct StateHold {
+    LuaContext* ctx;
+    explicit StateHold(LuaContext* c) : ctx(c) { ++ctx->call_depth_; }
+    ~StateHold() { --ctx->call_depth_; }
+    StateHold(const StateHold&) = delete;
+    StateHold& operator=(const StateHold&) = delete;
+  };
+
+  // Native: LuaContext::MapConversionScope.
+  struct MapConversionScope {
+    LuaContext* ctx;
+    lua_core::LuaRuntime::ConversionTally tally;
+    lua_core::LuaRuntime::ConversionTally* outer;
+    explicit MapConversionScope(LuaContext* c) : ctx(c), outer(c->map_conversion_) {
+      if (ctx->table_as_map_) tally = ctx->runtime_->BeginConversion();
+      ctx->map_conversion_ = &tally;
+    }
+    ~MapConversionScope() { ctx->map_conversion_ = outer; }
+    MapConversionScope(const MapConversionScope&) = delete;
+    MapConversionScope& operator=(const MapConversionScope&) = delete;
   };
 
   // **No native counterpart.** One level of a core value becoming a JS one. The
@@ -477,12 +512,16 @@ class LuaContext final {
     }
   };
 
-  lua_core::LuaValue NapiToCoreInstance(const val& value, int depth = 0);
+  lua_core::LuaValue NapiToCoreInstance(const val& value);
   val CoreToNapi(const lua_core::LuaValue& value);
   val ResultsToJs(const std::vector<lua_core::LuaPtr>& values);
+  val ResultsToPromiseValue(const std::vector<lua_core::LuaPtr>& values);
   void ThrowLuaError(const std::string& fallback);
   // Native: LuaContext::CreateTableHandle. Takes ownership of `registry_ref`.
   val CreateTableHandle(int registry_ref);
+  val CreateTableHandle(lua_core::LuaTableRef table_ref);
+  // For a catch block: raises the exception being handled in JavaScript.
+  void ThrowCaught();
   // The shell's record for this context; see shell_state_.
   [[nodiscard]] const val& ShellState() const { return shell_state_; }
   // This context's own JS object. Native: `ObjectWrap::Value()`.
@@ -524,6 +563,7 @@ class LuaContext final {
   void InstallRuntimeHandlers();
   void DetachRuntimeHandlers() const;
   void RegisterCallbacks(const val& callbacks);
+  std::string GlobalFunctionKey(const std::string& name);
   bool ApplyFilesystemOption(const val& options);
   bool ApplyTableAsOption(const val& options);
   bool ApplyStateOptions(const val& options, bool sandbox_preset);
@@ -548,6 +588,7 @@ class LuaContext final {
   std::string StageJsError(const val& value, const std::string& message,
                            const lua_core::LuaRuntime* owner);
   val LuaErrorToJsValue(const std::string& fallback);
+  val TakeJsError(int64_t id, const std::string& fallback);
   lua_core::LuaRuntime::Function CreateJsCallbackWrapper(const std::string& name);
   lua_core::LuaRuntime::Function CreateConstructorWrapper(
       const std::string& name, const std::string& class_name, bool readable, bool writable);
@@ -590,7 +631,7 @@ class LuaContext final {
                          const Deferred& deferred);
   // Native: LuaContext::AsyncDriverEngaged / AsyncRunSuperseded.
   [[nodiscard]] bool AsyncDriverEngaged() const {
-    return (async_co_.has_value() || async_borrowed_ != nullptr) &&
+    return (async_co_.has_value() || async_borrowed_.has_value()) &&
            async_deferred_.has_value();
   }
   [[nodiscard]] bool AsyncRunSuperseded(const uint64_t gen) const {
@@ -602,6 +643,8 @@ class LuaContext final {
   lua_core::LuaValue ObjectToCore(const val& value, int depth);
   std::optional<lua_core::LuaValue> RoundTripMarkerToCore(const val& obj);
   std::optional<lua_core::LuaValue> ClassInstanceMarkerToCore(const val& obj);
+  bool ReadmitInstance(const val& obj, int ref_id, const std::string& class_name);
+  lua_core::LuaValue ConvertNamingThrow(const val& value);
   std::optional<lua_core::LuaValue> ApplyTypeConverters(const val& value, int depth);
   lua_core::LuaValue MapToTableRef(const val& map, int depth);
   [[nodiscard]] bool IsOnConversionPath(const val& v) const;
@@ -669,7 +712,7 @@ class LuaContext final {
   // ownership modes (a thread this run created, or one borrowed from the
   // caller's coroutine object) and the generation counter are explained.
   std::optional<lua_core::LuaThreadRef> async_co_;
-  const LuaThreadData* async_borrowed_ = nullptr;
+  std::optional<lua_core::LuaThreadRef> async_borrowed_;
   std::optional<val> async_coro_obj_;
   bool async_coroutine_mode_ = false;
   std::optional<Deferred> async_deferred_;
@@ -680,6 +723,7 @@ class LuaContext final {
 
   std::unordered_map<uint64_t, val> js_error_registry_;
   uint64_t next_js_error_id_ = 1;
+  lua_core::LuaRuntime::ConversionTally* map_conversion_ = nullptr;  // see MapConversionScope
   int call_depth_ = 0;
   int convert_depth_ = 0;  // see ConvertScope
   bool in_reset_ = false;
@@ -690,7 +734,15 @@ class LuaContext final {
   std::optional<val> callbacks_ref_;
   bool allow_bytecode_ = true;
   bool filesystem_denied_ = false;
+  // The mode and parameters gc() has set, which reset() applies to the state it
+  // builds. Not `gc('stop')`: see ReplayRuntimeSettings.
+  struct GcSettings {
+    std::string mode;  // empty until gc() has chosen one
+    std::map<std::string, int> params;
+  };
+  GcSettings gc_settings_;
   bool table_as_map_ = false;
+  bool strict_conversion_ = false;  // as the runtime's config has it
   bool closed_ = false;
   std::shared_ptr<std::atomic<bool>> closed_flag_ = std::make_shared<std::atomic<bool>>(false);
 

@@ -288,8 +288,10 @@ Applying it to this codebase gives seven, and each has a generated search:
 | 6 | Handle → a later state of its context | live handle / retired state | `lifecycle-matrix` (11 × 8, process/cell) |
 | 7 | Context → context | two independent `lua_State`s | `cross-context` (handles, data, isolation) |
 
-**Three further instruments exist and none is an eighth boundary**, recorded
-here so nobody counts them as one.
+**Six further instruments exist and none is an eighth boundary**, recorded
+here so nobody counts them as one. Three of them, `reentry-matrix`, `oom-sweep`
+and `conversion-limits` (December 2026), search what this criterion leaves out:
+see §15.11. The other three are described here.
 
 `crossing-cost` (August 6, 2026) is the third and the clearest case: it measures
 what a crossing **costs**. A cost defect returns the *correct* answer, slowly, so
@@ -333,13 +335,16 @@ programme spent twenty-two passes correcting.
 > plausible answer rather than an error*; an area that satisfies all three
 > clauses is a boundary and needs an instrument, not an excuse.
 >
-> Applied to the rows below: resource limits and module resolution both fail
-> **clause three** — they abort or raise, loudly, so the suite catches them.
-> Re-entrancy fails **clause two** in its general form: it is not a value
-> crossing but a call arriving while another is in flight, which is why it was
-> closed structurally (one guard, one policy set) rather than by a matrix. Data
-> races fail nothing — they are a genuine gap, and the row says so rather than
-> justifying itself.
+> Applied to the rows below: module resolution fails **clause three** — it
+> raises, loudly, so the suite catches it. Data races fail nothing — they are a
+> genuine gap, and the row says so rather than justifying itself.
+>
+> **Failing a clause turned out not to be enough (December 2026).** Re-entrancy
+> and resource limits were rows here, each with a clause it failed, and the audit
+> found crashes in the first and a way past every limit in the second. The
+> clauses were applied correctly. What was wrong was the step from "a mismatch
+> here is loud" to "the suite catches it": a process that aborts is loud only if
+> something runs the case. Both rows now have an instrument (§15.11).
 >
 > **The distinction that keeps this honest:** a row saying "covered by the suite
 > instead" is a claim about *sufficiency* and needs the clause it fails; a row
@@ -348,8 +353,8 @@ programme spent twenty-two passes correcting.
 
 | Area | Covered by | Why not a matrix |
 |---|---|---|
-| Re-entrancy / occupancy (calling the API from inside a callback, metamethod, `__gc`, converter or Proxy trap) | `occupancy-policy-sites` invariant + a **generative `assert`** in `RejectIfOccupied` that fires for any policy naming a claim below `AsyncInFlight` without naming it, + the suite | CR-16's injection matrix found the last defect here and was a one-off; the class was then closed **structurally** (one guard, one policy set) rather than by continued searching. The assert covers policies that do not exist yet, which a matrix cannot. |
-| Resource limits (`maxInstructions`, `maxMemory`, `timeout`) | 117 test references; `exception-matrix` covers the `ERRMEM` longjmp frame | The failure mode is a loud abort of the VM, not a plausible wrong answer, so it fails clause three of the criterion. |
+| Re-entrancy / occupancy (calling the API from inside a callback, metamethod, `__gc`, converter or Proxy trap) | `occupancy-policy-sites` invariant + a **generative `assert`** in `RejectIfOccupied` that fires for any policy naming a claim below `AsyncInFlight` without naming it, + the suite | CR-16's injection matrix found the last defect here and was a one-off; the class was then closed **structurally** (one guard, one policy set) rather than by continued searching. The assert covers policies that do not exist yet, which a matrix cannot. **Superseded in part, December 2026:** the guard was sound and eight places did not hold it. `reentry-guarding` asks every function, and `reentry-matrix` is the matrix. |
+| Resource limits (`maxInstructions`, `maxMemory`, `timeout`) | **`conversion-limits` and `oom-sweep`, with the `conversion-metering` and `raising-calls` invariants** (December 2026), + the suite | This row said that the failure mode is a loud abort of the VM and so fails clause three. Copying a value out of Lua ran past all three limits in silence, and running out of memory in the wrong place aborted the host. |
 | Module resolution (`require`, search paths, JS searchers) | 135 test references; `exception-matrix` covers the throwing-searcher frame | Same reason: a failed resolution raises. |
 | Data races | 4 sanitizer harnesses, `test-ts-tsan` explicitly best-effort | TSan cannot see libuv/V8/Lua synchronization, so a clean run is not a proof. Stated as a limitation in `CLAUDE.md`, not as coverage. |
 
@@ -383,7 +388,7 @@ codebase has the receipt: CR-11 F1 was a use-after-free reintroduced when a
 later modernization pass reverted a `NOLINT`ed loop whose reason was not
 attached to it. The comment now says "The NOLINT is load-bearing."
 
-Ten invariants, each computing a universe from the source and comparing it to a
+Fifteen invariants (and those asked again of the second binding), each computing a universe from the source and comparing it to a
 frozen answer. The ones that close a defect *class* rather than track a count:
 
 | Invariant | Class closed | How a new member is caught |
@@ -395,6 +400,9 @@ frozen answer. The ones that close a defect *class* rather than track a count:
 | `callscope-classification`, `lua-next-sites`, `occupancy-policy-sites` | Hand-maintained enumerations that decayed in CR-13/14/15 | The frozen key set *is* the universe; a vanished member reports `(gone)` |
 | `scanner-coverage`, `greppable-counts` | The scanners' own blind spots (CR-19 F2) | Unattributed definitions and totals are frozen |
 | `surface-census` | **§15.6's trigger table decaying like every other hand-maintained enumeration (CR-23 F4)** | Options, value-taking entry points, inbound markers and host-callable Lua C frames are each computed from the source and scored against the instrument that covers them; anything neither covered nor ledgered is `UNCLASSIFIED` |
+| `reentry-guarding` | The host's JavaScript running in the middle of an operation that has claimed nothing (December 2026) | Every place user code can be entered is followed back to its entry points; a path with no `CallScope` or `StateHold` on it is `EXPOSED`. A run started or ended after user JavaScript without asking again is `UNCHECKED` |
+| `raising-calls` | A Lua call that can raise made where nothing catches, or a loop that pushes with no room asked for (December 2026) | The core's Lua API calls are derived, and a path to one outside a protected frame is `EXPOSED`; a pushing loop with no `lua_checkstack` before it is `UNRESERVED` |
+| `conversion-metering` | A copy out of Lua that no limit counts (December 2026) | Every caller of the converter must have opened a `ConversionMeter`; one that has not is `EXPOSED` |
 
 Plus two compile-time and one runtime assertion in the source: `AllTagsDistinct`
 (`static_assert`), the occupancy-policy `assert`, and the `ContextLiveness`
@@ -445,12 +453,15 @@ is a trigger, and the trigger names the instrument to extend:
 | A new `napi_type_tag` | nothing — `greppable-counts` and `AllTagsDistinct` will fail |
 | **A new performance claim in shipped docs** | **nothing — `perf-claims` reports `UNCLAIMED` and the suite goes red until a `crossing-cost` Axis A cell measures it or a ledger entry gives a reason. A claim measured and found false may never be ledgered: it gets fixed, restated or deleted** |
 | A new occupancy policy | nothing — the generative `assert` will fire |
+| **A new place where an operation reads from or calls the host's JavaScript** | **nothing — `reentry-guarding` reports `EXPOSED` until a claim is held there. Give `reentry-matrix` the door too, since the invariant trusts the claim it finds** |
+| **A new Lua API call in the core that can raise, or a loop that pushes** | **nothing — `raising-calls` reports `EXPOSED` or `UNRESERVED`. Give `oom-sweep` the door too** |
+| **A new way for a value to be copied out of Lua** | **nothing — `conversion-metering` reports `EXPOSED` until it is counted. Give `conversion-limits` the door too** |
 | A Lua version bump | `diff-oracle` (both modes) — the reference moves |
 | A new threading mode | everything, plus a reconsideration of §15.2's race row |
 | **A door, option or handle method added to one binding and not the other** | **nothing — `binding-parity` reports `MISSING` / `NOT NAMED` and the suite goes red until the other binding has it** |
 | **A new binding or build target** | **everything in §15.7 under that target; a ruling per source invariant (`tools/invariants/wasm-binding.mjs` is the pattern); and a ledger of its differences from the native target, each one a row the owner added to a closed list** |
 
-The rows that say "nothing" are the ones worth noticing: for four classes the
+The rows that say "nothing" are the ones worth noticing: for those classes the
 mechanism now fails closed without anyone deciding to look.
 
 **Since August 6, 2026 the table itself is checked (W4).** `surface-census`'s
@@ -635,6 +646,9 @@ node tools/exec-parity/run.mjs --config=sandbox       # door parity under a seal
 node tools/diff-oracle/run.mjs --mode=b --binary      # values out under binaryStrings, vs stock Lua
 npm run exception-matrix                              # after error-path changes
 npm run binding-balance                               # after any change to what the binding retains
+npm run reentry-matrix                                # after any change to an entry point, or to what claims the state
+npm run oom-sweep                                     # after error-path changes, or a new Lua API call in the core
+npm run conversion-limits                             # after conversion changes, or a change to a limit
 npm run crossing-cost                                 # after conversion/door changes, or any new performance claim
 node tools/gc-stress/run.mjs                          # after handle/finalizer changes: the aggregate registry balance
 npm run test-ts-asan                                  # before a release
@@ -757,7 +771,7 @@ few weeks (§14, on the word *deferred*).
 | 2 | Every enumeration cites its generating rule | ✅ met |
 | 3 | Every instrument runs under every re-ruling mode | ✅ met, with one cell ruled against and the ruling recorded |
 | 4 | ASan over the harnesses; a macOS-viable leak check | ✅ met — `test-harness-asan`, plus three balance checks (two Lua-side, one binding-side) |
-| 5 | **Two consecutive new searches return zero serious findings** | ⏳ **1 of 2** — `binding-balance`, August 6, 2026 |
+| 5 | **Two consecutive new searches return zero serious findings** | ⏳ **0 of 2** — it stood at 1 (`binding-balance`, August 6, 2026) until the three searches of December 2026 (§15.11) |
 
 **Clause 5 moved for the first time on August 6, 2026, and the way it moved
 matters more than the fact.** Clauses 1–4 are the work; clause 5 is the evidence,
@@ -826,7 +840,8 @@ correctness terms. A cost search returns evidence about cost. It also did not
 return zero: `types.d.ts` carried an absolute figure that was wrong by 5–20x
 (`tools/crossing-cost/FINDINGS.md` F2), which is a documentation defect rather
 than a correctness one, but not nothing. Counting it either way would be
-laundering. **Clause 5 therefore stands at 1 of 2**, unchanged.
+laundering. **Clause 5 therefore stood at 1 of 2**, unchanged, until December
+2026 (§15.11).
 
 What did move is clause 1's spirit rather than its letter: there is now a
 fail-closed census over a kind of surface that had none, and the trigger table
@@ -866,3 +881,36 @@ confirmations. Run them as regression (§15.7), not as search.
 **The programme is closed.** A pass that finds a documentation nit is now the
 expected result rather than a disappointment, and the next review should be
 provoked by a change in the code, not by a date.
+
+## 15.11 The three root causes (December 2026)
+
+An audit of the whole source, asked for after 1.3.0, found serious defects in
+code every instrument here had passed. They were not many kinds of mistake. They
+were three, each made in new places as the code grew:
+
+| Root cause | What it allowed | Invariant | Search |
+|---|---|---|---|
+| The host's JavaScript runs in the middle of an operation that has claimed nothing | a getter that calls `reset()`, `dispose()` or starts a run leaves the operation using a freed state, or two threads in one | `reentry-guarding`, `wasm:reentry-guarding` | `reentry-matrix` |
+| A Lua call that can raise is made where nothing catches, or pushes onto a stack nobody asked for room on | a script that fills its memory, or passes enough arguments, ends the host process | `raising-calls` | `oom-sweep` |
+| A value is copied out of Lua and no limit counts it | a kilobyte of shared tables becomes a gigabyte in the host, under every limit | `conversion-metering` | `conversion-limits` |
+
+**Why each has two checks.** The invariant reads every function and trusts the
+guard it finds. The search runs a list of doors and watches the guard work. A new
+function without a guard is caught by the first, and a guard that does not do its
+job by the second.
+
+**Why nothing here had found them.** The instruments cross boundaries one at a
+time, from outside, with room to spare. `lifecycle-matrix` retires a state
+*between* two operations and never during one. `exception-matrix` reaches every
+frame with plenty of memory. The limits were tested against scripts that run too
+long, and copying a result runs no script. §15.2 listed two of the three as not
+needing a search, and says now what was wrong with the reasoning.
+
+**Each check was run on the code before the fix**, which is the only evidence
+that it finds this and not merely something. `reentry-matrix` reports 46 findings
+there, 28 of them crashes. `oom-sweep` reports 16 doors that end the process.
+`conversion-limits` finds no limit holding at any of the four doors it was
+pointed at there. All three are clean on the code after it, on both targets.
+
+**Clause 5 of §15.10 goes back to 0 of 2.** Three new searches ran and all three
+had something serious to find.

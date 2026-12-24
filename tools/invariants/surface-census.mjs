@@ -482,6 +482,12 @@ export const TRIGGER_DISPOSITION = [
   { match: /new performance claim in shipped docs/i,
     verdict: 'FAILS-CLOSED: perf-claims reports UNCLAIMED and the suite goes red' },
   { match: /new occupancy policy/i, verdict: 'FAILS-CLOSED: the generative assert in RejectIfOccupied' },
+  { match: /reads from or calls the host's JavaScript/i,
+    verdict: 'FAILS-CLOSED: reentry-guarding reports EXPOSED, in both bindings' },
+  { match: /new Lua API call in the core that can raise/i,
+    verdict: 'FAILS-CLOSED: raising-calls reports EXPOSED or UNRESERVED' },
+  { match: /new way for a value to be copied out of Lua/i,
+    verdict: 'FAILS-CLOSED: conversion-metering reports EXPOSED' },
   { match: /Lua version bump/i,
     verdict: 'MANUAL: the reference moves; nothing in this repository can detect '
       + 'that the vcpkg port changed underneath it' },
@@ -541,6 +547,13 @@ export const FRAME_LEDGER = {
     + 'cases compare.',
   LuaCoroutineWrap:
     'As LuaCoroutineCreate, for `coroutine.wrap`.',
+  ProtectedConvertRunner:
+    'Copies one value out of Lua under a pcall. Reached as StateSetupRunner is: '
+    + 'the conversion is counted, a limit met there calls StopConversion, and that '
+    + 'installs the hook that ends the run, which reads `debug_hook_` to compute a '
+    + 'mask and never calls it. No user JS runs in it: the converters see the '
+    + 'value after this frame has returned. The C++ throws that do cross it are '
+    + 'the limits\' own, caught in its `try`, and `conversion-limits` drives them.',
 };
 
 // ---------------------------------------------------------------------------

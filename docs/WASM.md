@@ -107,6 +107,10 @@ made yet.
 | Finalizers run in a later task than a GC | `FinalizationRegistry` semantics. |
 | A thread with a small engine stack refuses nested calls before Lua's limit of 200 | Lua's C calls are on the engine's stack, whose size the engine chooses. The refusal is the ordinary "C stack overflow" (or the engine's own RangeError, for a callback chain), and the context carries on. |
 | `String(fn)` of a function the binding hands out is `[native code]` without the function's name | The text is the engine's own. A module can make a function whose source is hidden, or one whose name shows, and not both. V8 leaves the name out; JavaScriptCore writes `ProxyObject`. |
+| `string.pack`'s native sizes, the sign of a printed NaN and the rounding of `%.0a` are the platform's | The target is 32-bit, so `l`, `L`, `T` and the length that `s` writes take 4 bytes where the macOS build's take 8. Give a width (`i8`, `s8`) to data that crosses targets. Its C library prints a negative NaN as `-nan`, where macOS's prints `nan`, and rounds a tie in `%.0a` to the even digit: 1.5 is `0x2p+0`, not `0x1p+0`. |
+| The last digit of `^`, `math.exp`, `math.log` and the trigonometric functions is the C library's | IEEE 754 does not fix it, and two libraries round it differently. Over 4,000 arguments each, no result was more than two units in the last place from the macOS build's. `+`, `-`, `*`, `/`, `//`, `%`, `math.sqrt` and `math.fmod` are exact, and equal on both. |
+| All contexts together have 2 GB of memory | A 32-bit module cannot address more than 4 GB, and Emscripten's default ceiling, which this one is built with, is 2. Past it a script gets the ordinary "not enough memory", which `pcall` sees, and the context carries on. The native binding has no such ceiling: it builds a string of 2 GB and refuses only to hand it to JavaScript. |
+| The longest string that can reach JavaScript is counted in characters, not bytes | The limit is V8's, and about 512 million in Node on both. N-API holds the UTF-8 to it, the browser's `TextDecoder` the text that comes out, so 600 MB of `€` signs (200 million characters) arrives here and is refused natively. ASCII has one byte to a character and is refused at the same length on both, in the same words. |
 
 **This table is read by a program.** `tools/wasm-ledger.mjs` parses the rows
 out of this file, and an entry in the ledger's *target semantics* class must
@@ -114,11 +118,14 @@ cite one by its exact text. A ledger cannot add a row; the owner does, here.
 Rewording a row means updating the entries that cite it, and
 `npm run verify-wasm` says which.
 
-The first five were decided when the target was planned. The last two were
+The first five were decided when the target was planned. The next two were
 found during the port and ruled on by the owner on November 25, 2026; the one
 about the engine's stack then said that running out ended the context, which is
-fixed. Four
-differences found the same way were later removed instead, on the same day:
+fixed. The last four, about the C compiler, the C library and the memory the
+target is built with, and the longest string it can hand over, came out of the
+audit of December 2026 and were ruled on by the owner on December 23. Four
+differences found during the port were removed instead, on the day of that first
+ruling:
 
 - **The key order of a converted table.** The core holds it in an ordered map,
   so keys arrive in byte order on both targets. (JavaScript still puts
@@ -264,7 +271,7 @@ Nothing notices between runs, and nothing runs by itself.
 
 - **`npm run verify-wasm`** — the suite against the node variant, judged by
   `tools/wasm-ledger.mjs`. A test that does not pass and is not ledgered is
-  red; a ledgered test that passes is STALE. Add `--harnesses` for all ten
+  red; a ledgered test that passes is STALE. Add `--harnesses` for all thirteen
   instruments and `--closing` to fail on anything not yet ruled on. Every
   process that loads the module first observes which binding it got and
   refuses to go on if that is not the one asked for.

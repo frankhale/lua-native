@@ -20,6 +20,11 @@ namespace lua_core {
 
 struct LuaValue;
 using LuaPtr = std::shared_ptr<LuaValue>;
+
+// `e.what()` for a message: running out of memory in C++ reads as it does in
+// Lua, and not as the name of a C++ class.
+const char* FailureText(const std::exception& e) noexcept;
+
 using LuaArray = std::vector<LuaPtr>;
 // Ordered, so that a converted table's keys arrive in one order on every target:
 // a hash map's order is the platform's string hash, which is not the same on a
@@ -299,6 +304,16 @@ class PropertyAccessDenied : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+/// A Lua error that stands for a JavaScript one, thrown by the operations that
+/// report failure as an exception. `id` is the `kJsErrorIdField` the binding
+/// stamped on the error value when it raised it.
+class RaisedJsError : public std::runtime_error {
+ public:
+  RaisedJsError(const std::string& message, const std::int64_t error_id)
+      : std::runtime_error(message), id(error_id) {}
+  std::int64_t id;
+};
+
 enum class CoroutineStatus {
   Suspended,
   Running,
@@ -436,12 +451,20 @@ public:
                                              bool strip_debug = false,
                                              const std::string& chunk_name = "") const;
   [[nodiscard]] CompileResult CompileFile(const std::string& filepath,
-                                           bool strip_debug = false) const;
+                                           bool strip_debug = false,
+                                           const std::string& chunk_name = "") const;
   [[nodiscard]] ScriptResult LoadBytecode(const std::vector<uint8_t>& bytecode,
                                            const std::string& chunk_name = "bytecode") const;
 
   void SetGlobal(const std::string& name, const LuaPtr& value) const;
   void RegisterFunction(const std::string& name, Function fn);
+  // The same, for a function that answers to `key` rather than to its global's
+  // name, so that registering the name again leaves references to the earlier
+  // function calling the earlier function. Messages show `key` up to a NUL. The
+  // entry goes when Lua collects the last reference; false if that has happened
+  // already, because a `__newindex` on `_G` did not keep the closure.
+  [[nodiscard]] bool RegisterFunction(const std::string& name, const std::string& key,
+                                      Function fn);
 
   [[nodiscard]] LuaPtr GetGlobal(const std::string& name) const;
 
@@ -481,9 +504,12 @@ public:
   // value" attributed it to an operation the caller never performed. Every
   // later step really is a resume — the awaited promise's result — so the
   // default is the right answer for all but the opening call.
+  //
+  // `close_on_error` says the thread belongs to this run and dies with it, so a
+  // failure closes its to-be-closed variables, as the pcall doors do.
   [[nodiscard]] AsyncStepResult ResumeAsyncStep(const LuaThreadRef& thread_ref,
       const std::vector<LuaPtr>& args, bool arg_is_error,
-      const char* arg_role = "resume value");
+      const char* arg_role = "resume value", bool close_on_error = false);
   /// Close a coroutine (P3): run its pending to-be-closed variables
   /// (`local x <close> = …`) and mark the thread dead, over `lua_closethread`.
   ///
@@ -501,7 +527,9 @@ public:
   ///
   /// Closing an already-dead or already-closed coroutine is a no-op that
   /// succeeds — a close is a statement about the end state, so making it
-  /// idempotent is what lets a caller close defensively.
+  /// idempotent is what lets a caller close defensively. One that died with an
+  /// error still has handlers to run, and only an error of *theirs* is returned:
+  /// the caller has already been given the coroutine's own.
   ///
   /// Throws std::runtime_error if the coroutine is running, or is waiting on
   /// one it resumed: it has live frames and is not closed.
@@ -856,6 +884,23 @@ public:
   // "is this class usable" needs a test that distinguishes that residue from a
   // completed registration; the registry probe alone does not.
 
+  // --- What a copy out of Lua costs ---
+  //
+  // The running cost of one conversion, which the limits are applied to; see
+  // ChargeConversion. Every conversion the core makes keeps its own. The one a
+  // caller sees is for a conversion it assembles itself out of several core
+  // calls, which would otherwise each start again from nothing: take one from
+  // BeginConversion and pass it to each.
+  struct ConversionTally {
+    std::uint64_t values = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t ticks = 0;  // since the clock was last read
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+  };
+  [[nodiscard]] ConversionTally BeginConversion() const;
+  // The least any value occupies in Lua: an array slot.
+  static constexpr size_t kMinValueBytes = 8;
+
   // Table reference operations (for metatabled tables preserved as refs).
   // The plain-string variants coerce a numeric-looking key to an integer key
   // (Proxy path, where JS property keys are always strings); the *Keyed variants
@@ -900,7 +945,10 @@ public:
   // iterator: keys up front (no cursor may outlive the traversal), values read
   // one at a time as the caller advances.
   [[nodiscard]] std::vector<LuaPtr> TableKeys(int registry_ref) const;
-  [[nodiscard]] std::vector<std::pair<LuaPtr, LuaPtr>> TablePairs(int registry_ref) const;
+  // `carried` is for a caller reading a table of tables one level at a time
+  // (tableAs: 'map'): every level's cost goes to the one tally. See ConversionTally.
+  [[nodiscard]] std::vector<std::pair<LuaPtr, LuaPtr>> TablePairs(
+      int registry_ref, ConversionTally* carried = nullptr) const;
   [[nodiscard]] std::vector<std::pair<int64_t, LuaPtr>> TableIPairs(int registry_ref) const;
   void ReleaseTableRef(int registry_ref);
 
@@ -1372,6 +1420,8 @@ private:
   // cannot survive a state it does not describe; the ref dies with the registry
   // it indexes.
   int io_synthesized_ref_ = LUA_NOREF;
+  // Classes registered so far, which bounds a walk up any inheritance chain.
+  mutable int class_count_ = 0;
   std::shared_ptr<FileReader> file_reader_;        // null = real filesystem
   bool allow_bytecode_ = true;          // false = reject binary chunks
   bool filesystem_allowed_ = true;      // false = every host file door refuses
@@ -1597,6 +1647,9 @@ private:
   static int UserdataMethodCall(lua_State* L);
   static int ClassIndex(lua_State* L);
   static int AsyncContinuation(lua_State* L, int status, lua_KContext ctx);
+  static void ReportThreadError(lua_State* L);
+  bool CloseThreadRaised(lua_State* thread) const;
+  std::string AsyncStepError(lua_State* thread, bool close) const;
 
   // Outcome of a host-function bridge body, decided while C++ objects are still
   // alive and acted on only after they have been destroyed. lua_error/lua_yieldk
@@ -1630,7 +1683,8 @@ private:
   // a host property. Each returns having destroyed its own C++ locals.
   static bool PushUserdataMethod(lua_State* L, int ref_id, bool& has_method_table);
   static bool PushMethodClosure(lua_State* L, int methods_idx);
-  static bool PushClassMethod(lua_State* L, const char* class_name, bool& has_methods);
+  static bool PushClassMethod(lua_State* L, const LuaRuntime* runtime,
+                              const char* class_name, bool& has_methods);
   static bool StagePropertyRead(lua_State* L, const LuaRuntime* runtime, int ref_id,
                                 const char* key, bool has_methods, bool with_position);
 
@@ -1651,6 +1705,7 @@ private:
   // Used by all four protected barriers so none of them can invent a cause
   // again (CR-18 F1).
   [[nodiscard]] std::string ProtectedFailureMessage() const;
+  [[noreturn]] void ThrowProtectedFailure() const;
 
   // Runs a pre-pushed C trampoline (function + nargs already on the stack) under
   // lua_pcall so a raising metamethod becomes a std::runtime_error rather than a
@@ -1685,6 +1740,44 @@ private:
   // called into); a value living on another thread is copied across first, which
   // is equivalent because the registry the refs land in is shared.
   LuaPtr ToLuaValueProtected(lua_State* from, int index) const;
+  LuaPtr ConvertProtected(lua_State* from, int index) const;
+  void CollectValues(lua_State* from, int first, int count, std::vector<LuaPtr>& out) const;
+
+  // The tally of the conversion in progress, and how it is charged.
+  mutable ConversionTally conversion_;
+  static constexpr std::uint64_t kConversionPollTicks = 1024;
+  void ChargeConversion(size_t bytes) const;
+  static void ChargeConversion(lua_State* L, size_t bytes);
+  [[noreturn]] void StopConversion(const char* reason) const;
+
+  // RAII: one conversion's tally. Everything that converts a value, or a list of
+  // them, out of Lua holds one across the whole of it; `conversion-metering` in
+  // tools/invariants checks that. They nest (a finalizer or a metamethod can
+  // start a conversion inside another), so the outer tally is put back.
+  //
+  // Skipping the destructor is harmless, and a longjmp out of a bridge's
+  // argument list does: the next meter starts from nothing whatever it finds.
+  class ConversionMeter {
+   public:
+    explicit ConversionMeter(const LuaRuntime* rt, ConversionTally* carried = nullptr) noexcept
+        : rt_(rt), carried_(carried) {
+      if (rt_ == nullptr) return;
+      outer_ = rt_->conversion_;
+      rt_->conversion_ = carried_ != nullptr ? *carried_ : ConversionTally{};
+    }
+    ~ConversionMeter() {
+      if (rt_ == nullptr) return;
+      if (carried_ != nullptr) *carried_ = rt_->conversion_;
+      rt_->conversion_ = outer_;
+    }
+    ConversionMeter(const ConversionMeter&) = delete;
+    ConversionMeter& operator=(const ConversionMeter&) = delete;
+
+   private:
+    const LuaRuntime* rt_;
+    ConversionTally* carried_;
+    ConversionTally outer_;
+  };
   // The result + captured C++ exception for the active ToLuaValueProtected call.
   struct ProtectedConvert {
     LuaPtr result;
@@ -1751,6 +1844,8 @@ private:
     int status;
   };
   [[nodiscard]] int LoadFileProtected(const std::string& filepath) const;
+  [[nodiscard]] int LoadNamedFile(const std::string& filepath,
+                                  const std::string& chunk_name) const;
   static int ProtectedLoadFileRunner(lua_State* L);
 
   // Reads _G[name] inside a lua_pcall frame — so both an __index metamethod
@@ -1788,7 +1883,8 @@ private:
   [[nodiscard]] std::optional<std::string> DispatchFileRead(lua_State* L,
                                                           const std::string& path) const;
   // Shared body of both overrides; a member so it can reach DispatchFileRead.
-  static int LoadFromReader(lua_State* L, const LuaRuntime* runtime, const char* path);
+  static int LoadFromReader(lua_State* L, const LuaRuntime* runtime, const char* path,
+                            const char* mode);
   // Text-only stand-ins for the standard library's four routes to the undumper
   // (E3). Each loads with mode "t" itself; none can reach the function it
   // replaces, so neither can a script holding `debug`.

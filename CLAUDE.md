@@ -79,6 +79,11 @@ npm run crossing-cost
 node tools/crossing-cost/run.mjs --control            # just the controls
 node tools/crossing-cost/run.mjs --claims             # just the documented claims
 
+# The three root causes of the December 2026 audit (docs/CORRECTNESS.md §15.11)
+npm run reentry-matrix      # host JS that retires the state in the middle of an operation (83 doors x 11 actions)
+npm run oom-sweep           # every door with no memory left, or more values than Lua's stack holds (272 doors)
+npm run conversion-limits   # do the limits hold while a value is copied out of Lua? (25 doors x 3 limits x 2 modes)
+
 # --- The WASM target (docs/WASM.md) ---
 
 # Lua for wasm32-emscripten, via the overlay triplet (NOT a bare vcpkg install)
@@ -90,7 +95,7 @@ npm run build-wasm-release
 
 # The suite on the WASM binding, judged against the ledger of permitted differences
 npm run verify-wasm
-node tools/wasm-verify/run.mjs --harnesses --closing   # + all ten instruments; fail on anything unruled
+node tools/wasm-verify/run.mjs --harnesses --closing   # + all thirteen instruments; fail on anything unruled
 
 # Run one thing against the WASM binding (any harness, or the suite)
 LUA_NATIVE_TARGET=wasm npm test
@@ -141,7 +146,7 @@ UB / data-race hazard classes the code reviews track. `test-cpp-asan` and
 preloaded sanitizer runtime (`run-sanitized-ts.js` handles the
 `DYLD_INSERT_LIBRARIES` preload and forces vitest's threads pool, since a forked
 worker would load the runtime too late). Each `test-*` script rebuilds the target,
-so run `build-debug` afterward to return to the normal binary. `test-harness-asan` points the same instrumentation at the four `tools/`
+so run `build-debug` afterward to return to the normal binary. `test-harness-asan` points the same instrumentation at seven `tools/`
 harnesses instead of the suite — the adversarial paths, which ran uninstrumented
 until August 6, 2026 — and `tools/gc-stress/run.mjs` is a fixture that hammers
 handle and finalizer lifetimes under forced GC for either to watch. **No
@@ -159,7 +164,7 @@ suite. The judgment behind the four harnesses — what each is worth, and why
 `test-ts-asan` is the one to run before shipping — is `docs/reviews/CODE-REVIEW-HISTORY.md`
 Part III (archive; superseded on its "no more tooling needed" conclusion).
 
-**Correctness harnesses (`tools/`).** Ten instruments the test suites do not replace; `tools/README.md` is the index. Nine ask whether an answer is *right*; the tenth, `crossing-cost`, asks what it *cost* — a cost defect returns the correct value slowly, so it is invisible to the other nine and to every sanitizer. Each is a directory named for what it does, with `run.mjs` as its entry point:
+**Correctness harnesses (`tools/`).** Thirteen instruments the test suites do not replace; `tools/README.md` is the index. Twelve ask whether an answer is *right*; the other, `crossing-cost`, asks what it *cost* — a cost defect returns the correct value slowly, so it is invisible to the other twelve and to every sanitizer. Each is a directory named for what it does, with `run.mjs` as its entry point:
 
 - `npm run check-invariants` — lists that used to live in comments (the
   `CallScope` classification, the `lua_next` traversal sites, the occupancy
@@ -248,6 +253,20 @@ Part III (archive; superseded on its "no more tooling needed" conclusion).
   all its own: churning *fresh* registrations measures the API's contract, not a
   defect. Read `tools/binding-balance/policy.mjs` before extending it.
 
+- `npm run reentry-matrix`, `npm run oom-sweep` and `npm run conversion-limits`
+  — the three root causes the December 2026 audit traced its findings to. Each
+  has an invariant beside it (`reentry-guarding`, `raising-calls`,
+  `conversion-metering`, in `tools/invariants/root-causes.mjs`) that asks every
+  function, where the harness runs a list of doors. The rules they enforce, for
+  new code: **claim the state before reading anything of the caller's** (a
+  getter, a trap, a `then`; `CallScope` at an entry point, `StateHold` in a
+  helper) and ask `IsBusy()` again before starting a run; **make a Lua call that
+  can raise only inside a protected frame** (`RunProtected`, `StageProtected`),
+  and `lua_checkstack` before a loop that pushes; **open a `ConversionMeter`
+  before copying a value out of Lua**. `EXPOSED`, `UNCHECKED` and `UNRESERVED`
+  are defects until someone has read the site; a ruling is a reason and not a
+  way to make the row go away. See `docs/CORRECTNESS.md` §15.11.
+
 **Lint (`npm run lint`).** `tools/lint/run.mjs` runs clang-tidy over the two
 native translation units and the two of the WASM binding with `/.clang-tidy`
 (and over the C++ test file for the naming rules only; the WASM ones need
@@ -288,7 +307,7 @@ entry gives a reason. Five classes now fail closed on their own (a new tag, a
 new `ObjectWrap`, a new occupancy policy, a bare `.toThrow()`, an unmeasured performance claim),
 so the check happens whether or not anyone remembers.
 
-All ten follow the same conventions, and `tools/README.md` states them with the
+All thirteen follow the same conventions, and `tools/README.md` states them with the
 reason each exists — chiefly: **an exhaustive search that reports clean must
 first demonstrate it can report dirty**, so each runs positive controls before
 its real work and refuses to proceed if they fail; each checks per-cell vacuity,

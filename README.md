@@ -1525,7 +1525,7 @@ The full door list, which is longer than it first appears:
 |---------|--------|
 | `base` | `dofile`, `loadfile` |
 | `package` | `searchers[2]` (path), `searchers[3]`/`[4]` (cpath → **native code**), `loadlib`, `searchpath` |
-| `io` | `open`, `lines`, `input`, `output` |
+| `io` | `open`, `lines`, `input`, `output`, `tmpfile` |
 | `os` | `remove`, `rename`, `tmpname` |
 
 `package.loadlib` and the cpath searchers link an arbitrary shared library into
@@ -1537,8 +1537,8 @@ searchers — only the searchers that read the disk are closed. That configurati
 has no other expression: `'safe'` reaches the disk, and `'sandbox'` has no
 `require` at all.
 
-Each door refuses in its own idiom — `loadfile`, `io.open`, `os.remove`,
-`os.rename`, `loadlib` and `searchpath` return `nil, message`, while `dofile`,
+Each door refuses in its own idiom — `loadfile`, `io.open`, `io.tmpfile`,
+`os.remove`, `os.rename`, `loadlib` and `searchpath` return `nil, message`, while `dofile`,
 `io.lines`, `io.input`, `io.output` and `os.tmpname` raise — so a script that
 already handles a missing file keeps working. `add_search_path()` refuses rather
 than accepting a path `require` could never consult:
@@ -2746,12 +2746,13 @@ lua.execute_script('return {["1"]="a", [1]="b"}');
 | Direction | Refused under `strictConversion` |
 |---|---|
 | JS → Lua | `null`/`undefined` inside an **array** — it becomes a Lua nil, which ends the sequence there |
-| JS → Lua | `null`/`undefined` as an **object value** — a nil removes the key rather than storing one |
+| JS → Lua | `null`/`undefined` as an **object value**, or as the value of a `Map` entry — a nil removes the key rather than storing one |
+| JS → Lua | two `Map` keys with the same text — `1` and `"1"` become one string key |
 | Lua → JS | a table key that is neither string nor number — dropped, since JS cannot key an object by boolean, table or function |
 | Lua → JS | a string key and a number key with the same text — `"1"` and `1` collapse, and *which* one survives depends on table order |
 
-The last two are refusals only in the default `tableAs: 'object'` mode; under
-`tableAs: 'map'` a `Map` can represent both, so there is nothing to refuse.
+The last three are refusals only in the default `tableAs: 'object'` mode; under
+`tableAs: 'map'` a `Map` can represent them, so there is nothing to refuse.
 
 #### Byte-Faithful Strings — `binaryStrings: true`
 
@@ -3622,7 +3623,7 @@ creates a bare Lua state with no callbacks and no standard libraries.
   - `filesystem` (optional): `'allow'` (default) or `'deny'`. Under `'deny'`,
     every door Lua has to the disk is closed — `dofile`, `loadfile`, the
     `package` path/cpath searchers, `loadlib`, `searchpath`, `io.open`/`lines`/
-    `input`/`output`, and `os.remove`/`rename`/`tmpname`. `require` keeps working
+    `input`/`output`/`tmpfile`, and `os.remove`/`rename`/`tmpname`. `require` keeps working
     for `register_module` modules and `add_searcher` searchers, and
     `add_search_path()` refuses rather than accepting a path that could never be
     consulted. Governs Lua only: `execute_file()`, `compile_file()` and a
@@ -4220,6 +4221,15 @@ field access. It throws if an existing intermediate is a non-table value (e.g.
 or doubled dot). A name with no dot sets a single global whose key may itself
 contain dots.
 
+Setting a global function again replaces the global and nothing else. What
+already refers to the old function, in Lua or in JavaScript, goes on calling it,
+so a new function can wrap the one it replaces:
+
+```javascript
+const before = lua.get_global('log');
+lua.set_global('log', (text) => before(`[lua] ${text}`));
+```
+
 **Parameters:**
 
 - `name`: Name of the global variable, or a dotted path to a nested field
@@ -4611,7 +4621,8 @@ Compiles a Lua file to bytecode without executing it.
 **Parameters:**
 
 - `filepath`: Path to the Lua source file
-- `options` (optional): Same as `compile()`
+- `options` (optional): Same as `compile()`, except that the chunk name defaults
+  to `"@"` and the path
 
 **Returns:** `Buffer` containing the compiled bytecode
 
@@ -4642,10 +4653,13 @@ handle for direct manipulation without `execute_script`.
 
 **Parameters:**
 
-- `initial` (optional): Initial values — a JS object for string keys, or an
-  array for 1-indexed integer keys
+- `initial` (optional): Initial values — a JS object for string keys, an array
+  or a `Set` for 1-indexed integer keys, or a `Map`
 
 **Returns:** `LuaTableHandle` — a live reference to the table
+
+**Throws:** TypeError if `initial` is none of these (a function, a `Date`, a
+`RegExp`, binary data, a Promise)
 
 ### `LuaContext.get_global_ref(name)`
 
@@ -4775,9 +4789,11 @@ lua.execute_script('log("hi")'); // callbacks still work
 **Replayed automatically:** the callbacks object passed to `init()`, the print
 handler, the debug hook, the `allowBytecode` guard, every path added with
 `add_search_path`, every searcher added with `add_searcher`, the globals
-published from any `shared` table, and the constructor options (`libraries`,
-`maxMemory`, `maxInstructions`, `timeout`). Registered type converters are pure
-JavaScript-side policy and are unaffected.
+published from any `shared` table, the collector's mode and parameters as last
+set with `gc()`, and the constructor options (`libraries`, `maxMemory`,
+`maxInstructions`, `timeout`). Registered type converters are pure
+JavaScript-side policy and are unaffected. If replaying one of these fails, the
+rest are still replayed, and the first error is thrown at the end.
 
 **Not replayed** — these bind to Lua-side objects that die with the old state
 and must be re-applied after a reset: `set_global`, `set_userdata`,
