@@ -1620,6 +1620,13 @@ const result = await lua.execute_script_async(
 );
 ```
 
+**Exiting:** a pending run keeps the process alive, but `process.exit()`, an
+uncaught error and `worker.terminate()` do not wait for it. `process.exit()`
+stops the script wherever it is, so await the run first if it is writing a file.
+After `worker.terminate()` a script stops only if it has a `timeout`,
+`maxInstructions` or a counting hook; without one it goes on using its thread
+until it returns or the process ends.
+
 ### Awaiting JavaScript Promises (`execute_async`)
 
 `execute_script_async` runs on a worker thread and cannot call back into

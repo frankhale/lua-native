@@ -12,7 +12,7 @@ macOS/Linux (clang/gcc); they are no-ops on MSVC.
 | `npm run test-ts-asan` | the **`.node` addon** (`LuaContext` binding), run under the full vitest suite | same, on the binding layer | **Highest** — the binding is where handle/finalizer UAFs live. |
 | `npm run test-harness-asan` | the **addon**, run under seven `tools/` harnesses instead of the suite | same, on the *adversarial* paths | Added August 6, 2026 (W3.1). The suite exercises the happy paths; released handles, double reset, re-alias, GC churn, throws from C frames and two contexts trading handles live in the harnesses, and those ran uninstrumented until then. `reentry-matrix`, `oom-sweep` and `conversion-limits` joined in December 2026: a state retired in the middle of an operation is a use-after-free that often survives by luck. |
 | `npm run test-cpp-tsan` | the C++ **test binary** under ThreadSanitizer | data races | Low — the core suite is single-threaded, so this finds nothing. Regression guard only. |
-| `npm run test-ts-tsan` | the **addon** under TSan, run under the async vitest suite | data races between the main thread and libuv worker threads | The real threading target, but see the caveat. |
+| `npm run test-ts-tsan` | the **addon** under TSan, run under the async vitest suite | data races between the main thread and the worker threads | The real threading target, but see the caveat. |
 
 `gc-stress` is a *fixture* rather than a harness — it has no sanitizer of its
 own, it makes the addon do dangerous things so that one of the above has
@@ -106,8 +106,10 @@ inherited (W3.3).
 ### The `test-ts-tsan` caveat (read before trusting a clean run)
 
 TSan reasons about happens-before only from the memory accesses it *sees*. Here
-only the addon is instrumented — **libuv's thread-pool synchronization, Node, V8,
-and static Lua are invisible to it.** Consequences:
+only the addon is instrumented — **Node, V8, libuv and static Lua are invisible
+to it.** (The worker threads and their queue are the addon's own since December
+24, 2026, so the handoff to a thread is visible; the way back is Node's.)
+Consequences:
 
 - It can **miss** a real race whose ordering runs through uninstrumented memory.
 - A clean run means "no race in the interleavings that actually occurred," not

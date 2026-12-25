@@ -265,10 +265,9 @@ class Deferred {
 };
 
 // Native: LuaScriptAsyncWorker and LuaFileAsyncWorker, as one struct. Natively
-// each is a libuv work item whose `Execute` runs the script on a worker thread
-// and whose `OnOK`/`OnError` settle the promise back on the main one. Here
-// there is one thread: the shell takes the run up in a later task and both
-// halves happen there, back to back (plan, D3).
+// `Execute` runs the script on a worker thread and `OnOK`/`OnError` settle the
+// promise back on the main one. Here there is one thread: the shell takes the
+// run up in a later task and both halves happen there, back to back (plan, D3).
 struct LuaWorkerRun {
   std::shared_ptr<lua_core::LuaRuntime> runtime;
   bool is_file;
@@ -295,6 +294,9 @@ struct UserdataEntry {
   bool writable = false;
   // Empty for set_userdata instances; the class name for register_class ones.
   std::string class_name;
+  // Converted values that stand for this one and have not reached Lua yet; see
+  // HoldInstance.
+  int holds = 0;
 };
 
 // Native: ClassAccessor. One named property accessor from `register_class`;
@@ -562,6 +564,7 @@ class LuaContext final {
   bool CreateRuntime(ContextInitOptions& init);
   void InstallRuntimeHandlers();
   void DetachRuntimeHandlers() const;
+  void DetachStateHandlers() const;
   void RegisterCallbacks(const val& callbacks);
   std::string GlobalFunctionKey(const std::string& name);
   bool ApplyFilesystemOption(const val& options);
@@ -644,6 +647,7 @@ class LuaContext final {
   std::optional<lua_core::LuaValue> RoundTripMarkerToCore(const val& obj);
   std::optional<lua_core::LuaValue> ClassInstanceMarkerToCore(const val& obj);
   bool ReadmitInstance(const val& obj, int ref_id, const std::string& class_name);
+  std::shared_ptr<void> HoldInstance(int ref_id);
   lua_core::LuaValue ConvertNamingThrow(const val& value);
   std::optional<lua_core::LuaValue> ApplyTypeConverters(const val& value, int depth);
   lua_core::LuaValue MapToTableRef(const val& map, int depth);
@@ -727,6 +731,7 @@ class LuaContext final {
   int call_depth_ = 0;
   int convert_depth_ = 0;  // see ConvertScope
   bool in_reset_ = false;
+  bool retiring_state_ = false;  // reset() is letting go of the old state
 
   std::vector<std::string>* js_callback_collector_ = nullptr;
   std::vector<val> conversion_path_;

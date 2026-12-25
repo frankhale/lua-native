@@ -134,7 +134,8 @@ them between instructions and not inside a C function, so one long library call
 (a `string.find` whose pattern backtracks heavily) runs to its end. And it runs
 `__gc` finalizers with hooks switched off, so one that never returns cannot be
 stopped. Everything else a script can do to dodge a limit, `pcall` included, is
-stopped (December 2026). Where the author may be hostile and a hang is not
+stopped (December 2026). A Worker can be terminated while such a script is on a
+worker thread, but the thread goes on. Where the author may be hostile and a hang is not
 acceptable, run the script in a separate process that you can kill.
 
 **What a script hands you is counted as well (December 2026).** Lua holds a
@@ -252,9 +253,10 @@ and userdata cannot be replayed this way.
 
 ## 4. No worker pool / true parallelism
 
-`execute_script_async` runs a script on a libuv worker thread, but a
+`execute_script_async` runs a script on a worker thread, but a
 `LuaRuntime` is single-threaded by construction and the async model assumes one
-owner at a time. There is no pool.
+owner at a time. There is no pool of contexts, only a cap on how many runs go at
+once: four, or `UV_THREADPOOL_SIZE`.
 
 **A scope decision, not a pending item.** "True parallelism" means N independent
 contexts plus a scheduler, which userland can build over `execute_script_async`

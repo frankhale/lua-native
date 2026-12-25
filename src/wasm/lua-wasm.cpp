@@ -1100,7 +1100,7 @@ bool ReadClassMetamethods(const val& def, ClassFunctionList& mm_snapshot) {
     for (uint32_t i = 0; i < count; ++i) {
       std::string key = js::Utf8(mm_keys[i]);
       if (key == "__gc" || key == "__index" || key == "__newindex" ||
-          key == "__name" || key == lua_core::LuaRuntime::kClassMarkerField) {
+          key == "__name") {
         js::ThrowTypeError(
           "register_class(): metamethod '" + key + "' is reserved and cannot be overridden");
         return false;
@@ -1813,7 +1813,7 @@ void LuaContext::SubscribeSharedTables(const val& self, const val& options) {
       return;
     }
     try {
-      js::SharedSubscribe(entry, self, name);
+      js::SharedSubscribe(entry, self, name, shell_state_);
     } catch (const js::JsError& e) {
       js::Throw(e.Value());
       return;
@@ -1949,7 +1949,8 @@ void LuaContext::InstallRuntimeHandlers() {
   // runs; drop the JS half so a short-lived userdata with methods does not pin
   // them for the life of the context (CR-11 F4).
   runtime_->SetUserdataGCCallback([this](int ref_id) {
-    js_userdata_.erase(ref_id);
+    const auto record = js_userdata_.find(ref_id);
+    if (record != js_userdata_.end() && record->second.holds == 0) js_userdata_.erase(record);
     if (const auto it = ud_method_fns_.find(ref_id); it != ud_method_fns_.end()) {
       for (const auto& func_name : it->second) {
         js_callbacks_.erase(func_name);
@@ -1976,11 +1977,17 @@ void LuaContext::InstallRuntimeHandlers() {
 
 // Native: LuaContext::DetachRuntimeHandlers.
 void LuaContext::DetachRuntimeHandlers() const {
+  DetachStateHandlers();
+  if (runtime_) runtime_->SetOutputHandler(nullptr);
+}
+
+// Native: LuaContext::DetachStateHandlers. For a caller that is about to close
+// the state itself, and so can still take what its finalizers print.
+void LuaContext::DetachStateHandlers() const {
   if (!runtime_) return;
   runtime_->SetUserdataGCCallback(nullptr);
   runtime_->SetHostFunctionGCCallback(nullptr);
   runtime_->SetPropertyHandlers(nullptr, nullptr);
-  runtime_->SetOutputHandler(nullptr);
   runtime_->DropInputHandler();
   runtime_->DropFileReader();
   runtime_->RemoveDebugHook();
@@ -2077,6 +2084,11 @@ bool LuaContext::RejectIfOccupied(const char* op, const lua_occupancy::Claim dis
   } else if (wants(Claim::LuaExecuting) && runtime_ && runtime_->IsExecuting()) {
     reason = " cannot be called while Lua is executing (from inside a host "
              "callback, metamethod, or __gc finalizer)";
+  } else if (retiring_state_ && !wants(Claim::Resetting)) {
+    // Not a claim: no policy may ignore it. The state `runtime_` names by now is
+    // the new one, before reset() has set it up.
+    reason = " cannot be called from inside a __gc finalizer of the state that "
+             "reset() is retiring";
   } else if (wants(Claim::BindingCall) && call_depth_ > 0) {
     reason = " cannot be called from inside another lua-native call (a type "
              "converter, a definition-object getter, or a Proxy trap running "
@@ -5081,9 +5093,11 @@ val LuaContext::Dispose(const Args& /*info*/) {
   // re-enters the host must find a context that refuses.
   closed_ = true;
   if (closed_flag_) closed_flag_->store(true);
+  shell_state_.set("closed", true);  // for the shared tables
 
-  // Unbind the runtime's handlers before anything can call them.
-  DetachRuntimeHandlers();
+  // Unbind the runtime's handlers before anything can call them; the print
+  // handler stays for the finalizers.
+  DetachStateHandlers();
 
   if (async_co_) {
     async_co_->release();
@@ -5118,11 +5132,6 @@ val LuaContext::Dispose(const Args& /*info*/) {
 // pending. Runs under the CallScope reset() opens after the swap (CR-15 F1c).
 bool LuaContext::ReplayRuntimeSettings() {
   try {
-    if (!allow_bytecode_) runtime_->SetAllowBytecode(false);
-    // The seal has to be re-applied, not remembered: the fresh state has stock
-    // libraries, so the doors are open again on it.
-    if (filesystem_denied_) runtime_->SetFilesystemAccess(false);
-    if (table_as_map_) runtime_->SetPreserveTableKeys(true);
     // What gc() has set, but not a stopped collector: a fresh state inheriting
     // one would leak.
     for (const auto& [param, value] : gc_settings_.params) {
@@ -5181,6 +5190,12 @@ val LuaContext::Reset(const Args& /*info*/) {
   std::shared_ptr<lua_core::LuaRuntime> fresh;
   try {
     fresh = std::make_shared<lua_core::LuaRuntime>(runtime_->GetConfig());
+    // The seals have to be re-applied, not remembered: the fresh state has stock
+    // libraries. Here and not in the replay, because the swap below runs the old
+    // state's finalizers, and one that got to the new state first kept them.
+    if (!allow_bytecode_) fresh->SetAllowBytecode(false);
+    if (filesystem_denied_) fresh->SetFilesystemAccess(false);
+    if (table_as_map_) fresh->SetPreserveTableKeys(true);
   } catch (const std::exception& e) {
     js::ThrowError(std::string("reset failed: ") + lua_core::FailureText(e));
     return val::undefined();
@@ -5188,8 +5203,9 @@ val LuaContext::Reset(const Args& /*info*/) {
 
   // Unbind the outgoing runtime before it can be destroyed: lua_close fires
   // __gc metamethods, and those must not reach members this call is about to
-  // clear and repopulate.
-  DetachRuntimeHandlers();
+  // clear and repopulate. All but the print handler, which is not cleared: what a
+  // finalizer prints belongs there.
+  DetachStateHandlers();
 
   // async_co_ is the one registry ref the context holds directly. Drop it
   // while its state is still guaranteed open.
@@ -5207,8 +5223,18 @@ val LuaContext::Reset(const Args& /*info*/) {
   alive_ = std::make_shared<std::atomic<bool>>(true);
 
   // Swap. This drops the context's share of the old runtime; it is destroyed
-  // here iff no handle still holds one.
-  runtime_ = std::move(fresh);
+  // here iff no handle still holds one. If one does, its finalizers run whenever
+  // that handle goes, which can be after this context has.
+  {
+    const ScopedFlag retiring(retiring_state_);
+    const std::shared_ptr<lua_core::LuaRuntime> retired =
+      std::exchange(runtime_, std::move(fresh));
+    if (retired.use_count() > 1) {
+      retired->SetOutputHandler(nullptr);
+    } else {
+      retired->CloseState();
+    }
+  }
 
   // From here reset() is a *holder*, and it runs user JS while holding (the
   // callbacks object's traps, the type converters under the shared-table
@@ -5340,6 +5366,20 @@ void LuaContext::SweepUnpushedJsCallbacks(const std::vector<std::string>& names)
   }
 }
 
+// Native: LuaContext::HoldInstance. Keeps an instance's record for as long as the
+// value converted from it lives: that value is only an id until it is pushed, and
+// user JS and the collector can run before then. The last hold takes the record
+// along if the value was never pushed.
+std::shared_ptr<void> LuaContext::HoldInstance(const int ref_id) {
+  ++js_userdata_.at(ref_id).holds;
+  return {nullptr, [this, alive = context_alive_, ref_id](void*) {
+    if (!alive->load()) return;
+    const auto it = js_userdata_.find(ref_id);
+    if (it == js_userdata_.end() || --it->second.holds > 0) return;
+    if (!runtime_->HasUserdata(ref_id)) js_userdata_.erase(it);
+  }};
+}
+
 // Native: LuaContext::ReadmitInstance. Puts back the record of an instance that
 // Lua has let go of and JavaScript has not.
 bool LuaContext::ReadmitInstance(const val& obj, const int ref_id,
@@ -5386,9 +5426,10 @@ std::optional<lua_core::LuaValue> LuaContext::ClassInstanceMarkerToCore(const va
       const std::string class_name = js::Utf8(cn);
       if (js_userdata_.find(ref_id) != js_userdata_.end() ||
           ReadmitInstance(obj, ref_id, class_name)) {
-        return lua_core::LuaValue::from(lua_core::LuaUserdataRef(
-          ref_id, runtime_->RawState(), /*is_opaque=*/false, LUA_NOREF,
-          /*is_proxy=*/false, class_name));
+        lua_core::LuaUserdataRef ref(ref_id, runtime_->RawState(), /*is_opaque=*/false,
+                                     LUA_NOREF, /*is_proxy=*/false, class_name);
+        ref.KeepAlive(HoldInstance(ref_id));
+        return lua_core::LuaValue::from(std::move(ref));
       }
     }
     // A foreign class instance still deep-copies, and that is deliberate (M6).

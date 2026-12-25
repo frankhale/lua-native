@@ -27,6 +27,7 @@
       "target_name": "lua-native",
       "sources": [
         "src/lua-native.cpp",
+        "src/lua-async-worker.cpp",
         "src/core/lua-runtime.cpp"
       ],
       "include_dirs": [

@@ -1203,6 +1203,12 @@ export interface LuaContext {
    * coroutine-driven and stays on the main thread, so it is not restricted this
    * way.
    *
+   * **Ending the process or the Worker.** A pending run keeps the process alive,
+   * but `process.exit()`, an uncaught error and `worker.terminate()` do not wait
+   * for it. After `terminate()` the script is cancelled as by {@link cancel}, so
+   * one with no `timeout`, `maxInstructions` or counting hook goes on using its
+   * thread until it returns or the process ends.
+   *
    * @param script The Lua script to execute
    * Takes `{ chunkName }` like {@link execute_script} — see {@link ChunkNameOptions}.
    *
@@ -2142,7 +2148,9 @@ export interface LuaContext {
    * been destroyed", which means the `LuaContext` itself was garbage-collected.
    * A JavaScript `__gc` metamethod still fires during the reset, and a handle
    * it receives for the object being finalized is already in the invalidated
-   * state: the object is mid-collection and will not exist a moment later. The old state itself is kept alive until the last such wrapper is
+   * state: the object is mid-collection and will not exist a moment later. A
+   * method of this context called from there throws, since the state it would
+   * act on is not set up yet. The old state itself is kept alive until the last such wrapper is
    * garbage-collected, so its memory is only reclaimed once they are gone —
    * `release()` them first to reclaim it immediately.
    *

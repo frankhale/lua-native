@@ -166,7 +166,7 @@ static_assert(AllTagsDistinct(),
 namespace lua_occupancy {
 enum class Claim : unsigned {
   None = 0,
-  // An async run owns the state: a libuv worker (execute_script_async /
+  // An async run owns the state: a worker thread (execute_script_async /
   // execute_file_async) or a suspended coroutine-driven run (execute_async).
   AsyncInFlight = 1U << 0,
   // Lua is on this thread's C stack — a host callback, a metamethod, a __gc
@@ -398,6 +398,9 @@ struct UserdataEntry {
   // per-class, while readable/writable are per-instance, so the entry has to
   // carry the link back to its class.
   std::string class_name;
+  // Converted values that stand for this one and have not reached Lua yet; see
+  // HoldInstance.
+  int holds = 0;
 };
 
 // One named property accessor registered by `register_class` (P2b). Either half
@@ -463,7 +466,8 @@ public:
     // Pushes the current value into `context` under `name`, then records the
     // context as a subscriber. Pushing first means a context whose initial push
     // failed is never recorded. Throws Napi::Error if the push fails.
-    void Subscribe(const Napi::Object& context, const std::string& name);
+    void Subscribe(const Napi::Object& context, const std::string& name,
+                   ContextLiveness liveness);
 
     // Pushes the current value into one already-subscribed context without
     // recording it again. Used by LuaContext::Reset to re-establish the shared
@@ -481,10 +485,12 @@ private:
       // reads back empty and is pruned on the next propagation.
       Napi::ObjectReference context;
       std::string name;
+      ContextLiveness liveness;
     };
     std::vector<Subscriber> subscribers_;
 
-    // Re-pushes the value into every live subscriber and prunes collected ones.
+    // Re-pushes the value into every live subscriber and prunes the collected
+    // and the closed.
     // Contexts that reject the push (e.g. one busy with an async operation) are
     // collected and reported together, after every other context has been
     // updated — one unavailable context must not silently skip the rest.
@@ -585,6 +591,10 @@ public:
     Napi::Value GC(const Napi::CallbackInfo& info);
 
     void ClearBusy();
+
+    // Lets go of the state without touching it: the environment is ending while
+    // a worker thread is still running a script on it (LuaAsyncWorker::Abandon).
+    void SurrenderRuntime();
 
     // True while any async op (worker-thread or coroutine-driven) is in flight.
     // Lua-side entry points (the function trampoline, table traps) consult this
@@ -1206,6 +1216,8 @@ private:
     // replacement, so a finalizer that calls reset() would see a fresh runtime
     // reporting depth 0 (CR-9 F1).
     bool in_reset_ = false;
+    // True while reset() lets go of the old state, whose finalizers can call in.
+    bool retiring_state_ = false;
 
     // Names of classes already registered on this context. luaL_newmetatable
     // silently returns the existing metatable for a repeated name, so a second
@@ -1450,6 +1462,7 @@ private:
     std::optional<lua_core::LuaValue> RoundTripMarkerToCore(const Napi::Object& obj);
     std::optional<lua_core::LuaValue> ClassInstanceMarkerToCore(const Napi::Object& obj);
     bool ReadmitInstance(const Napi::Object& obj, int ref_id, const std::string& class_name);
+    std::shared_ptr<void> HoldInstance(int ref_id);
     lua_core::LuaValue ConvertNamingThrow(const Napi::Value& value);
     std::optional<lua_core::LuaValue> ApplyTypeConverters(const Napi::Value& value,
                                                           int depth);
@@ -1471,6 +1484,7 @@ private:
     // teardown (lua_close fires __gc) reaches a member being torn down or
     // repopulated. Shared by ~LuaContext and reset().
     void DetachRuntimeHandlers() const;
+    void DetachStateHandlers() const;
 
     void RegisterCallbacks(const Napi::Object& callbacks);
     std::string GlobalFunctionKey(const std::string& name);

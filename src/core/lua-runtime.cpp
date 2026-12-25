@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +16,10 @@ const char* FailureText(const std::exception& e) noexcept {
 }
 
 namespace {
+// Its address is the key a registered class's metatable holds the class name
+// under: one no script can write, and reading it allocates nothing.
+constexpr char kClassMarkerKey = 0;
+
 // Restores the Lua stack top when it goes out of scope.
 //
 // **Never declare one inside a RunProtected / ProtectedTableCall thunk.** It is
@@ -150,27 +153,21 @@ bool isSequentialArray(lua_State* L, int index) {
   return int_keys == len;  // every slot 1..len present and nothing else
 }
 
-// Pushes a table key as an integer when the whole string parses cleanly as one
-// (without overflow), otherwise as a string. Note: this means a key that looks
-// like an integer is always addressed as an integer key — a genuine string key
-// such as "123" is not reachable through this string-based API. A value that
-// overflows int64 (e.g. "99999999999999999999") stays a string key rather than
-// being silently clamped.
+// Pushes a table key as an integer when it is exactly how that integer is
+// written, otherwise as a string. Note: this means a key that looks like an
+// integer is always addressed as an integer key — a genuine string key such as
+// "123" is not reachable through this string-based API.
+//
+// Exactly, because this reads a key JavaScript turned into text, and it writes
+// an integer one way only. "007", "-0", "+7", " 7" and "7\0x" are strings: read
+// as integers they answered with, and wrote to, some other entry of the table.
+// So is a value past int64, rather than being silently clamped.
 void PushTableKey(lua_State* L, const std::string& key) {
-  // strtoll accepts leading whitespace and a '+' sign, which would silently
-  // alias e.g. " 12" or "+12" onto integer key 12. Only treat a key as integer
-  // when it's a bare optional-'-' digit string, so those stay string keys.
-  const bool looks_numeric =
-      !key.empty() &&
-      (key[0] == '-' ? key.size() > 1 && std::isdigit(static_cast<unsigned char>(key[1])) != 0
-                     : std::isdigit(static_cast<unsigned char>(key[0])) != 0);
-  if (looks_numeric) {
-    errno = 0;
-    char* end = nullptr;
-    const long long int_key = strtoll(key.c_str(), &end, 10);
-    // Compared against the key's real end, not with the NUL strtoll stops at: a
-    // key holding one ("12\0x") is a string, not integer 12.
-    if (end == key.c_str() + key.size() && errno != ERANGE) {
+  const bool may_be_integer =
+      !key.empty() && (key[0] == '-' || std::isdigit(static_cast<unsigned char>(key[0])) != 0);
+  if (may_be_integer) {
+    const long long int_key = strtoll(key.c_str(), nullptr, 10);
+    if (std::to_string(int_key) == key) {
       lua_pushinteger(L, static_cast<lua_Integer>(int_key));
       return;
     }
@@ -584,7 +581,7 @@ void LuaRuntime::ExecutionHook(lua_State* L, lua_Debug* ar) {
   lua_getfield(L, LUA_REGISTRYINDEX, kRuntimeRegistryKey);
   auto* runtime = static_cast<LuaRuntime*>(lua_touserdata(L, -1));
   lua_pop(L, 1);
-  if (!runtime) return;
+  if (!runtime || runtime->unhooked_calls_ > 0) return;
 
   // A run being stopped is stopped again at every event, ahead of everything
   // else — the user's hook does not fire while it unwinds.
@@ -1548,11 +1545,12 @@ void LuaRuntime::CloseState() {
   pending_error_value_.reset();
 
   // lua_close() below runs __gc metamethods, which can reach the userdata GC
-  // and output callbacks. Clear them first so teardown never calls back into a
-  // (possibly already torn-down) host handler. The binding layer also clears
-  // these, but the core must not depend on it.
+  // callback. Clear it first so teardown never calls back into a (possibly
+  // already torn-down) host handler. The binding layer also clears it, but the
+  // core must not depend on it. The output handler is kept until the state has
+  // closed, because the caller of this is still there to be told; ~LuaRuntime,
+  // whose caller may not be, drops it first.
   userdata_gc_callback_ = nullptr;
-  output_handler_.reset();
   // lua_close also fires the host-fn sentinel __gc metamethods; clear the
   // callback so teardown never calls back into a torn-down binding handler (M2).
   host_fn_gc_callback_ = nullptr;
@@ -1578,9 +1576,18 @@ void LuaRuntime::CloseState() {
     lua_close(L_);
     L_ = nullptr;
   }
+  output_handler_.reset();
 }
 
-LuaRuntime::~LuaRuntime() { CloseState(); }
+LuaRuntime::~LuaRuntime() {
+  // Every handler CloseState leaves alone. Whoever installed them can be gone
+  // already, and lua_close runs finalizers that would call them.
+  output_handler_.reset();
+  input_handler_.reset();
+  file_reader_.reset();
+  debug_hook_.reset();
+  CloseState();
+}
 
 // --- Userdata metatable registration ---
 
@@ -2143,7 +2150,7 @@ void LuaRuntime::RegisterClass(
   // Marker so ToLuaValue recognizes instances as JS-backed class userdata
   // (and recovers the class name) rather than treating them as opaque.
   lua_pushstring(L_, class_name.c_str());
-  lua_setfield(L_, -2, kClassMarkerField);
+  lua_rawsetp(L_, -2, &kClassMarkerKey);
 
   // Operator overloads / other metamethods dispatch through the host bridge.
   // Built by the shared helper like every other host-function closure: class
@@ -2504,6 +2511,12 @@ void LuaRuntime::AddSearchPath(const std::string& path) const {
       "register_module() or add_searcher() to serve modules from the host.");
   }
 
+  // `require` reads package.path as a C string, so everything after the NUL,
+  // paths added later included, would never be searched.
+  if (path.find('\0') != std::string::npos) {
+    throw std::runtime_error("a search path cannot contain a NUL character");
+  }
+
   // Protected so the pushstring/setfield allocation (M3) — and a __newindex on
   // a metatabled package table — throw rather than abort.
   //
@@ -2550,12 +2563,10 @@ void LuaRuntime::RegisterModuleTable(const std::string& name,
   // Protected so the table build (M3) and the reads/writes on package.loaded
   // can't abort; validation throws propagate out of RunProtected unchanged.
   RunProtected([&]() {
-    PushProtectedGlobal("package");
-    lua_getfield(L_, -1, "loaded");
-    if (lua_isnil(L_, -1)) {
-      throw std::runtime_error(
-        "Cannot register module: package.loaded is not available.");
-    }
+    // The table `require` reads, which `package.loaded` only starts out as: a
+    // script can assign that field, and a module stored through it was then
+    // reported as registered and never found.
+    luaL_getsubtable(L_, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
 
     // Create the module table
     lua_newtable(L_);
@@ -2571,7 +2582,7 @@ void LuaRuntime::RegisterModuleTable(const std::string& name,
       SetFieldSized(L_, entry.key);
     }
 
-    // package.loaded[name] = module_table
+    // loaded[name] = module_table
     SetFieldSized(L_, name);
   });
 }
@@ -3186,7 +3197,7 @@ int LuaRuntime::DeniedFileDoorNil(lua_State* L) {
 // difference between closing a door and breaking `require`.
 int LuaRuntime::DeniedSearcher(lua_State* L) {
   const char* what = lua_tostring(L, lua_upvalueindex(1));
-  lua_pushfstring(L, "\n\tno %s searcher (filesystem access denied)",
+  lua_pushfstring(L, "no %s searcher (filesystem access denied)",
                   what ? what : "file");
   return 1;
 }
@@ -3388,7 +3399,7 @@ int LuaRuntime::JsSearcher(lua_State* L) {
   lua_pop(L, 1);
   const char* func_name = lua_tostring(L, lua_upvalueindex(1));
   if (!runtime || !func_name) {
-    lua_pushstring(L, "\n\tsearcher unavailable");
+    lua_pushstring(L, "searcher unavailable");
     return 1;
   }
   if (runtime->async_mode_) {
@@ -3397,7 +3408,7 @@ int LuaRuntime::JsSearcher(lua_State* L) {
 
   const auto it = runtime->host_functions_.find(func_name);
   if (it == runtime->host_functions_.end()) {
-    lua_pushfstring(L, "\n\tno searcher '%s'", func_name);
+    lua_pushfstring(L, "no searcher '%s'", func_name);
     return 1;
   }
 
@@ -3438,7 +3449,7 @@ int LuaRuntime::JsSearcher(lua_State* L) {
     if (ok) {
       if (!result || std::holds_alternative<std::monostate>(result->value)) {
         // nil/absent -> not found by this searcher (try the next one).
-        StageMessage(L, "\n\tno JS module '%s'", modname);
+        StageMessage(L, "no JS module '%s'", modname);
       } else if (!std::holds_alternative<std::string>(result->value)) {
         StageLocatedMessage(L,
           "JS searcher for '%s' must return a Lua source string or nil", modname);
@@ -3776,6 +3787,19 @@ int LuaRuntime::ProtectedLoadFileRunner(lua_State* L) {
   return 1;
 }
 
+namespace {
+// Why `filepath` cannot name a file, or null if it can. A NUL ends the name the
+// system is given, so "notes.lua\0.txt" opened notes.lua, past any check the
+// caller had made of how the path ends.
+const char* UnusableFilePath(const std::string& filepath) {
+  if (filepath.empty()) return "File path cannot be empty";
+  if (filepath.find('\0') != std::string::npos) {
+    return "File path cannot contain a NUL character";
+  }
+  return nullptr;
+}
+}  // namespace
+
 // luaL_loadfilex under a pcall, leaving the chunk (or the error message) on top
 // and returning the load's status.
 //
@@ -3817,9 +3841,7 @@ int LuaRuntime::LoadNamedFile(const std::string& filepath,
 CompileResult LuaRuntime::CompileFile(const std::string& filepath,
                                        const bool strip_debug,
                                        const std::string& chunk_name) const {
-  if (filepath.empty()) {
-    return std::string("File path cannot be empty");
-  }
+  if (const char* problem = UnusableFilePath(filepath)) return std::string(problem);
 
   const StackGuard guard(L_);
   // See CompileScript: parsing allocates, so a GC step here can run a __gc
@@ -4370,9 +4392,7 @@ ScriptResult LuaRuntime::ExecuteScript(const std::string& script,
 }
 
 ScriptResult LuaRuntime::ExecuteFile(const std::string& filepath) const {
-  if (filepath.empty()) {
-    return std::string("File path cannot be empty");
-  }
+  if (const char* problem = UnusableFilePath(filepath)) return std::string(problem);
 
   last_error_value_.reset();
 
@@ -4703,6 +4723,41 @@ void ThrowKeyCollision(const std::string& key) {
 }
 } // namespace
 
+// Trampoline for RefValue: [value] -> [ref].
+int LuaRuntime::ProtectedRefRunner(lua_State* L) {
+  lua_pushinteger(L, luaL_ref(L, LUA_REGISTRYINDEX));
+  return 1;
+}
+
+// luaL_ref for the value at `abs_index`, which stays where it is. Throws where
+// luaL_ref would raise.
+//
+// It raises when the registry has to grow and maxMemory will not let it, and a
+// raise from inside a conversion jumps over every C++ frame above it: the parts
+// already copied were never freed, nor were the registry slots they held.
+int LuaRuntime::RefValue(lua_State* L, const int abs_index) {
+  if (!lua_checkstack(L, 2)) {
+    throw std::runtime_error("Lua stack overflow while reading a value");
+  }
+  LuaRuntime* const runtime = detail::OwningRuntime(L);
+  lua_pushcfunction(L, ProtectedRefRunner);  // light C function: never raises
+  lua_pushvalue(L, abs_index);
+  // Not a call the script made. A call hook told of it could change the table
+  // being walked, and lua_next raises on one that was.
+  if (runtime != nullptr) ++runtime->unhooked_calls_;
+  const int status = lua_pcall(L, 1, 1, 0);
+  if (runtime != nullptr) --runtime->unhooked_calls_;
+  if (status != LUA_OK) {
+    const std::string reason =
+        lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "not enough memory";
+    lua_pop(L, 1);
+    throw std::runtime_error(reason);
+  }
+  const int ref = static_cast<int>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+  return ref;
+}
+
 // A plain table (no metatable, not a sequence) as a string-keyed map. Called
 // under TableToLuaValue's StackGuard.
 LuaPtr LuaRuntime::PlainTableToMap(lua_State* L, const int abs_index, const int depth) {
@@ -4717,9 +4772,10 @@ LuaPtr LuaRuntime::PlainTableToMap(lua_State* L, const int abs_index, const int 
       ChargeConversion(L, StringBytes(len));
       key.assign(str, len);
     } else if (key_type == LUA_TNUMBER) {
-      lua_pushvalue(L, -2);
-      key = lua_tostring(L, -1);
-      lua_pop(L, 1);
+      // Not lua_tostring, which makes a Lua string and so can raise: see RefValue.
+      std::array<char, LUA_N2SBUFFSZ> text{};
+      (void)lua_numbertocstring(L, -2, text.data());
+      key = text.data();
     } else {
       // LIMITATIONS §5: a boolean, table or function key has no JavaScript
       // object-key equivalent, so the entry is dropped. StrictConversion
@@ -4771,9 +4827,7 @@ LuaPtr LuaRuntime::TableToLuaValue(lua_State* L, const int abs_index, const int 
   // Metatabled tables are kept as registry references to preserve metamethods
   if (lua_getmetatable(L, abs_index)) {
     lua_pop(L, 1);  // pop metatable
-    lua_pushvalue(L, abs_index);
-    const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    return std::make_shared<LuaValue>(LuaValue::from(LuaTableRef(ref, L)));
+    return std::make_shared<LuaValue>(LuaValue::from(LuaTableRef(RefValue(L, abs_index), L)));
   }
   // `tableAs: 'map'`: keep plain tables by reference too, so the binding
   // can materialize them with their real keys. Checked before the sequence
@@ -4784,9 +4838,7 @@ LuaPtr LuaRuntime::TableToLuaValue(lua_State* L, const int abs_index, const int 
   // exactly the data-dependent return type LIMITATIONS §2 and §5 both
   // refuse.
   if (PreserveTableKeys(L)) {
-    lua_pushvalue(L, abs_index);
-    const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    return std::make_shared<LuaValue>(LuaValue::from(LuaTableRef(ref, L)));
+    return std::make_shared<LuaValue>(LuaValue::from(LuaTableRef(RefValue(L, abs_index), L)));
   }
 
   // Plain tables (no metatable) are deep-copied as before
@@ -4806,41 +4858,32 @@ LuaPtr LuaRuntime::TableToLuaValue(lua_State* L, const int abs_index, const int 
 
 // LUA_TUSERDATA: one of ours (proxy, opaque, or a registered class instance),
 // or a Lua-created one kept as an opaque registry reference.
+//
+// One of ours is held by the registry as well, for as long as the value lives.
+// Its id finds the JS object only while the binding has a record of it, and the
+// record goes with the last userdata: a converter that ran the collector while
+// an earlier result was being converted turned a later one into null.
 LuaPtr LuaRuntime::UserdataToLuaValue(lua_State* L, const int abs_index) {
-  // Check if it's our proxy userdata (property-access-enabled)
-  if (luaL_testudata(L, abs_index, kProxyUserdataMetaName)) {
-    if (const auto* block = static_cast<int*>(lua_touserdata(L, abs_index))) {
-      return std::make_shared<LuaValue>(LuaValue::from(
-        LuaUserdataRef(*block, L, false, LUA_NOREF, true)));
+  const bool proxy = luaL_testudata(L, abs_index, kProxyUserdataMetaName) != nullptr;
+  bool ours = proxy || luaL_testudata(L, abs_index, kUserdataMetaName) != nullptr;
+  std::string class_name;
+  if (!ours && lua_getmetatable(L, abs_index)) {
+    // A registered class's metatable carries its name. Raw, because a script can
+    // give a library's metatable a metatable, whose __index would run here.
+    lua_rawgetp(L, -1, &kClassMarkerKey);
+    if (lua_type(L, -1) == LUA_TSTRING) {
+      class_name = lua_tostring(L, -1);
+      ours = true;
     }
+    lua_pop(L, 2);  // marker + metatable
   }
-  // Check if it's our opaque userdata
-  if (luaL_testudata(L, abs_index, kUserdataMetaName)) {
-    if (const auto* block = static_cast<int*>(lua_touserdata(L, abs_index))) {
-      return std::make_shared<LuaValue>(LuaValue::from(
-        LuaUserdataRef(*block, L)));
-    }
+  const int ref = RefValue(L, abs_index);
+  if (!ours) {
+    return std::make_shared<LuaValue>(LuaValue::from(LuaUserdataRef(-1, L, true, ref)));
   }
-  // Check if it's a registered class instance (per-class metatable carries
-  // a __lua_native_class marker). Treat as JS-backed userdata.
-  if (lua_getmetatable(L, abs_index)) {
-    lua_getfield(L, -1, kClassMarkerField);
-    if (lua_isstring(L, -1)) {
-      std::string class_name = lua_tostring(L, -1);
-      lua_pop(L, 2);  // marker + metatable
-      if (const auto* block = static_cast<int*>(lua_touserdata(L, abs_index))) {
-        return std::make_shared<LuaValue>(LuaValue::from(
-          LuaUserdataRef(*block, L, false, LUA_NOREF, false, std::move(class_name))));
-      }
-    } else {
-      lua_pop(L, 2);  // non-string field + metatable
-    }
-  }
-  // Lua-created userdata (from libraries like io) - store as opaque registry ref
-  lua_pushvalue(L, abs_index);
-  const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  const int ref_id = *static_cast<const int*>(lua_touserdata(L, abs_index));
   return std::make_shared<LuaValue>(LuaValue::from(
-    LuaUserdataRef(-1, L, true, ref)));
+    LuaUserdataRef(ref_id, L, false, ref, proxy, std::move(class_name))));
 }
 
 LuaPtr LuaRuntime::ToLuaValue(lua_State* L, const int index, const int depth) {
@@ -4876,16 +4919,12 @@ LuaPtr LuaRuntime::ToLuaValue(lua_State* L, const int index, const int depth) {
     }
     case LUA_TTABLE:
       return TableToLuaValue(L, abs_index, depth);
-    case LUA_TFUNCTION: {
-      lua_pushvalue(L, abs_index);
-      const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-      return std::make_shared<LuaValue>(LuaValue::from(LuaFunctionRef(ref, L)));
-    }
+    case LUA_TFUNCTION:
+      return std::make_shared<LuaValue>(LuaValue::from(LuaFunctionRef(RefValue(L, abs_index), L)));
     case LUA_TTHREAD: {
       lua_State* thread = lua_tothread(L, abs_index);
-      lua_pushvalue(L, abs_index);
-      const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-      return std::make_shared<LuaValue>(LuaValue::from(LuaThreadRef(ref, L, thread)));
+      return std::make_shared<LuaValue>(
+        LuaValue::from(LuaThreadRef(RefValue(L, abs_index), L, thread)));
     }
     case LUA_TUSERDATA:
       return UserdataToLuaValue(L, abs_index);

@@ -218,7 +218,7 @@ elseif(APPLE)
 endif()
 
 # Define the shared library for the Node.js addon (adapter)
-add_library(lua-native SHARED src/lua-native.h src/lua-native.cpp)
+add_library(lua-native SHARED src/lua-native.h src/lua-native.cpp src/lua-async-worker.h src/lua-async-worker.cpp)
 
 # Set the output name and extension to match Node.js addon expectations
 set_target_properties(lua-native PROPERTIES

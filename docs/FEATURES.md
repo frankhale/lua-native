@@ -332,7 +332,7 @@ Metatabled Lua tables are kept as Lua registry references and wrapped in JS Prox
 - `ToLuaValue` LUA_TTABLE case: checks `lua_getmetatable()` before deep-copy. If metatable exists, creates `LuaTableRef` via `luaL_ref`. Otherwise falls through to existing deep-copy logic.
 - `PushLuaValue` handles `LuaTableRef`: `lua_rawgeti(L, LUA_REGISTRYINDEX, ref)` to push the original table.
 - Five table operation methods on `LuaRuntime`:
-  - `GetTableField(registry_ref, key)` — uses `lua_getfield` (triggers `__index`), with integer key detection via `strtoll` for `lua_geti`
+  - `GetTableField(registry_ref, key)` — uses `lua_getfield` (triggers `__index`), with integer key detection (below)
   - `SetTableField(registry_ref, key, value)` — uses `lua_setfield` (triggers `__newindex`), with integer key detection for `lua_seti`
   - `HasTableField(registry_ref, key)` — `lua_getfield` + nil check
   - `GetTableKeys(registry_ref)` — iterates with `lua_next`
@@ -354,7 +354,7 @@ Metatabled Lua tables are kept as Lua registry references and wrapped in JS Prox
 
 **`_tableRef` non-enumerable:** Hidden from `Object.keys()` / `for...in` but detectable for round-trip reconstruction. Same pattern as the `_userdata` external used for userdata passthrough.
 
-**Integer key detection:** `GetTableField` and `SetTableField` attempt to parse string keys as integers via `strtoll`. If the key is a pure integer string (e.g., `"1"`, `"42"`), `lua_geti`/`lua_seti` are used instead of `lua_getfield`/`lua_setfield` for correct Lua sequence access.
+**Integer key detection:** `GetTableField` and `SetTableField` address a string key as an integer when it is exactly how that integer is written (`"1"`, `"42"`, `"-3"`), for correct Lua sequence access. Any other spelling is a string key: `"007"`, `"-0"` and `"+7"` do not reach entries 7 and 0.
 
 ---
 
@@ -467,7 +467,7 @@ Non-string elements in the array produce a `TypeError`. Unknown preset strings p
 
 ### Overview
 
-`execute_script_async()` and `execute_file_async()` run Lua scripts on the libuv thread pool via `Napi::AsyncWorker`, returning Promises. This keeps the Node.js event loop free during CPU-heavy Lua computation. JS callbacks are disallowed in async mode — scripts that call registered JS functions get a clear error.
+`execute_script_async()` and `execute_file_async()` run Lua scripts on worker threads of the addon's own, returning Promises. This keeps the Node.js event loop free during CPU-heavy Lua computation. JS callbacks are disallowed in async mode — scripts that call registered JS functions get a clear error.
 
 **Cross-context values.** A table handle, environment, coroutine or Lua function belonging to a *different* context is rejected by `set_global`, `set_metatable`, `release`, `resume`, `create_coroutine` and `execute_script_in` alike — its registry index addresses an unrelated state. To copy data between contexts, read it by value: `b.set_global('cfg', a.get_global('cfg'))`, not `a.get_global_ref('cfg')`. Plain objects (including registered class instances and JS-created userdata) are deep-copied across as ordinary data; a table handle is a Proxy whose own keys are its API, so before CR-17 the same "deep copy" policy silently produced a table of method names instead of the data.
 
@@ -475,7 +475,7 @@ Non-string elements in the array produce a `TypeError`. Unknown preset strings p
 
 ### Architecture
 
-**AsyncWorker pattern:** Two classes (`LuaScriptAsyncWorker`, `LuaFileAsyncWorker`) extend `Napi::AsyncWorker`. The libuv worker thread calls `Execute()`, which is pure C++ (no N-API). The main thread calls `OnOK()`, where N-API conversions happen.
+**AsyncWorker pattern:** Two classes (`LuaScriptAsyncWorker`, `LuaFileAsyncWorker`) extend `LuaAsyncWorker` (`src/lua-async-worker.{h,cpp}`), which stands where `Napi::AsyncWorker` did until December 24, 2026. That one uses libuv's thread pool, which Node waits for before it ends a process or a Worker, so a script that did not return kept `process.exit()` from ever finishing (see `ASYNC.md`, "The threads, and how a process ends"). The worker thread calls `Execute()`, which is pure C++ (no N-API). The main thread calls `OnOK()`, where N-API conversions happen.
 
 - `Execute()`: Sets `async_mode_` on the runtime, calls `ExecuteScript`/`ExecuteFile`, clears `async_mode_`. The result is stored in a `ScriptResult` member.
 - `OnOK()`: Clears the busy flag, converts the `ScriptResult` to N-API values via `CoreToNapi`, resolves or rejects the deferred Promise.
@@ -508,7 +508,7 @@ Non-string elements in the array produce a `TypeError`. Unknown preset strings p
 **Core layer:**
 - `HasPackageLibrary()` (private helper): Checks that the `package` global is a table. Used by both methods to validate the prerequisite.
 - `AddSearchPath(path)`: Uses `StackGuard`. Gets `package.path`, appends the new path with `;` separator, sets it back.
-- `RegisterModuleTable(name, entries)`: Uses `StackGuard`. Gets `package.loaded`, creates a new Lua table, iterates the entries vector — for function entries, pushes a `lua_pushcclosure` with `LuaCallHostFunction` (function name as upvalue); for value entries, pushes via `PushLuaValue`. Sets the table in `package.loaded[name]`.
+- `RegisterModuleTable(name, entries)`: Uses `StackGuard`. Gets the registry's loaded table (the one `require` reads, whatever a script has assigned to `package.loaded`), creates a new Lua table, iterates the entries vector — for function entries, pushes a `lua_pushcclosure` with `LuaCallHostFunction` (function name as upvalue); for value entries, pushes via `PushLuaValue`. Sets the table there under `name`.
 
 **N-API layer:**
 - `AddSearchPath`: Busy check, string validation, `?` placeholder validation, delegates to core.
@@ -731,7 +731,8 @@ Three capabilities, per the roadmap:
   1. A shared instance metatable `_class_mt_<class_name>` with `__gc`
      (`UserdataGC`), `__index` (a new `ClassIndex` closure carrying the class
      name), `__newindex` (reuses `UserdataNewIndex` → the property setter),
-     `__name`, a `__lua_native_class` marker, and one `LuaCallHostFunction`
+     `__name`, the class name under a light-userdata key as a marker (a script
+     can neither read nor write it), and one `LuaCallHostFunction`
      closure per metamethod (the same bridge `set_metatable` uses).
   2. A shared method table in the registry at `_class_methods_<class_name>`
      mapping method name → host function name.
@@ -743,8 +744,8 @@ Three capabilities, per the roadmap:
   rather than per-instance.
 - `LuaUserdataRef` gained a `class_name` field. When non-empty, `PushLuaValue`
   materializes the instance with the class metatable (instead of the opaque/
-  proxy metatables). `ToLuaValue` recognizes a class instance by the
-  `__lua_native_class` marker on its metatable and reconstructs a JS-backed
+  proxy metatables). `ToLuaValue` recognizes a class instance by the marker on
+  its metatable and reconstructs a JS-backed
   (`opaque = false`) `LuaUserdataRef` carrying the class name — so `self` and
   operands arrive in JS as the original instance object, not an opaque handle.
 
@@ -800,7 +801,7 @@ throws a descriptive error — an instance needs property/method storage.
 
 `execute_async(script)` runs Lua as a coroutine **on the main thread** and
 transparently awaits JavaScript Promises returned by host functions. This is
-distinct from `execute_script_async` (which runs on a libuv worker thread and
+distinct from `execute_script_async` (which runs on a worker thread and
 forbids callbacks). When a host function returns a Promise, the Lua coroutine
 suspends until it settles and resumes with the resolved value — so Lua code reads
 naturally:
@@ -1234,19 +1235,23 @@ construction).
    frames are still executing on.
 2. **Build the replacement first.** `make_shared<LuaRuntime>(runtime_->GetConfig())`
    runs before anything is torn down, so a construction failure leaves the
-   context with its current, working state rather than no state at all.
-3. **Detach the outgoing runtime** (`DetachRuntimeHandlers`) — the userdata GC,
-   host-function GC, property, and output handlers all close over `this`, and
+   context with its current, working state rather than no state at all. It is
+   sealed here too (`allowBytecode`, `filesystem`): step 6 runs the old state's
+   finalizers, and one that called back in found the stock libraries.
+3. **Detach the outgoing runtime** (`DetachStateHandlers`) — the userdata GC,
+   host-function GC and property handlers all close over `this`, and
    `lua_close` fires `__gc` metamethods that must not reach members this call is
-   about to clear.
+   about to clear. The print handler stays, so what a finalizer prints does not
+   end up on the real stdout.
 4. **Drop `async_co_`**, the one registry ref the context holds directly rather
    than through a handle, while its state is still guaranteed open.
 5. **Invalidate outstanding handles**: flip `alive_` and mint a fresh flag.
-6. **Swap** `runtime`, then clear the bookkeeping that described the old state's
+6. **Swap** `runtime`, closing the old state unless a handle still holds it. A
+   finalizer that calls a method of the context meanwhile is refused. Then clear the bookkeeping that described the old state's
    contents (`js_callbacks_`, `js_userdata_`, `js_error_registry_`,
    `registered_classes_`).
 7. **Replay** the context-level configuration onto the new state, in the
-   constructor's order: `allowBytecode`, search paths, callbacks, print handler.
+   constructor's order: search paths, callbacks, print handler.
    A step that fails does not stop the ones after it, and the first failure is
    what `reset()` throws. The old state is gone by then, and stopping part way
    left a context whose scripts printed to the real stdout.

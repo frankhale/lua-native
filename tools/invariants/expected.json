@@ -145,7 +145,7 @@
     "ProtectedTablePairsCollect": "NOT_EXPOSED",
     "ProtectedTableKeysCollect": "NOT_EXPOSED",
     "LuaRuntime::InheritClassMetamethods": "EXPOSED: lua_getfield lua_setfield lua_tostring",
-    "LuaRuntime::PlainTableToMap": "EXPOSED: ToLuaValue lua_tolstring lua_tostring",
+    "LuaRuntime::PlainTableToMap": "EXPOSED: ToLuaValue lua_tolstring",
     "LuaRuntime::GetTableKeys": "EXPOSED: lua_tolstring"
   },
   "occupancy-policy-sites": {
@@ -169,26 +169,26 @@
   },
   "assertion-strength": {
     "spec files scanned": "invariants.spec.ts, lua-native.spec.ts",
-    "toThrow assertions examined": 610,
-    "negative (.not) — exempt by design": 43,
+    "toThrow assertions examined": 617,
+    "negative (.not) — exempt by design": 44,
     "BARE positive assertions": 0
   },
   "exception-surface": {
     "throw sites (binding)": 56,
-    "throw sites (core)": 49,
+    "throw sites (core)": 51,
     "catch sites (binding)": 108,
     "catch sites (core)": 39,
     "RunProtected calls (core)": 42,
-    "lua_pcall calls (core)": 14
+    "lua_pcall calls (core)": 15
   },
   "scanner-coverage": {
-    "binding: functions found": 231,
+    "binding: functions found": 234,
     "binding: Napi::Value SymbolIteratorKey(Napi::Env env);": "declaration",
     "binding: LuaTableRefData* TableRefDataFrom(const Napi::Value& value);": "declaration",
     "binding: LuaFunctionData* LuaFunctionDataFrom(const Napi::Value& value);": "declaration",
     "binding: NODE_API_MODULE(NODE_GYP_MODULE_NAME, InitModule)": "macro-invocation",
     "binding: unattributed": 0,
-    "core: functions found": 267,
+    "core: functions found": 270,
     "core: constexpr size_t kTableHeaderBytes = 5 * sizeof(void*);": "declaration",
     "core: unattributed": 0
   },
@@ -239,8 +239,6 @@
     "LuaContext::ResolveAsyncCallTarget -> GetGlobalPath": "GUARDED",
     "LuaContext::ResolveAsyncCallTarget -> GetGlobal": "GUARDED",
     "LuaContext::Abort -> RequestAbort": "GUARDED",
-    "LuaContext::ReplayRuntimeSettings -> SetAllowBytecode": "GUARDED",
-    "LuaContext::ReplayRuntimeSettings -> SetFilesystemAccess": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> GarbageCollectParam": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> GarbageCollect": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> AddSearchPath": "GUARDED",
@@ -334,7 +332,7 @@
     "frame: UserdataNewIndex": "COVERED: userdata_proxy_set",
     "D. host-callback aliases": 9,
     "D. host-callback members": "debug_hook_, file_reader_, host_fn_gc_callback_, host_functions_, input_handler_, output_handler_, property_getter_, property_setter_, userdata_gc_callback_",
-    "D. Lua C frames in core": 38,
+    "D. Lua C frames in core": 39,
     "D. host-callable frames": 17,
     "D. exception-matrix frames": 39,
     "D. frames UNCLASSIFIED": 0,
@@ -404,6 +402,12 @@
     "F. retaining members UNCLASSIFIED": 0
   },
   "liveness-guarding": {
+    "LuaContext::DetachStateHandlers -> SetUserdataGCCallback": "UNCHECKED",
+    "LuaContext::DetachStateHandlers -> SetHostFunctionGCCallback": "UNCHECKED",
+    "LuaContext::DetachStateHandlers -> SetPropertyHandlers": "UNCHECKED",
+    "LuaContext::DetachStateHandlers -> DropInputHandler": "UNCHECKED",
+    "LuaContext::DetachStateHandlers -> DropFileReader": "UNCHECKED",
+    "LuaContext::DetachStateHandlers -> RemoveDebugHook": "UNCHECKED",
     "LuaContext::StageJsError -> get": "UNCHECKED",
     "LuaContext::StageJsError -> SetPendingErrorValue": "UNCHECKED",
     "LuaContext::LuaErrorToJsValue -> TakeLastErrorValue": "UNCHECKED",
@@ -418,6 +422,7 @@
     "LuaContext::FinishAsync -> SetAwaitDriverThread": "UNCHECKED",
     "LuaContext::FinishAsync -> ClearCancel": "UNCHECKED",
     "LuaContext::Cancel -> RequestCancel": "UNCHECKED",
+    "LuaContext::HoldInstance -> HasUserdata": "UNCHECKED",
     "LuaContext::RoundTripMarkerToCore -> get": "UNCHECKED",
     "LuaContext::NapiToCoreImpl -> RegisterReclaimableHostFunction": "UNCHECKED",
     "LuaContext::MapToTableRef -> CreateTable": "UNCHECKED",
@@ -427,8 +432,8 @@
     "LuaContext::TableRefToMap -> RefHasMetatable": "UNCHECKED",
     "LuaContext::RefForThisRuntime -> get": "UNCHECKED",
     "LuaContext::TableRefToNapi -> RefHasMetatable": "UNCHECKED",
-    "binding -> core edges": 154,
-    "UNCHECKED": 23
+    "binding -> core edges": 151,
+    "UNCHECKED": 30
   },
   "perf-claims": {
     "README.md: Bytecode precompilation — compile Lua to bytecode with `compile()`, load with `load_b...": "COVERED by A4-bytecode-start (C4)",
@@ -484,8 +489,8 @@
     "runs started, driven or ended": 24
   },
   "raising-calls": {
-    "raising calls": 344,
-    "Lua C frames": 42,
+    "raising calls": 339,
+    "Lua C frames": 43,
     "DumpFunction -> lua_tostring": "RULED via CompileFile, CompileScript",
     "LuaRuntime::CompileFile -> lua_tostring": "RULED via CompileFile",
     "LuaRuntime::CompileScript -> lua_tostring": "RULED via CompileScript",
@@ -495,14 +500,14 @@
     "a loop that leaves values: LuaRuntime::ReadThroughInputHandler": "RESERVED BY LuaIoRead",
     "a loop that leaves values: LuaRuntime::ProtectedStageRunner": "RESERVED",
     "a loop that leaves values: LuaRuntime::StageArguments": "RESERVED BY CallFunction, StageResumeValues",
-    "loops that push": 33
+    "loops that push": 32
   },
   "conversion-metering": {
     "copies out of Lua": 16,
     "meters opened": 12
   },
   "wasm:scanner-coverage": {
-    "wasm binding: functions found": 219,
+    "wasm binding: functions found": 221,
     "wasm binding: unattributed": 0,
     "wasm js layer: functions found": 64,
     "wasm js layer: unattributed": 0
@@ -702,8 +707,6 @@
     "LuaContext::SetFileReader -> SetFileReader": "GUARDED",
     "LuaContext::GC -> GarbageCollectParam": "GUARDED",
     "LuaContext::GC -> GarbageCollect": "GUARDED",
-    "LuaContext::ReplayRuntimeSettings -> SetAllowBytecode": "GUARDED",
-    "LuaContext::ReplayRuntimeSettings -> SetFilesystemAccess": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> GarbageCollectParam": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> GarbageCollect": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> AddSearchPath": "GUARDED",
@@ -719,6 +722,12 @@
     "LuaContext::InstallFileReader -> SetFileReader": "CONTAINED_BY_CALLERS(2)"
   },
   "wasm:liveness-guarding": {
+    "LuaContext::DetachStateHandlers -> SetUserdataGCCallback": "UNCHECKED",
+    "LuaContext::DetachStateHandlers -> SetHostFunctionGCCallback": "UNCHECKED",
+    "LuaContext::DetachStateHandlers -> SetPropertyHandlers": "UNCHECKED",
+    "LuaContext::DetachStateHandlers -> DropInputHandler": "UNCHECKED",
+    "LuaContext::DetachStateHandlers -> DropFileReader": "UNCHECKED",
+    "LuaContext::DetachStateHandlers -> RemoveDebugHook": "UNCHECKED",
     "LuaContext::StageJsError -> get": "UNCHECKED",
     "LuaContext::StageJsError -> SetPendingErrorValue": "UNCHECKED",
     "LuaContext::LuaErrorToJsValue -> TakeLastErrorValue": "UNCHECKED",
@@ -731,6 +740,7 @@
     "LuaContext::FinishAsync -> SetAwaitDriverThread": "UNCHECKED",
     "LuaContext::FinishAsync -> ClearCancel": "UNCHECKED",
     "LuaContext::Cancel -> RequestCancel": "UNCHECKED",
+    "LuaContext::HoldInstance -> HasUserdata": "UNCHECKED",
     "LuaContext::RoundTripMarkerToCore -> get": "UNCHECKED",
     "LuaContext::NapiToCoreImpl -> RegisterReclaimableHostFunction": "UNCHECKED",
     "LuaContext::MapToTableRef -> CreateTable": "UNCHECKED",
@@ -740,8 +750,8 @@
     "LuaContext::TableRefToMap -> RefHasMetatable": "UNCHECKED",
     "LuaContext::RefForThisRuntime -> get": "UNCHECKED",
     "LuaContext::TableRefToNapi -> RefHasMetatable": "UNCHECKED",
-    "binding -> core edges": 132,
-    "UNCHECKED": 21
+    "binding -> core edges": 129,
+    "UNCHECKED": 28
   },
   "wasm:reentry-guarding": {
     "user JS sites": 191,
@@ -836,6 +846,7 @@
     "function only in the native binding: LuaContext::LuaContext": "frozen",
     "function only in the native binding: LuaContext::OnAwaitRejectStatic": "frozen",
     "function only in the native binding: LuaContext::OnAwaitResolveStatic": "frozen",
+    "function only in the native binding: LuaContext::SurrenderRuntime": "frozen",
     "function only in the native binding: LuaFileAsyncWorker::OnError": "frozen",
     "function only in the native binding: LuaFileAsyncWorker::OnOK": "frozen",
     "function only in the native binding: LuaScriptAsyncWorker::OnError": "frozen",
@@ -898,6 +909,6 @@
     "function only in the wasm binding: WorkerRun": "frozen",
     "function only in the wasm binding: WorkerStackBottom": "frozen",
     "function only in the wasm binding: WorkerStackTop": "frozen",
-    "functions in both bindings": 183
+    "functions in both bindings": 185
   }
 }

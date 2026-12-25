@@ -204,7 +204,7 @@ refuses sooner. No other engine was measured.
 ## Building it
 
 ```bash
-brew install emscripten          # 7.0.1; the build refuses any other version
+brew install emscripten          # 7.0.5; the build refuses any other version
 npm run vcpkg-lua-wasm           # Lua for wasm32-emscripten, via the overlay triplet
 npm run build-wasm-debug         # build-wasm/debug/{node,web}/
 npm run build-wasm-release       # build-wasm/release/{node,web}/
@@ -231,13 +231,13 @@ The output is in `build-wasm/` and not `build/` because `node-gyp rebuild`
 deletes `build/`. Like `prebuilds/`, it is gitignored: the three web files are
 built locally and published, never committed.
 
-Sizes of what ships, release build of November 25, 2026:
+Sizes of what ships, release build of December 24, 2026:
 
 | File | Bytes | gzip -9 |
 |---|---|---|
-| `lua-native-core.wasm` | 748,604 | 250,969 |
-| `lua-native-core.mjs` | 99,992 | 26,132 |
-| `lua-native.mjs` | 53,784 | 17,136 |
+| `lua-native-core.wasm` | 801,282 | 268,306 |
+| `lua-native-core.mjs` | 100,165 | 26,146 |
+| `lua-native.mjs` | 57,730 | 18,081 |
 
 The glue contains no `eval` and no `new Function`.
 

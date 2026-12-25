@@ -18,8 +18,32 @@
 
 This document evaluates async execution for lua-native, explores the technical
 challenges, and provides the implementation plan. Phase 1 is complete — Lua
-scripts can run on worker threads via `Napi::AsyncWorker`, returning Promises.
+scripts can run on worker threads, returning Promises.
 JS callbacks are disallowed in async mode with a clear error message.
+
+### The threads, and how a process ends
+
+The runs are on threads of the addon's own (`src/lua-async-worker.cpp`). Until
+December 24, 2026 they were `Napi::AsyncWorker`s on libuv's thread pool, and
+Node waits for that pool: it joins the threads before the process ends, and it
+waits for the work before it ends a Worker. A script that did not return held up
+`process.exit()`, a process that an uncaught error should have ended, and
+`worker.terminate()`, for good. Nothing waits for the threads the runs are on
+now, so:
+
+- **`process.exit()` ends the process at once**, and so does an uncaught error or
+  an unhandled rejection. A script under way stops wherever it is. A file it has
+  open may be missing what it wrote last, so await the run first if that matters.
+- **A pending run still keeps the process alive** when nothing asks it to exit.
+- **`worker.terminate()`, and `process.exit()` inside a Worker, return at once.**
+  The script is cancelled, which stops it if it has a `timeout`,
+  `maxInstructions` or a counting hook. One with none of these cannot be
+  stopped: it goes on using a processor until it returns or the process ends.
+  Give a script that a Worker may be terminated under a `timeout`.
+- **As many runs go at once as before**: four, or `UV_THREADPOOL_SIZE` if it is
+  set when the first run starts. The rest queue. They no longer share those
+  threads with Node's file system, DNS and crypto work. A run left behind by a
+  Worker does not count.
 
 ---
 
@@ -30,13 +54,13 @@ JS callbacks are disallowed in async mode with a clear error message.
 The primary benefit. A Lua script that runs for 50ms blocks the entire Node.js
 event loop for 50ms — no HTTP requests are served, no timers fire, no I/O
 completes. For server applications or interactive tools, this creates
-user-visible latency spikes. Async execution moves the Lua work to a libuv
-thread pool worker, freeing the main thread to continue serving requests.
+user-visible latency spikes. Async execution moves the Lua work to a worker
+thread, freeing the main thread to continue serving requests.
 
 ### 2. Concurrent Lua Execution Across Contexts
 
 With async execution, multiple independent `LuaContext` instances can run
-simultaneously on different thread pool workers. A server handling requests
+simultaneously on different worker threads. A server handling requests
 from multiple users, each with their own Lua sandbox, could process them in
 parallel rather than serially. This is the strongest use case — independent
 contexts share no state and have no thread-safety concerns with each other.
@@ -191,7 +215,7 @@ app.post("/run", async (req, res) => {
 ```
 
 Without async, a single slow script blocks all other HTTP requests. With async,
-the Lua execution runs on the libuv thread pool while Express continues serving
+the Lua execution runs on a worker thread while Express continues serving
 other requests.
 
 **Batch processing** — Evaluate hundreds of independent Lua scripts in
@@ -684,6 +708,10 @@ if (is_busy_) {
 ```
 
 ### Step 3: N-API Layer — AsyncWorker Implementation (Done)
+
+> **Superseded in part (December 24, 2026).** The two classes below no longer
+> extend `Napi::AsyncWorker`; see "The threads, and how a process ends" at the
+> end of the Summary. `Execute()`, `OnOK()` and `OnError()` are as described.
 
 **New file**: `src/lua-async-worker.h`
 
