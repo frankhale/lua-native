@@ -45,7 +45,7 @@ const VERBOSE = args.has('--verbose');
 const CONTROL_ONLY = args.has('--control');
 const NATIVE_ONLY = args.has('--native-only');
 
-const SOURCES = ['src/core/lua-runtime.cpp', 'src/lua-native.cpp'];
+const SOURCES = ['src/core/lua-runtime.cpp', 'src/lua-native.cpp', 'src/lua-async-worker.cpp'];
 const HEADERS = ['src/core/lua-runtime.h', 'src/lua-native.h', 'src/lua-async-worker.h'];
 // The second binding (`docs/reviews/WASM-TARGET-PLAN.md`, U10 and Phase 5). Its two
 // translation units compile only against the Emscripten sysroot, so they are

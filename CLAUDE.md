@@ -89,7 +89,7 @@ npm run conversion-limits   # do the limits hold while a value is copied out of 
 # Lua for wasm32-emscripten, via the overlay triplet (NOT a bare vcpkg install)
 npm run vcpkg-lua-wasm
 
-# Build it: build-wasm/<config>/{node,web}/. Needs Emscripten 7.0.1.
+# Build it: build-wasm/<config>/{node,web}/. Needs Emscripten 7.0.5.
 npm run build-wasm-debug
 npm run build-wasm-release
 
@@ -137,7 +137,7 @@ regenerated locally and published, never committed.
 
 **Important:** After C++ changes, you must `npm run build-debug` before running `npm test`. The debug build is required for testing — do not use prebuilt binaries.
 
-**After a change to `src/core/` or to either binding, also `npm run build-wasm-debug && npm run verify-wasm`.** The core is shared, so a core change is a change to the WASM target; and `verify-wasm` is the only thing that notices a behavioural fix made to one binding and not the other. It needs Emscripten 7.0.1 (`brew install emscripten`) and `npm run vcpkg-lua-wasm` once. The build refuses any other Emscripten version and refuses the stock-triplet Lua, for reasons in `triplets/wasm32-emscripten.cmake`. Output goes to `build-wasm/`, not `build/`, because `node-gyp rebuild` deletes `build/`.
+**After a change to `src/core/` or to either binding, also `npm run build-wasm-debug && npm run verify-wasm`.** The core is shared, so a core change is a change to the WASM target; and `verify-wasm` is the only thing that notices a behavioural fix made to one binding and not the other. It needs Emscripten 7.0.5 (`brew install emscripten`) and `npm run vcpkg-lua-wasm` once. The build refuses any other Emscripten version and refuses the stock-triplet Lua, for reasons in `triplets/wasm32-emscripten.cmake`. Output goes to `build-wasm/`, not `build/`, because `node-gyp rebuild` deletes `build/`.
 
 **Sanitizers (local, no CI required):** five harnesses cover the memory-safety /
 UB / data-race hazard classes the code reviews track. `test-cpp-asan` and
@@ -267,8 +267,8 @@ Part III (archive; superseded on its "no more tooling needed" conclusion).
   are defects until someone has read the site; a ruling is a reason and not a
   way to make the row go away. See `docs/CORRECTNESS.md` §15.11.
 
-**Lint (`npm run lint`).** `tools/lint/run.mjs` runs clang-tidy over the two
-native translation units and the two of the WASM binding with `/.clang-tidy`
+**Lint (`npm run lint`).** `tools/lint/run.mjs` runs clang-tidy over the three
+native translation units and the four of the WASM binding with `/.clang-tidy`
 (and over the C++ test file for the naming rules only; the WASM ones need
 Emscripten, and `--native-only` leaves them out and says so) and fails on any
 finding, on a TU that
@@ -375,7 +375,7 @@ Lua objects that cross the C++ boundary (functions, coroutines, userdata, metata
 | Feature                         | Core (lua-runtime.cpp)                                                        | Binding (lua-native.cpp)                         |
 | ------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------ |
 | Script/file execution           | `ExecuteScript`, `ExecuteFile`                                                | `ExecuteScript`, `ExecuteFile`                   |
-| Async execution                 | —                                                                             | `ExecuteScriptAsync` (uses `lua-async-worker.h`) |
+| Async execution                 | —                                                                             | `ExecuteScriptAsync` (uses `lua-async-worker.{h,cpp}`) |
 | Globals                         | `SetGlobal`, `GetGlobal`                                                      | `SetGlobal`, `GetGlobal`                         |
 | Userdata (opaque/proxy/methods) | `CreateUserdataGlobal`, `CreateProxyUserdataGlobal`, `SetUserdataMethodTable` | `SetUserdata`                                    |
 | Metatables                      | `SetGlobalMetatable`, `StoreHostFunction`                                     | `SetMetatable`                                   |

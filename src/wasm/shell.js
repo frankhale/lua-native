@@ -816,7 +816,7 @@ const host = {
         return unwrap(enter(state, cookie, method, args, door));
       };
       defineProperty(fn, 'name', { value: name, configurable: true });
-      defineHidden(fn, '__cookie', owner, true);
+      defineHidden(fn, '__cookie', owner, false);
       return nativeFunction(fn);
     };
     return [make('onResolve', 'resolve'), make('onReject', 'reject')];
@@ -827,8 +827,8 @@ const host = {
   isSharedTable(value) {
     return isSharedTable(value);
   },
-  sharedSubscribe(table, context, name) {
-    try { subscribeShared(table, context, name); return undefined; } catch (error) { thrown = { value: error }; return FAILED; }
+  sharedSubscribe(table, context, name, state) {
+    try { subscribeShared(table, context, name, state); return undefined; } catch (error) { thrown = { value: error }; return FAILED; }
   },
   sharedPush(table, context, name) {
     try { pushShared(table, context, name); return undefined; } catch (error) { thrown = { value: error }; return FAILED; }
@@ -1092,8 +1092,9 @@ class LuaContextImpl {
   #core;
   // See "foreign exceptions". Shared with every handle this context mints.
   // `self` is weak so that a handle does not keep its context alive; `run` is
-  // the promise record of an async run in flight, which C++ sets and clears.
-  #state = { unwound: false, self: undefined, run: undefined };
+  // the promise record of an async run in flight, which C++ sets and clears;
+  // `closed` is set by dispose(), in C++ too.
+  #state = { unwound: false, closed: false, self: undefined, run: undefined };
 
   constructor(...args) {
     this.#state.self = new WeakRefCtor(this);
@@ -1138,6 +1139,9 @@ class LuaContextImpl {
 let isSharedTable;
 let subscribeShared;
 let pushShared;
+
+// Whether a context will refuse everything from here on.
+const isOver = (state) => state.closed || state.unwound;
 
 // Native: JsThrowMessage.
 const throwMessage = (error) => {
@@ -1191,19 +1195,21 @@ class SharedTableImpl {
   }
 
   #propagate(door) {
-    // Snapshot the live subscribers first, pruning collected ones: a push runs
-    // user JS, which could subscribe another context while this iterates.
+    // Snapshot the live subscribers first, pruning those that can never take
+    // another update, the collected and those that are over: a push runs user JS,
+    // which could subscribe another context while this iterates.
     const targets = [];
     this.#subscribers = this.#subscribers.filter((subscriber) => {
       const context = subscriber.context.deref();
-      if (context === undefined) return false;
-      targets.push({ context, name: subscriber.name });
+      if (context === undefined || isOver(subscriber.state)) return false;
+      targets.push({ context, name: subscriber.name, state: subscriber.state });
       return true;
     });
 
     let failures = '';
     let failed = 0;
     for (const target of targets) {
+      if (isOver(target.state)) continue;  // by an earlier push's user JS
       try {
         // Re-read per target rather than snapshotting before the loop (CR-12 F5).
         SharedTableImpl.#pushValue(target.context, target.name, this.#value);
@@ -1227,9 +1233,9 @@ class SharedTableImpl {
     isSharedTable = (value) => typeof value === 'object' && value !== null && #value in value;
     // Native: SharedTable::Subscribe. Push before recording, so a context
     // whose first push failed is never left in the list.
-    subscribeShared = (table, context, name) => {
+    subscribeShared = (table, context, name, state) => {
       SharedTableImpl.#pushValue(context, name, table.#value);
-      table.#subscribers.push({ context: new WeakRefCtor(context), name });
+      table.#subscribers.push({ context: new WeakRefCtor(context), name, state });
     };
     // Native: SharedTable::PushTo.
     pushShared = (table, context, name) => {

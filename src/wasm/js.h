@@ -160,8 +160,10 @@ std::string ToString(const val& value);
 BuiltinKind BuiltinKindOf(const val& value);
 // A shared table publishing its value into `context` as the global `name`,
 // through the context's public `set_global`; `SharedSubscribe` also records
-// the context as a subscriber. (Native: SharedTable::Subscribe / PushTo.)
-void SharedSubscribe(const val& table, const val& context, const std::string& name);
+// the context as a subscriber, with the shell's record of it. (Native:
+// SharedTable::Subscribe / PushTo.)
+void SharedSubscribe(const val& table, const val& context, const std::string& name,
+                     const val& state);
 void SharedPush(const val& table, const val& context, const std::string& name);
 // `globalThis.Array.from(value)`, read off the global at call time.
 val ArrayFrom(const val& value);

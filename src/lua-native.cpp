@@ -60,6 +60,13 @@ Napi::Error NewError(const Napi::Env env, const std::string& message) {
 void DefineHiddenProp(const Napi::Env env, Napi::Object obj,
                              const char* key, const Napi::Value value,
                              const bool writable = true) {
+  // A lifetime owner is defined through N-API: Object.defineProperty can be
+  // replaced, and one that did nothing left the owner to the collector and the
+  // binding reading what its finalizer had freed.
+  if (!writable) {
+    obj.DefineProperty(Napi::PropertyDescriptor::Value(key, value, napi_default));
+    return;
+  }
   const auto object_ctor = env.Global().Get("Object").As<Napi::Object>();
   const auto define_property = object_ctor.Get("defineProperty").As<Napi::Function>();
   const Napi::Object desc = Napi::Object::New(env);
@@ -1311,7 +1318,8 @@ void SharedTable::PushTo(const Napi::Object& context, const std::string& name) c
   PushValue(context, name, value_.Value());
 }
 
-void SharedTable::Subscribe(const Napi::Object& context, const std::string& name) {
+void SharedTable::Subscribe(const Napi::Object& context, const std::string& name,
+                            ContextLiveness liveness) {
   // Push before recording, so a context whose initial push failed (and whose
   // construction is therefore about to fail) is never left in the subscriber
   // list as a target for later updates.
@@ -1320,6 +1328,7 @@ void SharedTable::Subscribe(const Napi::Object& context, const std::string& name
   Subscriber sub;
   sub.context = Napi::Weak(context);
   sub.name = name;
+  sub.liveness = std::move(liveness);
   subscribers_.push_back(std::move(sub));
 }
 
@@ -1332,15 +1341,19 @@ void SharedTable::Propagate(const Napi::Env env) {
   struct Target {
     Napi::Object context;
     std::string name;
+    ContextLiveness liveness;
   };
   std::vector<Target> targets;
   targets.reserve(subscribers_.size());
 
   auto live = subscribers_.begin();
   for (auto it = subscribers_.begin(); it != subscribers_.end(); ++it) {
+    // Dropped if it can never take another update. A closed context refused each
+    // one, so every set() after a dispose() threw, whatever the others had done.
+    if (it->liveness.Closed()) continue;
     const Napi::Object ctx = it->context.Value();  // weak: empty once collected
-    if (ctx.IsEmpty()) continue;                   // drop the dead entry
-    targets.push_back({ctx, it->name});
+    if (ctx.IsEmpty()) continue;
+    targets.push_back({ctx, it->name, it->liveness});
     if (live != it) *live = std::move(*it);
     ++live;
   }
@@ -1349,6 +1362,7 @@ void SharedTable::Propagate(const Napi::Env env) {
   std::string failures;
   size_t failed = 0;
   for (const auto& target : targets) {
+    if (target.liveness.Closed()) continue;  // by an earlier push's user JS
     try {
       // Re-read per target rather than snapshotting before the loop. A push
       // runs user JS (a type converter, a __newindex on the target global) that
@@ -1830,7 +1844,7 @@ void LuaContext::SubscribeSharedTables(const Napi::Object& self, const Napi::Obj
       return;
     }
     try {
-      table->Subscribe(self, name);
+      table->Subscribe(self, name, Liveness());
     } catch (const Napi::Error& e) {
       e.ThrowAsJavaScriptException();
       return;
@@ -2026,7 +2040,8 @@ void LuaContext::InstallRuntimeHandlers() {
   // and the method callbacks minted alongside it — so a short-lived userdata
   // with methods doesn't pin them for the life of the context (CR-11 F4).
   runtime_->SetUserdataGCCallback([this](int ref_id) {
-    js_userdata_.erase(ref_id);
+    const auto record = js_userdata_.find(ref_id);
+    if (record != js_userdata_.end() && record->second.holds == 0) js_userdata_.erase(record);
     if (const auto it = ud_method_fns_.find(ref_id); it != ud_method_fns_.end()) {
       for (const auto& func_name : it->second) {
         js_callbacks_.erase(func_name);
@@ -2056,11 +2071,17 @@ void LuaContext::InstallRuntimeHandlers() {
 }
 
 void LuaContext::DetachRuntimeHandlers() const {
+  DetachStateHandlers();
+  if (runtime_) runtime_->SetOutputHandler(nullptr);
+}
+
+// DetachRuntimeHandlers for a caller that is about to close the state itself,
+// and so can still take what its finalizers print.
+void LuaContext::DetachStateHandlers() const {
   if (!runtime_) return;
   runtime_->SetUserdataGCCallback(nullptr);
   runtime_->SetHostFunctionGCCallback(nullptr);
   runtime_->SetPropertyHandlers(nullptr, nullptr);
-  runtime_->SetOutputHandler(nullptr);
   // DropInputHandler, not SetInputHandler(nullptr), for the reason spelled out
   // for the file reader below: the latter removes a synthesized `io` through
   // RunProtected and can therefore throw. Same UNGUARDED_AND_PROPAGATES shape.
@@ -2527,7 +2548,7 @@ bool ReadClassMetamethods(const Napi::Env env, const Napi::Object& def,
     for (uint32_t i = 0; i < mm_keys.Length(); ++i) {
       std::string key = mm_keys.Get(i).As<Napi::String>().Utf8Value();
       if (key == "__gc" || key == "__index" || key == "__newindex" ||
-          key == "__name" || key == lua_core::LuaRuntime::kClassMarkerField) {
+          key == "__name") {
         Napi::TypeError::New(env,
           "register_class(): metamethod '" + key + "' is reserved and cannot be overridden")
           .ThrowAsJavaScriptException();
@@ -4224,6 +4245,12 @@ void LuaContext::ClearBusy() {
   is_busy_ = false;
 }
 
+void LuaContext::SurrenderRuntime() {
+  if (alive_) alive_->store(false);
+  if (context_alive_) context_alive_->store(false);
+  runtime_.reset();  // the run's thread has a share of its own
+}
+
 int LuaContext::NextUserdataId() {
   if (next_userdata_id_ == std::numeric_limits<int>::max()) {
     // Not reachable in any sane program (2^31 userdata registrations on one
@@ -4332,6 +4359,11 @@ bool LuaContext::RejectIfOccupied(const char* op,
   } else if (wants(Claim::LuaExecuting) && runtime_ && runtime_->IsExecuting()) {
     reason = " cannot be called while Lua is executing (from inside a host "
              "callback, metamethod, or __gc finalizer)";
+  } else if (retiring_state_ && !wants(Claim::Resetting)) {
+    // Not a claim: no policy may ignore it. The state `runtime_` names by now is
+    // the new one, before reset() has set it up.
+    reason = " cannot be called from inside a __gc finalizer of the state that "
+             "reset() is retiring";
   } else if (wants(Claim::BindingCall) && call_depth_ > 0) {
     reason = " cannot be called from inside another lua-native call (a type "
              "converter, a definition-object getter, or a Proxy trap running "
@@ -4366,15 +4398,15 @@ Napi::Value LuaContext::IsBusyMethod(const Napi::CallbackInfo& /*info*/) {
 namespace {
 
 // Why the worker-async launchers use kExclusive: they hand the lua_State to a
-// libuv thread, and a Lua state may be touched by one thread at a time. Stated
+// worker thread, and a Lua state may be touched by one thread at a time. Stated
 // once here rather than at both call sites.
 constexpr const char* kWorkerHandoffDetail =
   "handing the state to a worker thread requires that nothing else holds it";
 
 }  // namespace
 
-// execute_script_async / execute_file_async run the script on a libuv worker
-// thread: use them for CPU-bound Lua that shouldn't block the event loop, but
+// execute_script_async / execute_file_async run the script on a worker thread
+// (LuaAsyncWorker): use them for CPU-bound Lua that shouldn't block the event loop, but
 // note the script cannot call back into JS (host callbacks are disabled in
 // async_mode_) and print redirection is bypassed. For Lua that needs to await JS
 // Promises or invoke JS callbacks, use execute_async (coroutine-driven, stays on
@@ -4407,7 +4439,7 @@ Napi::Value LuaContext::ExecuteScriptAsync(const Napi::CallbackInfo& info) {
   }
   is_busy_ = true;
 
-  auto* worker = new LuaScriptAsyncWorker(
+  const auto worker = std::make_shared<LuaScriptAsyncWorker>(
     runtime_, script, this, Napi::Persistent(info.This().As<Napi::Object>()), deferred,
     chunk_name);
   worker->Queue();
@@ -4426,7 +4458,7 @@ Napi::Value LuaContext::ExecuteFileAsync(const Napi::CallbackInfo& info) {
   is_busy_ = true;
 
   const auto deferred = Napi::Promise::Deferred::New(env_);
-  auto* worker = new LuaFileAsyncWorker(
+  const auto worker = std::make_shared<LuaFileAsyncWorker>(
     runtime_, filepath, this, Napi::Persistent(info.This().As<Napi::Object>()), deferred);
   worker->Queue();
   return deferred.Promise();
@@ -4832,8 +4864,8 @@ void LuaContext::AttachToAwaitedPromise() {
         [](Napi::Env, const AwaitCookie* c) { delete c; });
       const auto on_resolve = Napi::Function::New(env_, &LuaContext::OnAwaitResolveStatic, "onResolve", cookie);
       const auto on_reject = Napi::Function::New(env_, &LuaContext::OnAwaitRejectStatic, "onReject", cookie);
-      DefineHiddenProp(env_, on_resolve, "__cookie", cookie_owner);
-      DefineHiddenProp(env_, on_reject, "__cookie", cookie_owner);
+      DefineHiddenProp(env_, on_resolve, "__cookie", cookie_owner, /*writable=*/false);
+      DefineHiddenProp(env_, on_reject, "__cookie", cookie_owner, /*writable=*/false);
       then_fn.Call(promise, {on_resolve, on_reject});
       attached = true;
     }
@@ -5401,8 +5433,9 @@ Napi::Value LuaContext::Dispose(const Napi::CallbackInfo& /*info*/) {
   if (closed_flag_) closed_flag_->store(true);
 
   // Unbind the runtime's handlers before anything can call them, exactly as
-  // reset() does before its swap.
-  DetachRuntimeHandlers();
+  // reset() does before its swap, and as there the print handler stays for the
+  // finalizers.
+  DetachStateHandlers();
 
   if (async_co_) {
     async_co_->release();
@@ -5444,13 +5477,6 @@ Napi::Value LuaContext::Dispose(const Napi::CallbackInfo& /*info*/) {
 // surface that as a JS error rather than unwinding out (the H1 class).
 bool LuaContext::ReplayRuntimeSettings() {
   try {
-    if (!allow_bytecode_) runtime_->SetAllowBytecode(false);
-    // The seal has to be re-applied, not remembered: reset() builds a fresh
-    // lua_State with stock libraries, so the doors are open again on it. Same
-    // rule as the sandbox preset's, and the reason SetFilesystemAccess is
-    // one-way rather than a toggle.
-    if (filesystem_denied_) runtime_->SetFilesystemAccess(false);
-    if (table_as_map_) runtime_->SetPreserveTableKeys(true);
     // The collector mode and parameters gc() has set, for the same reason. What a
     // *script* told collectgarbage goes with the script, and a stopped collector
     // is not carried over at all: a fresh state inheriting one would leak.
@@ -5535,6 +5561,13 @@ Napi::Value LuaContext::Reset(const Napi::CallbackInfo& /*info*/) {
   std::shared_ptr<lua_core::LuaRuntime> fresh;
   try {
     fresh = std::make_shared<lua_core::LuaRuntime>(runtime_->GetConfig());
+    // The seals have to be re-applied, not remembered: a fresh lua_State has
+    // stock libraries, so the doors are open again on it. Here and not in the
+    // replay, because the swap below runs the old state's finalizers, and one
+    // that got to the new state first kept the stock io and load for good.
+    if (!allow_bytecode_) fresh->SetAllowBytecode(false);
+    if (filesystem_denied_) fresh->SetFilesystemAccess(false);
+    if (table_as_map_) fresh->SetPreserveTableKeys(true);
   } catch (const std::exception& e) {
     NewError(env_, std::string("reset failed: ") + lua_core::FailureText(e))
       .ThrowAsJavaScriptException();
@@ -5543,8 +5576,9 @@ Napi::Value LuaContext::Reset(const Napi::CallbackInfo& /*info*/) {
 
   // Unbind the outgoing runtime before it can be destroyed: lua_close fires __gc
   // metamethods, and those must not reach members this call is about to clear
-  // and repopulate.
-  DetachRuntimeHandlers();
+  // and repopulate. All but the print handler, which is not cleared: what a
+  // finalizer prints belongs there, and went to the real stdout.
+  DetachStateHandlers();
 
   // async_co_ is the one registry ref the context holds directly (rather than
   // through a handle that owns a shared_ptr to the runtime). Drop it while its
@@ -5568,8 +5602,18 @@ Napi::Value LuaContext::Reset(const Napi::CallbackInfo& /*info*/) {
   alive_ = std::make_shared<std::atomic<bool>>(true);
 
   // Swap. This drops the context's share of the old runtime; it is destroyed
-  // here iff no handle still holds one.
-  runtime_ = std::move(fresh);
+  // here iff no handle still holds one. If one does, its finalizers run whenever
+  // that handle goes, which can be after this context has.
+  {
+    const ScopedFlag retiring(retiring_state_);
+    const std::shared_ptr<lua_core::LuaRuntime> retired =
+      std::exchange(runtime_, std::move(fresh));
+    if (retired.use_count() > 1) {
+      retired->SetOutputHandler(nullptr);
+    } else {
+      retired->CloseState();
+    }
+  }
 
   // From here to the end of the method, reset() is no longer only the *guarded*
   // operation — it is a *holder*, and it runs user JS while holding.
@@ -6560,6 +6604,24 @@ lua_core::LuaValue NumberToCore(const double num) {
 
 }  // namespace
 
+// Keeps an instance's record for as long as the value converted from it lives.
+//
+// That value is only an id until it is pushed, and what comes before the push can
+// run user JS and the collector: the record went with the last userdata, and the
+// instance arrived in Lua with nothing behind it. The last hold takes the record
+// along if the value was never pushed, a conversion that failed being the usual
+// reason. Only the count is kept here, so a hold may outlive the state it was
+// taken on, or the context.
+std::shared_ptr<void> LuaContext::HoldInstance(const int ref_id) {
+  ++js_userdata_.at(ref_id).holds;
+  return {nullptr, [this, alive = context_alive_, ref_id](void*) {
+    if (!alive->load()) return;
+    const auto it = js_userdata_.find(ref_id);
+    if (it == js_userdata_.end() || --it->second.holds > 0) return;
+    if (!runtime_->HasUserdata(ref_id)) js_userdata_.erase(it);
+  }};
+}
+
 // Puts back the record of an instance that Lua has let go of and JavaScript has
 // not: the record goes with the last userdata, and the object is still an
 // instance. Without this it crossed back as a plain table, with no methods.
@@ -6624,9 +6686,10 @@ std::optional<lua_core::LuaValue> LuaContext::ClassInstanceMarkerToCore(
       const std::string class_name = cn.As<Napi::String>().Utf8Value();
       if (js_userdata_.find(ref_id) != js_userdata_.end() ||
           ReadmitInstance(obj, ref_id, class_name)) {
-        return lua_core::LuaValue::from(lua_core::LuaUserdataRef(
-          ref_id, runtime_->RawState(), /*is_opaque=*/false, LUA_NOREF,
-          /*is_proxy=*/false, class_name));
+        lua_core::LuaUserdataRef ref(ref_id, runtime_->RawState(), /*is_opaque=*/false,
+                                     LUA_NOREF, /*is_proxy=*/false, class_name);
+        ref.KeepAlive(HoldInstance(ref_id));
+        return lua_core::LuaValue::from(std::move(ref));
       }
     }
     // A foreign class instance still deep-copies, and that is deliberate

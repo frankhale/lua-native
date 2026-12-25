@@ -5702,6 +5702,44 @@ TEST(LuaRuntimeErrors, AStringErrorIsNotKeptAsAValue) {
   EXPECT_NE(rt.TakeLastErrorValue(), nullptr);
 }
 
+// The registry may have to grow to hold a function, and maxMemory can refuse
+// that: the raise jumped over the C++ frames of the copy it was part of.
+TEST(LuaRuntimeConversion, ARegistryThatCannotGrowIsReportedNotJumpedOver) {
+  RuntimeConfig config = AllLibrariesConfig();
+  config.max_memory = 4ULL * 1024 * 1024;
+  LuaRuntime rt(config);
+  std::vector<LuaPtr> held;
+  rt.RegisterFunction("take", [&held](const std::vector<LuaPtr>& args) -> LuaPtr {
+    held.insert(held.end(), args.begin(), args.end());
+    return std::make_shared<LuaValue>(LuaValue::nil());
+  });
+  const auto values = ValuesOf(rt.ExecuteScript(
+    "local f = function() end "
+    "for _ = 1, 1e7 do local ok, e = pcall(take, f) if not ok then return e end end"));
+  ASSERT_EQ(values.size(), 1U);
+  EXPECT_NE(std::get<std::string>(values[0]->value).find("not enough memory"), std::string::npos);
+  held.clear();
+  const auto after = ValuesOf(rt.ExecuteScript("collectgarbage() return 6 * 7"));
+  ASSERT_EQ(after.size(), 1U);
+  EXPECT_EQ(std::get<int64_t>(after[0]->value), 42);
+}
+
+// A finalizer that prints while the state closes is heard, and one that prints
+// after the runtime's owner has gone is not.
+TEST(LuaRuntimeOutput, TheHandlerOutlastsCloseStateAndNotTheDestructor) {
+  std::string printed;
+  const auto open = [&printed]() {
+    auto rt = std::make_unique<LuaRuntime>(AllLibrariesConfig());
+    rt->SetOutputHandler([&printed](const std::string& text) { printed += text; });
+    (void)rt->ExecuteScript("X = setmetatable({}, { __gc = function() io.write('') print('closing') end })");
+    return rt;
+  };
+  open()->CloseState();
+  EXPECT_EQ(printed, "closing\n");
+  open().reset();
+  EXPECT_EQ(printed, "closing\n");
+}
+
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

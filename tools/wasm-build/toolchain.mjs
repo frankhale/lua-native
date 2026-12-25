@@ -14,8 +14,9 @@ export const REPO = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)
 // The one Emscripten version this target has been measured on. Exception
 // handling, `longjmp` lowering and Embind all changed between releases, so a
 // different version is a different target until someone re-runs Phase 0's
-// cells on it and edits this line.
-export const EMSCRIPTEN_VERSION = '7.0.1';
+// cells on it and edits this line. (7.0.5: December 24, 2026, all three cells
+// and the frame probe, with the answers 7.0.1 gave.)
+export const EMSCRIPTEN_VERSION = '7.0.5';
 
 export const TRIPLET = 'wasm32-emscripten';
 
@@ -44,7 +45,7 @@ export function emscriptenRoot() {
 }
 
 export function emscriptenVersion(root) {
-  // "7.0.1-git" on a Homebrew build; the suffix is not part of the version.
+  // "7.0.5-git" on a Homebrew build; the suffix is not part of the version.
   const raw = fs.readFileSync(path.join(root, 'emscripten-version.txt'), 'utf8').trim().replace(/^"|"$/g, '');
   return { raw, version: raw.replace(/-.*$/, '') };
 }

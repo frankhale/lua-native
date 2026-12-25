@@ -15513,4 +15513,385 @@ describe('lua-native Node adapter', () => {
       });
     });
   });
+
+  /** Found by reading both bindings again, late December 2026; each with what it did. */
+  describe('bugs found by the third December 2026 pass', () => {
+    const make = (options: object = {}, callbacks: object = {}): any =>
+      new lua_native.init(callbacks as any, { ...ALL_LIBS, ...options });
+    const collect = async () => {
+      for (let i = 0; i < 6; i++) { global.gc!(); await new Promise((resolve) => { setImmediate(resolve); }); }
+    };
+    const withFile = async (text: string, use: (file: string) => Promise<void>) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-native-pass3-'));
+      try {
+        const file = path.join(dir, 'a.lua');
+        fs.writeFileSync(file, text);
+        await use(file);
+      } finally {
+        fs.rmSync(dir, { recursive: true });
+      }
+    };
+
+    describe('reset() and the finalizers of the state it retires', () => {
+      const onReset = (lua: any, finalizer: string) => {
+        lua.execute_script(`X = setmetatable({}, { __gc = function() ${finalizer} end })`);
+        lua.reset();
+      };
+
+      // The finalizer ran on the new state before it was sealed, and kept the
+      // stock functions: a file read and bytecode loaded where both are refused.
+      it('cannot be used to get out of the sandbox', () => {
+        const lua = make({ filesystem: 'deny', allowBytecode: false });
+        const refusals: string[] = [];
+        lua.set_global('run', (code: string) => {
+          try { lua.execute_script(code); } catch (error: any) { refusals.push(error.message); }
+        });
+        onReset(lua, 'run("kept = { dofile, io.open, load }")');
+        expect(refusals).toEqual([expect.stringMatching(/cannot be called from inside a __gc finalizer of the state/)]);
+        expect(lua.execute_script('return kept')).toBeNull();
+      });
+
+      // What it registered was forgotten a moment later, and calling it failed.
+      it('refuses every synchronous method, and the new state is untouched', () => {
+        const lua = make();
+        const refused: string[] = [];
+        const attempts: Record<string, () => unknown> = {
+          set_global: () => lua.set_global('late', () => 5),
+          create_table: () => lua.create_table({ a: 1 }),
+          register_module: () => lua.register_module('late', {}),
+          create_coroutine: () => lua.create_coroutine('return function() end'),
+          set_print_handler: () => lua.set_print_handler(null),
+        };
+        lua.set_global('attempt', () => {
+          for (const [name, run] of Object.entries(attempts)) {
+            try { run(); } catch { refused.push(name); }
+          }
+        });
+        onReset(lua, 'attempt()');
+        expect(refused).toEqual(Object.keys(attempts));
+        expect(lua.execute_script('return late')).toBeNull();
+        lua.set_global('late', () => 5);
+        expect(lua.execute_script('return late()')).toBe(5);
+      });
+
+      // It went to the process's real stdout.
+      it('what a finalizer prints goes to the print handler, on reset() and dispose()', () => {
+        const printed: string[] = [];
+        const lua = make({ print: (text: string) => { printed.push(text); } });
+        onReset(lua, 'print("reset")');
+        expect(printed).toEqual(['reset\n']);
+        lua.execute_script('X = setmetatable({}, { __gc = function() io.write("dispose") end })');
+        lua.dispose();
+        expect(printed).toEqual(['reset\n', 'dispose']);
+      });
+    });
+
+    describe('class instances', () => {
+      const withClass = () => {
+        const lua = make();
+        lua.register_class('A', {
+          construct: () => ({ n: 7 }), readable: true, methods: { who: (self: any) => `A${self.n}` },
+        });
+        return lua;
+      };
+      const collectLua = (lua: any) => { lua.gc('collect'); lua.gc('collect'); };
+
+      // The record went with the last userdata, between reading the instance and
+      // pushing it, and the instance arrived with nothing behind it.
+      it('survive a collection run by a converter while they cross into Lua', () => {
+        const lua = withClass();
+        class Collects {}
+        lua.register_type_converter(
+          (value: any) => value instanceof Collects, () => { collectLua(lua); return 1; });
+        const who = lua.execute_script('return function(a) return a:who() end');
+        // Each is garbage to Lua already, and not collected yet.
+        const [first, second] = [0, 1].map(() => lua.execute_script('return A.new()'));
+        lua.set_global('pair', [first, new Collects()]);
+        expect(lua.execute_script('return pair[1]:who(), pair[1].n')).toEqual(['A7', 7]);
+        expect(who(second, new Collects())).toBe('A7');
+      });
+
+      it('survive a collection run by a converter while they cross out of it', () => {
+        const lua = withClass();
+        lua.register_from_lua_converter(
+          (value: any) => value?.collect === true, () => { collectLua(lua); return 'ran'; });
+        expect(lua.execute_script('return { collect = true }, A.new()')).toEqual(['ran', { n: 7 }]);
+      });
+
+      it('leave no record behind when the value that holds them is refused', () => {
+        const lua = withClass();
+        const before = lua.info().bindingRefs.userdata;
+        for (let i = 0; i < 10; i++) {
+          const instance = lua.execute_script('return A.new()');
+          collectLua(lua);
+          expect(() => lua.set_global('x', [instance, Symbol('refused')])).toThrow(/Cannot convert a JavaScript Symbol/);
+        }
+        collectLua(lua);
+        expect(lua.info().bindingRefs.userdata).toBe(before);
+      });
+
+      // Read through getmetatable, a library's userdata could pass for one: the
+      // file handle below arrived as null.
+      it('are recognised by a mark a script cannot make', () => {
+        const lua = withClass();
+        const [file, stillAFile] = lua.execute_script(`
+          getmetatable(io.stdout).__lua_native_class = "A"
+          return io.stdout, io.type(io.stdout) == "file"`);
+        expect(file).not.toBeNull();
+        expect(stillAFile).toBe(true);
+        lua.set_global('back', file);
+        expect(lua.execute_script('return back == io.stdout')).toBe(true);
+        // Nor does looking for the mark run a script's __index.
+        expect(typeof lua.execute_script(`
+          setmetatable(getmetatable(io.stdout), { __index = function() error("ran") end })
+          return io.stdout`)).toBe('object');
+      });
+    });
+
+    // Every later set() and sync() threw, whatever the other contexts had done.
+    it('a shared table goes on without a context that was disposed', () => {
+      const shared = (lua_native as any).createSharedTable({ a: 1 });
+      const gone = make({ shared: { s: shared } });
+      const live = make({ shared: { s: shared } });
+      gone.dispose();
+      shared.set('a', 2);
+      expect(live.execute_script('return s.a')).toBe(2);
+      expect(() => shared.sync()).not.toThrow();
+    });
+
+    describe('what keeps the C++ side of a handle alive', () => {
+      // The run never settled: its callbacks had lost what they were to call.
+      it('cannot be taken off the callbacks an awaited promise was given', async () => {
+        const lua = make();
+        let settle: any[] = [];
+        const promise: any = Promise.resolve(1);
+        promise.then = (...callbacks: any[]) => { settle = callbacks; };
+        lua.set_global('wait', () => promise);
+        const run = lua.execute_async('return wait()');
+        for (const callback of settle) {
+          expect(() => { callback.__cookie = null; }).toThrow(TypeError);
+        }
+        await collect();
+        settle[0](7);
+        await expect(run).resolves.toBe(7);
+      });
+
+      // The handle was made without it, and called after the first collection it
+      // read what its finalizer had freed.
+      it('does not depend on Object.defineProperty', async () => {
+        const lua = make();
+        const real = Object.defineProperty;
+        let made: any[];
+        Object.defineProperty = ((target: any) => target) as any;
+        try {
+          made = [lua.execute_script('return function() return 42 end'), lua.create_table({ a: 1 }).get];
+        } finally {
+          Object.defineProperty = real;
+        }
+        await collect();
+        expect(made[0]()).toBe(42);
+        expect(made[1]('a')).toBe(1);
+      });
+    });
+
+    // Everything after it was ignored, so the file opened was not the one named.
+    it('a path holding a NUL is refused at every door', async () => {
+      await withFile('return "opened"', async (file) => {
+        const lua = make();
+        const named = `${file}\0.txt`;
+        expect(() => lua.execute_file(named)).toThrow(/cannot contain a NUL character/);
+        expect(() => lua.compile_file(named)).toThrow(/cannot contain a NUL character/);
+        const refused = lua.execute_file_async(named);
+        await expect(refused).rejects.toThrow(/cannot contain a NUL character/);
+        const before = lua.execute_script('return package.path');
+        expect(() => lua.add_search_path('/x/?.lua\0;y')).toThrow(/cannot contain a NUL character/);
+        expect(lua.execute_script('return package.path')).toBe(before);
+      });
+    });
+
+    // "007" read and wrote entry 7, and "-0" entry 0.
+    it('a proxy key is an integer only when it is written as one', () => {
+      const lua = make();
+      const proxy = lua.execute_script(`
+        T = setmetatable({ ["007"] = "text", [7] = "seven", ["-0"] = "minus", [0] = "zero", [-3] = "neg" }, {})
+        return T`);
+      expect([proxy['007'], proxy['7'], proxy['-0'], proxy['0'], proxy['-3']])
+        .toEqual(['text', 'seven', 'minus', 'zero', 'neg']);
+      proxy['01'] = 'text';
+      proxy['1'] = 'one';
+      expect(lua.execute_script('return T["01"], T[1], rawlen(T)')).toEqual(['text', 'one', 1]);
+      proxy['9223372036854775807'] = 'max';
+      proxy['9223372036854775808'] = 'past';
+      expect(lua.execute_script('return T[math.maxinteger], T["9223372036854775808"]')).toEqual(['max', 'past']);
+    });
+
+    // `require` reads the registry's table, not the field: the module was
+    // reported as registered and could not be found.
+    it('register_module works after a script has replaced package.loaded', () => {
+      const lua = make();
+      lua.execute_script('package.loaded = {}');
+      lua.register_module('late', { x: 1 });
+      expect(lua.execute_script('return require("late").x')).toBe(1);
+    });
+
+    // Lua puts the newline and the tab in front of each searcher's message.
+    it("a failed require lists one line per searcher, whoever's searcher it is", () => {
+      const lua = make({ filesystem: 'deny' });
+      lua.add_searcher(() => null);
+      const [, message] = lua.execute_script('return pcall(require, "nope")');
+      const lines = message.split('\nstack traceback')[0].split('\n');
+      expect(lines[0]).toBe("module 'nope' not found:");
+      expect(lines.length).toBeGreaterThan(4);
+      for (const line of lines.slice(1)) expect(line).toMatch(/^\t\S/);
+    });
+
+    // The error jumped over C++ frames that held the part already copied, and a
+    // few hundred megabytes went with every couple of hundred failures.
+    it('running out of memory while a value is copied out of Lua frees what was copied', { timeout: 60_000 }, () => {
+      const lua = make({ maxMemory: 8 * 1024 * 1024 }, { take: () => {} });
+      lua.execute_script(`
+        values = {}
+        for i = 1, 20001 do values[i] = 0.5 end
+        for i = 20002, 20400 do values[i] = function() return i end end
+        function attempts(count)
+          collectgarbage("stop")
+          pcall(function()
+            hold = {}
+            local size = 1024 * 1024
+            while size >= 16 do
+              local ok, text = pcall(string.rep, "x", size)
+              if ok then hold[#hold + 1] = text else size = size // 2 end
+            end
+          end)
+          local failed = 0
+          for _ = 1, count do if not pcall(take, values) then failed = failed + 1 end end
+          hold = nil
+          collectgarbage("restart")
+          collectgarbage()
+          return failed
+        end`);
+      expect(lua.execute_script('return attempts(50)')).toBe(50);  // settle the allocator
+      const before = process.memoryUsage().rss;
+      expect(lua.execute_script('return attempts(100)')).toBe(100);
+      // About 220 MB was lost here. A sanitizer keeps freed memory, so there the
+      // number says nothing.
+      if (!process.env.LUA_NATIVE_SANITIZED) {
+        expect(process.memoryUsage().rss - before).toBeLessThan(100 * 1024 * 1024);
+      }
+      expect(lua.execute_script('return 6 * 7')).toBe(42);
+    });
+  });
+
+  // The runs were on libuv's thread pool, and Node waits for that before it ends
+  // a process or a Worker. Each program here has a script under way that does
+  // not return, and used to run until it was killed.
+  describe('a process or a Worker ends while a worker run is under way', () => {
+    const TARGET = JSON.stringify(new URL('../../tools/target.mjs', import.meta.url).href);
+    const START = `
+      const { default: m } = await import(${TARGET});
+      const start = (code = 'while true do end', options = {}) => {
+        const lua = new m.init({}, { libraries: 'all', ...options });
+        endless(lua.execute_script_async(code));
+        return lua;
+      };
+      // Settling means the script was not running, and the test proved nothing.
+      const endless = (run) => run.then(() => process.exit(9), (e) => { console.error(e.message); process.exit(9); });`;
+    // A Worker that has run `code`; `go` resolves once it has.
+    const WORKER = `
+      const { Worker } = await import('node:worker_threads');
+      const later = (ms = 50) => new Promise((resolve) => { setTimeout(resolve, ms); });
+      const go = async (code) => {
+        const worker = new Worker(new URL('data:text/javascript,' + encodeURIComponent(
+          ${JSON.stringify(START)} + code + \`
+          const { parentPort } = await import('node:worker_threads');
+          parentPort.postMessage('go');
+          setInterval(() => {}, 1000);\`)));
+        await new Promise((resolve, reject) => { worker.once('message', resolve); worker.once('error', reject); });
+        await later();
+        return worker;
+      };`;
+
+    const run = (program: string) => new Promise<any>((resolve) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', program],
+        { env: childEnv(), timeout: 20_000, killSignal: 'SIGKILL' });
+      const out = { stdout: '', stderr: '' };
+      child.stdout.on('data', (text) => { out.stdout += text; });
+      child.stderr.on('data', (text) => { out.stderr += text; });
+      child.on('close', (status, signal) => { resolve({ status, signal, ...out }); });
+    });
+
+    it.each([
+      ['process.exit()', 3, 'start(); setTimeout(() => process.exit(3), 50);'],
+      ['process.exit(), more runs than threads', 3,
+        'for (let i = 0; i < 12; i++) start(); setTimeout(() => process.exit(3), 50);'],
+      ['process.exit(), a script that catches everything', 3,
+        "start('while true do pcall(function() while true do end end) end'); setTimeout(() => process.exit(3), 50);"],
+      ['a run started by an exit listener', 3, "process.on('exit', () => { start(); }); process.exit(3);"],
+      ['an uncaught error', 1, "start(); setTimeout(() => { throw new Error('uncaught'); }, 50);"],
+      ['an unhandled rejection', 1, "start(); setTimeout(() => { Promise.reject(new Error('unhandled')); }, 50);"],
+    ])('%s', { timeout: 30_000 }, async (_name, code, program) => {
+      const { status, signal, stderr } = await run(START + program);
+      expect({ status, signal }, stderr).toEqual({ status: code, signal: null });
+    });
+
+    it('process.exit() during execute_file_async', { timeout: 30_000 }, async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lua-native-exit-'));
+      try {
+        const file = path.join(dir, 'endless.lua');
+        fs.writeFileSync(file, 'while true do end');
+        const { status, signal, stderr } = await run(`${START}
+          const lua = new m.init({}, { libraries: 'all' });
+          endless(lua.execute_file_async(${JSON.stringify(file)}));
+          setTimeout(() => process.exit(3), 50);`);
+        expect({ status, signal }, stderr).toEqual({ status: 3, signal: null });
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      ['worker.terminate()', 0, "await (await go('start();')).terminate(); console.log('ended');"],
+      ['process.exit() inside the Worker', 0, `
+        const worker = await go('start(); setTimeout(() => process.exit(4), 100);');
+        await new Promise((resolve) => { worker.once('exit', resolve); });
+        console.log('ended');`],
+      ['process.exit() outside it', 3, "await go('start();'); console.log('ended'); process.exit(3);"],
+    ])('%s', { timeout: 30_000 }, async (_name, code, program) => {
+      const { status, signal, stdout, stderr } = await run(WORKER + program);
+      expect({ status, signal, stdout: stdout.trim() }, stderr)
+        .toEqual({ status: code, signal: null, stdout: 'ended' });
+    });
+
+    // Each leaves a thread behind that never comes back, and only so many are
+    // used at once.
+    it('runs left behind by Workers do not use up the threads', { timeout: 30_000 }, async () => {
+      const { status, signal, stdout, stderr } = await run(`${WORKER}${START}
+        for (let i = 0; i < 6; i++) await (await go('start();')).terminate();
+        await (await go('for (let i = 0; i < 9; i++) start();')).terminate();
+        const lua = new m.init({}, { libraries: 'all' });
+        console.log(await lua.execute_script_async('return 6 * 7'));
+        process.exit(3);`);
+      expect({ status, signal, stdout: stdout.trim() }, stderr).toEqual({ status: 3, signal: null, stdout: '42' });
+    });
+
+    // The state outlives the context and every handle to it, and is closed on
+    // the thread. No other thread has loaded the addon, so without a reference
+    // of its own its code would go with the Worker.
+    it('a run left behind finishes and closes its state', { timeout: 30_000 }, async () => {
+      const { status, signal, stdout, stderr } = await run(`${WORKER}
+        const handles = \`
+          const lua = new m.init({ f: () => 1 }, { libraries: 'all', timeout: 60000 });
+          lua.set_print_handler(() => {});
+          lua.set_read_handler(() => null);
+          globalThis.held = [lua, lua.execute_script(
+            'setmetatable({}, {__gc = function() f() print(1) io.read(0) end}) return function() end'), lua.create_table({ a: 1 })];
+          lua.set_hook(() => {}, { count: 100 });
+          endless(lua.execute_script_async('while true do local t = {} for i = 1, 100 do t[i] = {} end end'));\`;
+        await (await go(handles)).terminate();
+        await (await go("start('local n = 0 while n < 2e8 do n = n + 1 end return {n}');")).terminate();
+        await later(1500);
+        console.log('alive');`);
+      expect({ status, signal, stdout: stdout.trim() }, stderr).toEqual({ status: 0, signal: null, stdout: 'alive' });
+    });
+  });
 });

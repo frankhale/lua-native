@@ -203,8 +203,9 @@ BuiltinKind BuiltinKindOf(const val& value) {
   return static_cast<BuiltinKind>(Guard(Host().call<val>("builtinKind", value)).as<int>());
 }
 
-void SharedSubscribe(const val& table, const val& context, const std::string& name) {
-  Guard(Host().call<val>("sharedSubscribe", table, context, String(name)));
+void SharedSubscribe(const val& table, const val& context, const std::string& name,
+                     const val& state) {
+  Guard(Host().call<val>("sharedSubscribe", table, context, String(name), state));
 }
 
 void SharedPush(const val& table, const val& context, const std::string& name) {

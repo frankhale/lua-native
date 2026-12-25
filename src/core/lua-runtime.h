@@ -179,7 +179,8 @@ struct LuaThreadRef {
 };
 
 // Holds a reference to userdata.
-// For JS-created userdata: ref_id maps to a JS object, registry_ref is LUA_NOREF.
+// For JS-created userdata: ref_id maps to a JS object. registry_ref holds the
+// userdata it was read from, or LUA_NOREF if the host built this one.
 // For Lua-created userdata (opaque passthrough): ref_id is -1, registry_ref holds
 // the Lua registry reference (owned via the shared control block below).
 struct LuaUserdataRef {
@@ -195,9 +196,10 @@ struct LuaUserdataRef {
                  std::string cls = "")
       : ref_id(id), registry_ref(reg_ref), L(state),
         opaque(is_opaque), proxy(is_proxy), class_name(std::move(cls)),
-        // Only opaque (Lua-created) userdata owns a registry slot; JS-backed
-        // userdata is tracked by ref_id and freed via the __gc ref-count path.
-        owner_(is_opaque ? detail::MakeRegistryOwner(state, reg_ref) : nullptr) {}
+        owner_(detail::MakeRegistryOwner(state, reg_ref)) {}
+
+  // Ties something of the host's to this value: it is released with the last copy.
+  void KeepAlive(std::shared_ptr<void> held) { host_hold_ = std::move(held); }
 
   LuaUserdataRef(const LuaUserdataRef&) = default;
   LuaUserdataRef& operator=(const LuaUserdataRef&) = default;
@@ -213,6 +215,7 @@ struct LuaUserdataRef {
 
  private:
   std::shared_ptr<void> owner_;
+  std::shared_ptr<void> host_hold_;
 };
 
 // Holds a reference to a Lua table in the registry (metatabled tables preserved
@@ -825,6 +828,10 @@ public:
   // a throw the caller may treat as best-effort.
   void RemoveGlobalRaw(const std::string& name) const;
   void IncrementUserdataRefCount(int ref_id);
+  // Whether Lua still holds a userdata for `ref_id`.
+  [[nodiscard]] bool HasUserdata(const int ref_id) const {
+    return userdata_ref_counts_.count(ref_id) != 0;
+  }
 
   // **Precondition: call only from inside a Lua C frame** (a metamethod, a
   // RunProtected thunk, or anything else already holding an ExecutionScope).
@@ -1319,7 +1326,6 @@ public:
   static constexpr const char* kClassMetaPrefix = "_class_mt_";
   static constexpr const char* kClassMethodsPrefix = "_class_methods_";
   static constexpr const char* kClassParentPrefix = "_class_parent_";
-  static constexpr const char* kClassMarkerField = "__lua_native_class";
   static constexpr const char* kJsErrorIdField = "__jsErrorId";
 
 private:
@@ -1557,6 +1563,9 @@ private:
   lua_CFunction stock_xpcall_ = nullptr;
   lua_CFunction stock_traceback_ = nullptr;
   bool xpcall_used_ = false;
+  // Above zero while the core calls a function of its own that no debug hook is
+  // to hear of (RefValue).
+  int unhooked_calls_ = 0;
   static int LuaXpcall(lua_State* L);
 
   // Run by the outermost ExecutionScope on exit: ends an abort or a limit's
@@ -1903,6 +1912,8 @@ private:
   static LuaPtr TableToLuaValue(lua_State* L, int abs_index, int depth);
   static LuaPtr PlainTableToMap(lua_State* L, int abs_index, int depth);
   static LuaPtr UserdataToLuaValue(lua_State* L, int abs_index);
+  static int RefValue(lua_State* L, int abs_index);
+  static int ProtectedRefRunner(lua_State* L);
   static void PushArrayValue(lua_State* L, const LuaArray& array, int depth);
   static void PushMapValue(lua_State* L, const LuaTable& map, int depth);
   static void PushUserdataValue(lua_State* L, const LuaUserdataRef& ref);
