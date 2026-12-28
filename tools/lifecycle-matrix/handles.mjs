@@ -4,8 +4,8 @@
 // The list is derived from the source rather than remembered: a handle kind is
 // anything the binding wraps in a `*Data` struct paired with a
 // `shared_ptr<LuaRuntime>` (`LuaTableRefData`, `LuaFunctionData`,
-// `LuaThreadData`, `LuaUserdataData`), plus the two JS-side objects that carry
-// a registry-backed marker (`__luaClassRef`, the coroutine iterator binding).
+// `LuaThreadData`, `LuaUserdataData`), plus the two JS-side objects that stand
+// for something in the registry (a class instance, the coroutine iterator binding).
 // `grep -n 'struct Lua.*Data' src/lua-native.h` is the generator.
 //
 // **The two safety strategies are not the same, and the split is the reason

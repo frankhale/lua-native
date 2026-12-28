@@ -12,7 +12,22 @@
 // resolved the way CR-18 resolved O1-O3 — by being specified on the public API,
 // which is what makes them ledgerable.
 
+// `ruledApart`: the door is meant to answer differently from the others here, so
+// its cell takes no part in the parity question either.
+const FIELD_OF_AN_OBJECT = {
+  valuePattern: '^(null|undefined)$',
+  modes: ['strict', 'strict+binary'],
+  ruledApart: true,
+  reason:
+    'This door has no way to take a value but as a field of an object, and '
+    + 'strictConversion refuses a null there: the key would be absent. At the '
+    + 'other doors a null is a value of its own and arrives as nil. Until '
+    + 'December 2026 the door performed the loss it was asked to refuse.',
+};
+
 export const EXPECTED = [
+  { door: 'create_table/get', ...FIELD_OF_AN_OBJECT },
+  { door: 'module-field', ...FIELD_OF_AN_OBJECT },
   {
     valuePattern: '^(arr:with-null|obj:null-value)$',
     reason:
@@ -192,6 +207,10 @@ export function expectedNote(valueId, doorId, modeId) {
     if (matches(e, valueId, doorId, modeId)) return e.reason;
   }
   return null;
+}
+
+export function isRuledApart(valueId, doorId, modeId) {
+  return EXPECTED.some((e) => e.ruledApart && matches(e, valueId, doorId, modeId));
 }
 
 // Entries that assert a value *does* round trip in a mode, against a broader

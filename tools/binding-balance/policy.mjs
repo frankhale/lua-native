@@ -262,6 +262,16 @@ export const NOT_COUNTED = {
   map_size: 'As above: the getter behind `Map.prototype.size`.',
   set_size: 'As above: the getter behind `Set.prototype.size`.',
   regexp_source: 'As above: the getter behind `RegExp.prototype.source`.',
+  weak_map: 'As above: the built-in `WeakMap`.',
+  weak_map_get: 'As above: `WeakMap.prototype.get`.',
+  weak_map_set: 'As above: `WeakMap.prototype.set`.',
+  promise_then: 'As above: `Promise.prototype.then`.',
+  object_create: 'As above: `Object.create`.',
+  array_is_array: 'As above: `Array.isArray`.',
+  known_objects_: 'One WeakMap per context, from an object Lua has as userdata to what '
+    + 'the context knows about it. It keeps none of them: an entry lives exactly as long '
+    + 'as the object, which belongs to the caller, and the engine does not say how many '
+    + 'there are. `reset()` and `dispose()` drop the map.',
   object: 'A field of UserdataEntry, counted through `userdata` rather than on its '
     + 'own — one entry holds exactly one, so a second column would always equal '
     + 'the first.',

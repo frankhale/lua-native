@@ -134,7 +134,8 @@ them between instructions and not inside a C function, so one long library call
 (a `string.find` whose pattern backtracks heavily) runs to its end. And it runs
 `__gc` finalizers with hooks switched off, so one that never returns cannot be
 stopped. Everything else a script can do to dodge a limit, `pcall` included, is
-stopped (December 2026). A Worker can be terminated while such a script is on a
+stopped (December 2026); `debug.sethook`, which could switch the limits off, raises
+an error while one is set. A Worker can be terminated while such a script is on a
 worker thread, but the thread goes on. Where the author may be hostile and a hang is not
 acceptable, run the script in a separate process that you can kill.
 
@@ -174,8 +175,11 @@ lua.execute_script('return "\xFF\xFE\x00\x01"')
 // → 4 chars: fffd, fffd, 0, 1     — the two high bytes are gone
 ```
 
-Embedded NULs survive. Lone surrogates survive *into* Lua. Anything ≥ 0x80 that
-is not valid UTF-8 does not survive *out* of it.
+Embedded NULs survive. Anything ≥ 0x80 that is not valid UTF-8 does not survive
+*out* of Lua. The one thing that does not survive *into* it is an unpaired
+surrogate, for which UTF-8 has no encoding: `'\ud800'` arrives as the three bytes
+of U+FFFD, `EF BF BD`. Two property names that differ only there become one key,
+which `strictConversion` refuses; in a string value it is silent in every mode.
 
 **This is data-dependent, which is what makes it dangerous:**
 `string.pack("i4", 7)` is all bytes below 0x80 and round-trips perfectly, so
@@ -214,7 +218,9 @@ text whatever this is set to. A key whose bytes are not valid UTF-8 is therefore
 still mangled, and can still collapse two entries into one; that is §5's byte-key
 row, and the answer there is `strictConversion` (a refusal) plus `handle.pairs()`
 (which converts keys as *values*, so under this option they arrive as exact
-bytes). The two options together leave no silent loss in either direction.
+bytes). The two options together leave one silent loss, an unpaired
+surrogate on its way into Lua. Under
+`tableAs: 'map'` the option does reach the keys: a `Map` can hold bytes as one.
 
 **All-or-nothing per context, deliberately.** Returning bytes *only* when the
 decode would have been lossy is the obvious-looking design and is the one to
@@ -304,6 +310,7 @@ document is a complete answer to "what should I not rely on". Full detail is on
 | JS → Lua | `null`/`undefined` in an **array** truncates the Lua sequence at that index | **yes** |
 | JS → Lua | `null` as an object value removes the key | **yes** |
 | JS → Lua | a **`Map`**'s keys are stringified, so `1` and `"1"` collide and `true` becomes `"true"` | **yes**; strict conversion refuses a collision, not a key that is only renamed |
+| JS → Lua | an unpaired surrogate becomes U+FFFD, in a string or in a property name | **yes**; strict conversion refuses two names that become one key |
 | JS → Lua | a circular reference is refused; nesting past 100 levels is refused | no — throws |
 | Lua → JS | a table key that is neither string nor number is dropped | **yes** |
 | Lua → JS | a string key and an integer key with the same text collide | **yes** |
@@ -379,10 +386,11 @@ metatabled tables always used — and the binding materializes the Map by walkin
 the real table. The lesson generalizes: *a fidelity option has to be applied
 where the fidelity is lost, and that is not always where the value is rendered.*
 
-**Composes with `strictConversion`**: nothing is left for it to refuse on those
-rows, so the pair is the first configuration with no silent loss **and** no
-refusal in either direction. A metatabled table is unaffected — still a live
-Proxy in both modes.
+**Composes with `strictConversion`**, which refuses what a `Map` loses too: a key
+that is a table, a function or userdata, which is otherwise left out, and, without
+`binaryStrings`, a string key that is not valid UTF-8. Until December 2026 this
+paragraph said that nothing was left to refuse, and the pair lost both silently. A
+metatabled table is unaffected — still a live Proxy in both modes.
 
 ### The fix: `strictConversion: true` (added August 5, 2026)
 
@@ -581,6 +589,12 @@ What 5.5 does have, and 5.1 does not: integer division, bitwise operators,
 `goto`, `<const>` and `<close>` (with `__close` honoured), `coroutine.close`,
 `table.move`, `warn`. String→number coercion still works (`"10" + 5` → `15`).
 
+`warn` behaves as in any host that is not the `lua` program: warnings are off until
+a script says `warn("@on")`, and are then written to the process's stderr as
+`Lua warning: …`. That is also where an error in a `__gc` finalizer is reported,
+since it has nobody to raise to. Neither reaches the print handler, which gets what
+was bound for stdout.
+
 **Not planned, and the reason is scope rather than difficulty.** Supporting a
 second Lua would mean a second `liblua.a`, a matrix over both for every
 instrument that asserts VM behaviour (`diff-oracle` compares against *the* stock
@@ -638,7 +652,9 @@ try {
 context refuses, and **every outstanding handle refuses too** — naming the
 dispose rather than a reset. Idempotent, and refused while the state is held
 (during execution, inside a host callback, or with an async run in flight), the
-same policy `reset()` uses.
+same policy `reset()` uses. It also lets go of every JavaScript function the
+context was given. One of those usually refers to the context, and until December
+2026 that kept a disposed context in memory for as long as the process ran.
 
 It is `dispose()` and not `close()` deliberately: `close(coroutine)` already
 exists, and a bare `close()` is an error. Making that error destroy the context

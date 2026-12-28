@@ -5740,6 +5740,156 @@ TEST(LuaRuntimeOutput, TheHandlerOutlastsCloseStateAndNotTheDestructor) {
   EXPECT_EQ(printed, "closing\n");
 }
 
+// The VM keeps a numeric for loop's counters beside its variable and trusts the
+// variable to hold what it put there. A vararg parameter's slot is not a value.
+TEST(LuaRuntimeDebugWrites, RefuseWhatTheVmReliesOn) {
+  using DebugWrite = LuaRuntime::DebugWrite;
+  const auto write = [](const std::string& script, const std::string& name, const LuaValue& value) {
+    LuaRuntime rt(AllLibrariesConfig());
+    DebugWrite outcome = DebugWrite::kNoVariable;
+    bool done = false;
+    rt.SetDebugHook([&](const std::string&, const int line, const std::string&) {
+      if (line != 2 || done) return;
+      const auto locals = rt.GetLocals(0);
+      if (!locals) return;
+      for (const auto& local : *locals) {
+        if (local.name != name) continue;
+        done = true;
+        outcome = rt.SetLocal(0, local.index, std::make_shared<LuaValue>(value));
+        return;
+      }
+    }, LUA_MASKLINE);
+    (void)ValuesOf(rt.ExecuteScript(script));
+    EXPECT_TRUE(done) << name;
+    return outcome;
+  };
+  const std::string integers = "for i = 1, 3 do\n local x = i\nend";
+  const std::string floats = "for i = 0.5, 3.0 do\n local x = i\nend";
+  const LuaValue table = LuaValue::from(LuaTable{});
+  EXPECT_EQ(write(integers, "i", table), DebugWrite::kLoopVariable);
+  EXPECT_EQ(write(floats, "i", table), DebugWrite::kLoopVariable);
+  EXPECT_EQ(write(integers, "i", LuaValue::from(1.5)), DebugWrite::kLoopVariable);
+  EXPECT_EQ(write(integers, "i", LuaValue::from(static_cast<int64_t>(2))), DebugWrite::kOk);
+  EXPECT_EQ(write(floats, "i", LuaValue::from(2.5)), DebugWrite::kOk);
+  EXPECT_EQ(write("local function f(...t)\n return ...\nend f(1)", "t", table),
+            DebugWrite::kVarargParameter);
+}
+
+// Each thread counted from nothing, up to an interval a short one never reached.
+TEST(LuaRuntimeLimits, ShortCoroutinesShareTheInstructionBudget) {
+  RuntimeConfig config = AllLibrariesConfig();
+  config.max_instructions = 200000;
+  const LuaRuntime rt(config);
+  const auto result = rt.ExecuteScript(
+    "local function work() for _ = 1, 300 do end end "
+    "for _ = 1, 20000 do coroutine.wrap(work)() end");
+  ASSERT_TRUE(std::holds_alternative<std::string>(result));
+  EXPECT_NE(std::get<std::string>(result).find("instruction limit exceeded"), std::string::npos);
+}
+
+// The hook's countdown goes on from one run to the next, and the first event of a
+// run used to be charged as if all of it had happened in that run.
+TEST(LuaRuntimeLimits, ARunIsNotChargedForTheOneBefore) {
+  RuntimeConfig config = AllLibrariesConfig();
+  config.max_instructions = 1000;
+  const LuaRuntime rt(config);
+  for (int i = 0; i < 2000; ++i) {
+    const auto result = rt.ExecuteScript("local n = 0 for i = 1, 5 do n = n + i end return n");
+    ASSERT_TRUE(std::holds_alternative<std::vector<LuaPtr>>(result)) << i;
+  }
+  ASSERT_TRUE(std::holds_alternative<std::string>(rt.ExecuteScript("while true do end")));
+}
+
+TEST(LuaRuntimeErrors, AMessageIsNotCutAtANul) {
+  const LuaRuntime rt(AllLibrariesConfig());
+  const auto result = rt.ExecuteScript("error('a\\0b', 0)");
+  ASSERT_TRUE(std::holds_alternative<std::string>(result));
+  EXPECT_EQ(std::get<std::string>(result).substr(0, 3), std::string("a\0b", 3));
+  const std::string text("a\0b\0", 4);
+  EXPECT_EQ(FailureMessage(std::runtime_error(EncodeNuls(text))), text);
+}
+
+TEST(LuaRuntimeProcess, ExitIsAnErrorWhereThereIsNoProcess) {
+  RuntimeConfig config = AllLibrariesConfig();
+  config.process_exit = false;
+  const LuaRuntime rt(config);
+  const auto result = rt.ExecuteScript("os.exit(3)");
+  ASSERT_TRUE(std::holds_alternative<std::string>(result));
+  EXPECT_NE(std::get<std::string>(result).find("os.exit is not available"), std::string::npos);
+}
+
+TEST(LuaRuntimeErrors, ATableIsNamedByItsOwnMessage) {
+  const LuaRuntime rt(AllLibrariesConfig());
+  const auto run = rt.ExecuteScript("error({ message = 'm' })");
+  ASSERT_TRUE(std::holds_alternative<std::string>(run));
+  EXPECT_EQ(std::get<std::string>(run).rfind("m\nstack traceback:", 0), 0U);
+
+  const auto resumed = [&rt](const std::string& value) {
+    const auto made = rt.ExecuteScript("return function() error(" + value + ") end");
+    const auto& body = std::get<LuaFunctionRef>(std::get<std::vector<LuaPtr>>(made)[0]->value);
+    const auto thread = rt.CreateCoroutine(body);
+    return rt.ResumeCoroutine(std::get<LuaThreadRef>(thread), {}).error.value_or("");
+  };
+  EXPECT_EQ(resumed("{ message = 'm' }"), "m");
+  EXPECT_EQ(resumed("setmetatable({ message = 'm' }, { __tostring = function() return 'ts' end })"), "ts");
+  EXPECT_EQ(resumed("setmetatable({ message = 'm' }, { __tostring = error })"), "m");
+}
+
+TEST(LuaRuntimeTableRef, ACopyKeepsKeysAndIdentity) {
+  LuaRuntime rt(AllLibrariesConfig());
+  (void)rt.ExecuteScript("t = setmetatable({ 10, x = {}, [true] = 1, ['1'] = 'text' }, {})");
+  const int source = std::get<int>(rt.GetGlobalRef("t"));
+  const LuaTableRef copy(rt.CreateTableCopy(source), rt.RawState());
+  rt.SetGlobal("copy", std::make_shared<LuaValue>(LuaValue::from(LuaTableRef(copy))));
+  const auto result = rt.ExecuteScript(
+      "return copy ~= t and copy[1] == 10 and copy.x == t.x and copy[true] == 1 "
+      "and copy['1'] == 'text' and getmetatable(copy) == nil");
+  EXPECT_TRUE(std::get<bool>(std::get<std::vector<LuaPtr>>(result)[0]->value));
+
+  rt.RegisterModuleRef("m", source);
+  const auto module = rt.ExecuteScript("return require('m') == t");
+  EXPECT_TRUE(std::get<bool>(std::get<std::vector<LuaPtr>>(module)[0]->value));
+  rt.ReleaseTableRef(source);
+}
+
+TEST(LuaRuntimeTableRef, AMetatableCanBeATableAlready) {
+  LuaRuntime rt(AllLibrariesConfig());
+  (void)rt.ExecuteScript("t = {}; u = {}; n = 5; mt = { __index = { a = 1 } }");
+  const LuaTableRef metatable(std::get<int>(rt.GetGlobalRef("mt")), rt.RawState());
+  const LuaTableRef target(std::get<int>(rt.GetGlobalRef("u")), rt.RawState());
+  rt.SetGlobalMetatableRef("t", metatable.ref);
+  rt.SetTableRefMetatableRef(target.ref, metatable.ref);
+  const auto result = rt.ExecuteScript(
+      "return getmetatable(t) == mt and getmetatable(u) == mt and t.a == 1 and u.a == 1");
+  EXPECT_TRUE(std::get<bool>(std::get<std::vector<LuaPtr>>(result)[0]->value));
+
+  EXPECT_THROW(rt.SetGlobalMetatableRef("n", metatable.ref), std::runtime_error);
+  EXPECT_THROW(rt.SetGlobalMetatableRef("t", LUA_NOREF), std::runtime_error);
+  EXPECT_THROW(rt.SetTableRefMetatableRef(target.ref, LUA_NOREF), std::runtime_error);
+}
+
+TEST(LuaRuntimeTableRef, AMissingFieldIsNamedByItsKey) {
+  const LuaRuntime rt;
+  const LuaTableRef table(rt.CreateTable(), rt.RawState());
+  const auto refusal = [&](const TableKey& key) {
+    return std::get<std::string>(rt.GetTableFieldRef(table.ref, key));
+  };
+  EXPECT_EQ(refusal(true), "field 'true' is not a table (got nil)");
+  EXPECT_EQ(refusal(int64_t{1}), "field '1' is not a table (got nil)");
+  EXPECT_EQ(refusal(1.5), "field '1.5' is not a table (got nil)");
+  EXPECT_EQ(refusal(std::string("x")), "field 'x' is not a table (got nil)");
+}
+
+TEST(LuaRuntimeConversion, SurvivesAsTextIsValidUtf8) {
+  EXPECT_TRUE(LuaRuntime::SurvivesAsText(""));
+  EXPECT_TRUE(LuaRuntime::SurvivesAsText(std::string("a\0b", 3)));
+  EXPECT_TRUE(LuaRuntime::SurvivesAsText("caf\xC3\xA9 \xF0\x9F\x98\x80"));
+  EXPECT_FALSE(LuaRuntime::SurvivesAsText("\xFF"));
+  EXPECT_FALSE(LuaRuntime::SurvivesAsText("\xC0\x80"));      // overlong
+  EXPECT_FALSE(LuaRuntime::SurvivesAsText("\xED\xA0\x80"));  // a surrogate
+  EXPECT_FALSE(LuaRuntime::SurvivesAsText("caf\xC3"));        // cut short
+}
+
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

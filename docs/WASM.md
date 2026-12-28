@@ -103,7 +103,7 @@ made yet.
 | Bytecode is a `Uint8Array`, not a `Buffer` | Browsers have no `Buffer`. `compile()` and `compile_file()` return a plain `Uint8Array`; `load_bytecode()` takes any `Uint8Array`. |
 | The two off-thread doors do not leave the calling thread | No thread without cross-origin isolation. `execute_script_async` and `execute_file_async` keep their signatures and run in a later task, sharing the thread a few milliseconds at a time where the engine has JavaScript Promise Integration and holding it to their end where it does not. |
 | Files are virtual: `execute_file`, `compile_file` and `require` see an in-memory filesystem and `set_file_reader`, not a disk | A page has no disk. |
-| `os` and `io` behave as Emscripten implements them | No process, no environment. `os.execute()` reports no shell and `io.popen` raises. |
+| `os` and `io` behave as Emscripten implements them | No process, no environment. `os.execute()` reports no shell, and `io.popen` and `os.exit()` raise. |
 | Finalizers run in a later task than a GC | `FinalizationRegistry` semantics. |
 | A thread with a small engine stack refuses nested calls before Lua's limit of 200 | Lua's C calls are on the engine's stack, whose size the engine chooses. The refusal is the ordinary "C stack overflow" (or the engine's own RangeError, for a callback chain), and the context carries on. |
 | `String(fn)` of a function the binding hands out is `[native code]` without the function's name | The text is the engine's own. A module can make a function whose source is hidden, or one whose name shows, and not both. V8 leaves the name out; JavaScriptCore writes `ProxyObject`. |

@@ -140,6 +140,7 @@ async function main() {
       ...flags,
       '-o', path.join(dir, 'lua-native-core.mjs'),
     ], env);
+    sealDescriptors(path.join(dir, 'lua-native-core.mjs'));
     fs.copyFileSync(path.join(REPO, 'src', 'wasm', 'shell.js'), path.join(dir, 'lua-native.mjs'));
 
     const wasm = sizes(path.join(dir, 'lua-native-core.wasm'));
@@ -155,6 +156,25 @@ async function main() {
   if (checked.status !== 0) {
     throw new ToolchainError('the build check failed; the output above says where.');
   }
+}
+
+// Embind makes its objects with property descriptors that inherit from
+// Object.prototype, so a page that had put a `get` or a `set` there could not
+// call a Lua function: the engine reads a descriptor by name, and refuses one
+// that has a value and a getter. There is no option for it, so each is given no
+// prototype here. The count is checked because the text is Emscripten's: another
+// version is refused above, and its descriptors have to be looked at again.
+const GLUE_DESCRIPTORS = 5;
+function sealDescriptors(file) {
+  let sealed = 0;
+  const text = fs.readFileSync(file, 'utf8').replace(/\{(\s*)value:/g, (_, space) => {
+    ++sealed;
+    return `{${space}__proto__:null,value:`;
+  });
+  if (sealed !== GLUE_DESCRIPTORS) {
+    throw new ToolchainError(`expected ${GLUE_DESCRIPTORS} property descriptors in ${file}, found ${sealed}.`);
+  }
+  fs.writeFileSync(file, text);
 }
 
 try {

@@ -22,6 +22,8 @@ import type {
 } from './types.js';
 
 export type {
+  BindingRefCounts,
+  ChunkNameOptions,
   ClassDefinition,
   CompileOptions,
   CoroutineResult,
@@ -37,13 +39,16 @@ export type {
   LuaGCParam,
   LuaHookCallback,
   LuaHookEvent,
+  LuaHostValue,
   LuaInitOptions,
   LuaInput,
   LuaLibrary,
   LuaLibraryPreset,
+  LuaStackFrame,
   LuaStateInfo,
   LuaTable,
   LuaTableHandle,
+  LuaTableKey,
   LuaTableRef,
   LuaValue,
   MetatableDefinition,

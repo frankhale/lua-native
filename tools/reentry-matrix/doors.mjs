@@ -102,6 +102,16 @@ const doors = {
   'release: marker': (lua, fire) => lua.release(wrapped(fire, lua.create_coroutine(PLAIN_COROUTINE))),
   'set_metatable: marker': (lua, fire) => lua.set_metatable(wrapped(fire, lua.create_table()), { __index: () => 5 }),
   'set_global: marker': (lua, fire) => { lua.set_global('v', wrapped(fire, lua.create_table({ a: 5 }))); return lua.execute_script('return v.a'); },
+  'set_metatable: marker of the metatable': (lua, fire) => {
+    const target = lua.create_table();
+    lua.set_metatable(target, wrapped(fire, lua.create_table({ __index: () => 5 })));
+    return target.get('missing');
+  },
+  'create_table: marker': (lua, fire) => lua.create_table(wrapped(fire, lua.create_table({ a: 5 }))).get('a'),
+  'register_module: marker': (lua, fire) => {
+    lua.register_module('mod', wrapped(fire, lua.create_table({ a: 5 })));
+    return lua.execute_script('return require("mod").a');
+  },
   'iterator next: marker': (lua, fire) => {
     const co = lua.create_coroutine('return function() coroutine.yield(5) end');
     const it = co[Symbol.iterator]();

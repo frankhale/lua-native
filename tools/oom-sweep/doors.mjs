@@ -276,6 +276,11 @@ for (const door of ['execute_script', 'resume']) {
 }
 
 const VALUE = { text: 'x'.repeat(120), list: [1, 2, 3], fn: () => 1 };
+// Given a handle made while there was room for one.
+const given = (id, run) => ({
+  id,
+  run: (lua, k, fill) => { const handle = lua.get_global_ref('held'); fill(k); return run(lua, handle); },
+});
 doors.push(
   host('set_global: a string', (lua) => lua.set_global('fresh_name', 'y'.repeat(200))),
   host('set_global: an object', (lua) => lua.set_global('fresh_name', VALUE)),
@@ -284,11 +289,15 @@ doors.push(
   host('get_global: a table', (lua) => lua.get_global('held')),
   host('get_global_ref', (lua) => lua.get_global_ref('held')),
   host('create_table', (lua) => lua.create_table(VALUE)),
+  given('create_table: a handle', (lua, handle) => lua.create_table(handle).keys()),
   host('create_environment', (lua) => lua.create_environment(VALUE)),
   host('set_metatable', (lua) => lua.set_metatable('held', { __tostring: () => 'x', kind: 'y'.repeat(60) })),
+  given('set_metatable: a handle', (lua, handle) => lua.set_metatable('held', handle)),
+  given('set_metatable: a handle, of a handle', (lua, handle) => lua.set_metatable(handle, handle)),
   host('set_userdata', (lua) => lua.set_userdata('fresh_name', { a: 1, m: () => 1 }, { readable: true, methods: { run: () => 1 } })),
   host('register_class', (lua) => lua.register_class('Fresh', { construct: () => ({}), methods: { run: () => 1 }, metamethods: { __add: () => 1 } })),
   host('register_module', (lua) => lua.register_module('fresh', { value: 1, run: () => 1 })),
+  given('register_module: a handle', (lua, handle) => lua.register_module('fresh_name', handle)),
   host('add_search_path', (lua) => lua.add_search_path(`./${'d'.repeat(80)}/?.lua`)),
   host('add_searcher', (lua) => lua.add_searcher(() => 'return 1')),
   host('set_print_handler', (lua) => lua.set_print_handler(() => {})),

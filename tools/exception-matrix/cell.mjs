@@ -61,7 +61,9 @@ const result = {
 const describe = (v) => {
   if (v === undefined) return 'undefined';
   if (v === null) return 'null';
-  if (v instanceof Error) return `${v.name}: ${v.message}`;
+  if (v instanceof Error) {
+    try { return `${v.name}: ${v.message}`; } catch { return 'an Error whose message cannot be read'; }
+  }
   if (typeof v === 'object') {
     try { return JSON.stringify(v).slice(0, 400); } catch { return Object.prototype.toString.call(v); }
   }
@@ -91,7 +93,9 @@ const SIGNATURE = kind.signature ?? new RegExp(MARKER);
 const collectText = (v, depth = 0, seen = new Set()) => {
   const out = [];
   if (depth > 6) return out;
-  try { out.push(String(v)); } catch { /* toString threw */ }
+  // A hostile Error that came back as itself refuses to be read here too, and
+  // coming back as itself is as well as it can surface.
+  try { out.push(String(v)); } catch { if (v instanceof Error) out.push('an unreadable Error'); }
   if (v && (typeof v === 'object' || typeof v === 'function')) {
     if (seen.has(v)) return out;
     seen.add(v);

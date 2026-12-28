@@ -74,6 +74,9 @@ const SPLIT_HELPERS = [
   'ObjectToCore',                                                        // NapiToCoreImpl
   'ArrayToNapi', 'TableToNapi', 'FunctionRefToNapi', 'TableRefToNapi',   // CoreToNapiBuiltin
   'ReadTableSource',                                                     // CreateTableMethod
+  'HandleToCore', 'TableHandleToCore',                                   // RoundTripMarkerToCore, RegisterModule
+  'SetMetatableFromHandle',                                              // SetMetatable
+  'ReadHandleKey',                                                       // TableHandleGet and its kind
   // What an object is, which only the object can say, and the size of one:
   'BuiltinKindOf', 'ArrayLength', 'RejectIfDetached',
   'ResultsToPromiseValue',                                               // the promise doors

@@ -33,7 +33,7 @@ import { canon } from '../diff-oracle/js-canonical.mjs';
 import { VALUES } from './values.mjs';
 import { DOORS } from './doors.mjs';
 import { MODES } from './modes.mjs';
-import { EXPECTED, expectedNote, assertsRoundTrip } from './expected.mjs';
+import { EXPECTED, expectedNote, assertsRoundTrip, isRuledApart } from './expected.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (n) => {
@@ -221,7 +221,7 @@ for (const m of modes) {
   // default one would report the feature as a defect.
   const modeDisagreements = [];
   for (const v of values) {
-    const row = mine.filter((c) => c.value === v.id);
+    const row = mine.filter((c) => c.value === v.id && !isRuledApart(c.value, c.door, c.mode));
     const groups = new Map();
     for (const c of row) {
       if (!groups.has(c.after)) groups.set(c.after, []);

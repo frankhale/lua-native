@@ -67,9 +67,10 @@ export const ACCEPTED_DIVERGENCES = [
     reason:
       'A Lua string key and an integer key with the same text are distinct in Lua '
       + 'and collide as one JavaScript property: `{["1"]="strkey", [1]="intkey"}` '
-      + 'arrives as `{"1": "strkey"}` and the integer key\'s value is gone. JS '
-      + 'object keys are strings, so the collision is unavoidable; which of the '
-      + 'two survives is table-order dependent. Documented and pinned.',
+      + 'arrives as `{"1": "intkey"}` and the string key\'s value is gone. JS '
+      + 'object keys are strings, so the collision is unavoidable. It is the '
+      + 'number\'s value that survives, whatever the order of the table: that '
+      + 'differs from context to context. Documented and pinned.',
   },
   {
     idPattern: '^error/e1[23]$',
