@@ -20,7 +20,7 @@ class LuaContext;
 //
 // The addon hands JS several hidden "marker" properties whose value is a
 // `Napi::External` wrapping one of the *Data structs below: `_tableRef`,
-// `_userdata`, `_coroutine`, `__luaFnOwner`, `__luaClassOwner`. Each read site
+// `_userdata`, `_coroutine`, `__luaFnOwner`. Each read site
 // used to validate only `IsExternal()` and then a
 // `data->runtime.get() == runtime_.get()` identity comparison.
 //
@@ -79,7 +79,6 @@ inline constexpr napi_type_tag kTableRefData = {.lower = 0x6698902f38bc485d, .up
 inline constexpr napi_type_tag kFunctionData = {.lower = 0x667131e920a749af, .upper = 0xbb1c4846120ea2f7};
 inline constexpr napi_type_tag kUserdataData = {.lower = 0xa8b9ebcda2c3425c, .upper = 0xb7e95102192dfc6d};
 inline constexpr napi_type_tag kThreadData   = {.lower = 0x03c9d2fd69544592, .upper = 0x96fef3e10b2ceb0b};
-inline constexpr napi_type_tag kRuntimeOwner = {.lower = 0x4407ac2239054ac1, .upper = 0xbd118c5dfb000daf};
 // The SharedTable ObjectWrap itself, not a marker External (CR-20 follow-up).
 // `InstanceOf` consults Symbol.hasInstance and is user-defeatable, and
 // `napi_unwrap` is **not** a type check — it returns whatever pointer was
@@ -99,9 +98,8 @@ constexpr bool SameTag(const napi_type_tag& a, const napi_type_tag& b) {
   return a.lower == b.lower && a.upper == b.upper;
 }
 constexpr bool AllTagsDistinct() {
-  constexpr std::array<napi_type_tag, 6> all = {
-      kTableRefData, kFunctionData, kUserdataData,
-      kThreadData, kRuntimeOwner, kSharedTable};
+  constexpr std::array<napi_type_tag, 5> all = {
+      kTableRefData, kFunctionData, kUserdataData, kThreadData, kSharedTable};
   constexpr size_t n = all.size();
   for (size_t i = 0; i < n; ++i) {
     for (size_t j = i + 1; j < n; ++j) {
@@ -345,6 +343,9 @@ struct LuaTableRefData {
   lua_core::LuaTableRef table_ref;
   LuaContext* context;
   ContextLiveness liveness;
+  // For the Proxy of a metatabled table, whose properties are the table's. A
+  // handle's are its methods.
+  bool is_proxy = false;
 
   LuaTableRefData(std::shared_ptr<lua_core::LuaRuntime> rt,
                   lua_core::LuaTableRef ref,
@@ -398,9 +399,6 @@ struct UserdataEntry {
   // per-class, while readable/writable are per-instance, so the entry has to
   // carry the link back to its class.
   std::string class_name;
-  // Converted values that stand for this one and have not reached Lua yet; see
-  // HoldInstance.
-  int holds = 0;
 };
 
 // One named property accessor registered by `register_class` (P2b). Either half
@@ -513,6 +511,12 @@ struct AddonData {
   Napi::FunctionReference map_size;       // getters, each of which throws on an
   Napi::FunctionReference set_size;       // object that is not its own kind
   Napi::FunctionReference regexp_source;
+  Napi::FunctionReference weak_map;       // the constructor
+  Napi::FunctionReference weak_map_get;
+  Napi::FunctionReference weak_map_set;
+  Napi::FunctionReference promise_then;
+  Napi::FunctionReference object_create;
+  Napi::FunctionReference array_is_array;
 };
 
 class LuaContext final : public Napi::ObjectWrap<LuaContext> {
@@ -533,7 +537,8 @@ public:
     Napi::Value ResumeAsync(const Napi::CallbackInfo& info);
     Napi::Value ResumeCoroutineObjectAsync(const Napi::Object& coro_obj,
                                            const std::vector<Napi::Value>& args_js,
-                                           const Napi::Object& self);
+                                           const Napi::Object& self,
+                                           bool iterating = false);
     // Shared `{ status, values, error? }` marshalling for resume/resume_async.
     Napi::Value CoroutineResultToJs(const Napi::Object& coro_obj,
                                     lua_core::CoroutineStatus status,
@@ -618,16 +623,24 @@ public:
     // (A4) drives a coroutine through exactly the same path. The caller is
     // responsible for the busy guard and the outermost CallScope. Public so the
     // iterator's free-function `next` can reach it.
+    //
+    // With `raise_error`, an error of the coroutine's is thrown as well, and as
+    // the object it is: the result has room for its text only, which is all a
+    // for..of loop over a coroutine used to throw.
     Napi::Value ResumeCoroutineObject(const Napi::Object& coro,
-                                      const std::vector<Napi::Value>& args);
+                                      const std::vector<Napi::Value>& args,
+                                      bool raise_error = false);
 
     // Wraps a registry table reference as a `LuaTableHandle` JS object. Public
     // so the handle's own `get_ref` free function can mint the nested handle it
     // returns.
     Napi::Object CreateTableHandle(Napi::Env handle_env, int registry_ref);
     Napi::Object CreateTableHandle(Napi::Env handle_env, lua_core::LuaTableRef table_ref);
-    // For a catch block: raises the exception being handled in JavaScript.
+    // For a catch block, the exception being handled: as a JavaScript value,
+    // raised, or as a rejected promise.
+    Napi::Value CaughtValue(const std::string& context = {});
     void ThrowCaught();
+    Napi::Value RejectCaught();
 
     // Wraps `data` (whose ownership passes to the returned object's finalizer)
     // as the JS coroutine object: the `_coroutine` marker, a `status` string,
@@ -1007,6 +1020,9 @@ private:
     // it is an ordinary suspension that settles the promise with the yielded
     // values, which is the whole point of the door.
     bool async_coroutine_mode_ = false;
+    // True when it was started by the async iterator, whose promise an error
+    // rejects; resume_async reports one in its result.
+    bool async_iterating_ = false;
     // The thread this run drives, whichever flavour it is. Valid only while a
     // run is engaged (AsyncDriverEngaged()).
     [[nodiscard]] const lua_core::LuaThreadRef& AsyncDrivenThread() const;
@@ -1066,6 +1082,9 @@ private:
     void SettlePlainYield(const lua_core::AsyncStepResult& step);
     void AttachToAwaitedPromise();
     void SettleFinishedRun(const lua_core::AsyncStepResult& step);
+    void RecordCoroutineStatus(Napi::Object coro, lua_core::CoroutineStatus status) const;
+    void DropPendingPromise();
+    void CloseAbandonedThread();
     void DriveAsync(const std::vector<lua_core::LuaPtr>& args, bool is_error,
                     const char* arg_role = "resume value");
     Napi::Value OnAwaitSettled(const Napi::Value& value, bool is_error, uint64_t gen);
@@ -1136,6 +1155,7 @@ private:
     // converter pass, and it is what every recursive call goes through, so a
     // converter reaches values nested inside tables and arrays too.
     Napi::Value CoreToNapiBuiltin(const lua_core::LuaValue& value);
+    Napi::Value ApplyFromLuaConverters(const Napi::Value& result);
     // `tableAs: 'map'` (T1): render a plain Lua table as a JS Map with its real
     // keys. Recursive; `depth` is bounded by kMaxTableDepth for the reason the
     // definition states.
@@ -1155,6 +1175,9 @@ private:
     // counter is therefore range-checked at its single increment site rather
     // than widened, which converts a UB wrap into a clean JS error (CR-13 F3).
     std::unordered_map<int, UserdataEntry> js_userdata_;
+    // A WeakMap from each of those objects to what puts it back there once Lua
+    // has let go of it; see KnownObjectToCore. Empty until there is one.
+    Napi::ObjectReference known_objects_;
     // The `__ud_method_<ref_id>_<name>` host functions minted for each userdata,
     // so they can be dropped when that userdata is collected.
     //
@@ -1261,6 +1284,9 @@ private:
     // flight at all, and it consumes the staged value itself.
     std::string StageJsError(const Napi::Value& value, const std::string& message,
                              const lua_core::LuaRuntime* owner = nullptr);
+    [[noreturn]] void RaiseInLua(const Napi::Error& e,
+                                 const lua_core::LuaRuntime* owner = nullptr);
+    [[noreturn]] void RefusePromise(const Napi::Value& promise, const std::string& source) const;
 
     // Mints the next userdata ref_id. The single increment site for
     // next_userdata_id_, so the "must stay int" constraint documented there
@@ -1460,9 +1486,23 @@ private:
     // NapiToCoreImpl's object branch, one function per question it asks.
     lua_core::LuaValue ObjectToCore(const Napi::Value& value, int depth);
     std::optional<lua_core::LuaValue> RoundTripMarkerToCore(const Napi::Object& obj);
-    std::optional<lua_core::LuaValue> ClassInstanceMarkerToCore(const Napi::Object& obj);
-    bool ReadmitInstance(const Napi::Object& obj, int ref_id, const std::string& class_name);
-    std::shared_ptr<void> HoldInstance(int ref_id);
+    std::optional<lua_core::LuaValue> HandleToCore(const Napi::Object& obj) const;
+    bool SetMetatableFromHandle(const Napi::Object& mt, const LuaTableRefData* target,
+                                const std::string& name);
+    std::optional<lua_core::LuaTableRef> TableHandleToCore(const Napi::Object& obj,
+                                                           const char* door) const;
+    std::optional<lua_core::LuaValue> KnownObjectToCore(
+        const Napi::Object& object, const std::string* only_class = nullptr);
+    void EnterRecord(const Napi::Object& object, int ref_id, const Napi::Object& record);
+    void RememberInstance(const Napi::Object& object, int ref_id,
+                          const std::string& class_name);
+    void RememberObject(const Napi::Object& object, int ref_id, bool readable, bool writable,
+                        const std::vector<std::pair<std::string, Napi::Function>>& methods);
+    void ReadmitObject(const Napi::Object& object, int ref_id, const Napi::Object& record,
+                       const std::string& class_name);
+    std::shared_ptr<void> HoldUserdata(int ref_id);
+    lua_core::LuaUserdataRef UserdataValue(int ref_id, bool proxy,
+                                           const std::string& class_name);
     lua_core::LuaValue ConvertNamingThrow(const Napi::Value& value);
     std::optional<lua_core::LuaValue> ApplyTypeConverters(const Napi::Value& value,
                                                           int depth);
@@ -1489,6 +1529,7 @@ private:
     void RegisterCallbacks(const Napi::Object& callbacks);
     std::string GlobalFunctionKey(const std::string& name);
     lua_core::LuaRuntime::Function CreateJsCallbackWrapper(const std::string& name);
+    std::vector<napi_value> CallbackArgs(const std::vector<lua_core::LuaPtr>& args);
     lua_core::LuaRuntime::Function CreateConstructorWrapper(
         const std::string& name, const std::string& class_name,
         bool readable, bool writable);

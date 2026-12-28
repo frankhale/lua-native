@@ -84,19 +84,24 @@ export type LuaValue =
  *    on. Nesting deeper than 100 levels is refused separately, with its own
  *    message.
  *
+ * 4. **An unpaired surrogate becomes U+FFFD.** Lua's strings are bytes and
+ *    JavaScript's cross as UTF-8, which has no encoding for one. Every other
+ *    string arrives exactly.
+ *
  * **Losses 1 and 2 can be made loud.** `strictConversion: true` at init refuses
  * them — with a message naming the index or key — instead of performing them.
- * Loss 3 already throws. See {@link LuaContextOptions.strictConversion}.
+ * Loss 3 already throws. Of loss 4 it refuses the case where two property names
+ * become the same key. See {@link LuaContextOptions.strictConversion}.
  *
- * 4. **Nothing else is lost.** Binary strings, embedded NULs, lone surrogates,
- *    negative zero, the 64-bit integer bounds, string keys that look numeric,
+ * 5. **Nothing else is lost.** Binary strings, embedded NULs, negative zero,
+ *    the 64-bit integer bounds, string keys that look numeric,
  *    and nested structures all cross exactly — verified by a round-trip matrix
  *    over every entry point (`tools/roundtrip-matrix/`), which also checks that all twelve
  *    entry points agree with each other.
  *
  * **Handles belong to the context that made them.** A *handle* — a table handle
  * from {@link LuaContext.get_global_ref} or {@link LuaContext.create_table}, a
- * Lua function, a coroutine, or a Lua-created userdata such as a file object —
+ * coroutine, or a Lua-created userdata such as a file object —
  * is a reference into one `lua_State`. Passing one into a **different** context,
  * or back into a context that has since been {@link LuaContext.reset}, throws
  * `"... belongs to a different Lua context"`. It is refused rather than copied
@@ -105,11 +110,21 @@ export type LuaValue =
  * a plausible value and the wrong one. To move the *data*, read it out first
  * (`get_global(name)` rather than `get_global_ref(name)`).
  *
- * Two things that are deliberately **not** handles and cross freely:
+ * Three things that are deliberately **not** handles and cross freely:
  * an object registered with {@link LuaContext.set_userdata} — the binding hands
  * back the identical JS object, so it is yours and passing it anywhere copies
- * its fields like any other object — and a registered-class instance, whose
- * data crosses intact while its methods and metatable do not.
+ * its fields like any other object — a registered-class instance, whose
+ * data crosses intact while its methods and metatable do not, and a Lua function.
+ *
+ * A Lua function is a JavaScript function, so another context takes it as a host
+ * callback: calling it there runs it in the context that made it, and throws once
+ * that context is closed or reset. The methods that need the Lua function itself —
+ * {@link LuaContext.create_coroutine}, {@link LuaContext.call_async} and
+ * {@link LuaContext.release} — do refuse one from another context.
+ *
+ * Within *one* context both come back as what they were: the object a
+ * `set_userdata` or a class constructor gave to Lua is the same userdata when it
+ * is passed in again, with its methods and its access rules.
  */
 export type LuaInput =
   | LuaValue
@@ -120,7 +135,11 @@ export type LuaInput =
   | ArrayBuffer
   | ArrayBufferView
   | LuaInput[]
-  | { [key: string]: LuaInput };
+  | { [key: string]: LuaInput }
+  // An object of a class or an interface of yours, which has no index signature:
+  // it is converted by a {@link LuaContext.register_type_converter}, or field by
+  // field, or is userdata this context knows.
+  | object;
 
 /**
  * Represents a Lua table with string keys
@@ -188,7 +207,9 @@ export interface LuaCoroutine extends Iterable<LuaValue>, AsyncIterable<LuaValue
  * On success, `value` holds the function's return value (an array when the Lua
  * function returned multiple values). On failure, `error` holds the caught
  * error — the original JS Error when the failure came from a JS callback,
- * otherwise an Error carrying the Lua message and stack traceback.
+ * otherwise an Error carrying the Lua message and stack traceback. The message of
+ * an error that is a table is what its `__tostring` returns, or else its own
+ * `message` field if that is a string.
  */
 export type PcallResult =
   | { ok: true; value: LuaValue | LuaValue[] }
@@ -213,17 +234,30 @@ export interface CoroutineResult {
 
 /**
  * Callback function that can be passed to the Lua context.
- * Receives Lua values as arguments and should return a Lua-compatible value.
+ * Receives Lua values as arguments and should return a Lua-compatible value, or a
+ * Promise of one where the script is run by {@link LuaContext.execute_async},
+ * {@link LuaContext.call_async} or {@link LuaContext.resume_async}.
+ *
+ * The parameters are `any` so that a function can say what it expects,
+ * `(a: number, b: number) => a + b`. **That is a claim and not a check**: a script
+ * calls with whatever it likes, and what arrives is some {@link LuaValue}.
  */
 export interface LuaCallback {
-  (...args: LuaValue[]): LuaValue | void;
+  (...args: any[]): unknown;
 }
+
+/**
+ * What the host can give Lua to keep: a function, or a value to convert. A Lua
+ * function that came back to JavaScript is one of the functions; it is left out of
+ * the second half only so that `(a, b) => …` has a single signature to go by.
+ */
+export type LuaHostValue = LuaCallback | Exclude<LuaInput, LuaFunction>;
 
 /**
  * Object containing callbacks and values that will be available in the Lua environment
  */
 export interface LuaCallbacks {
-  [key: string]: LuaCallback | LuaInput;
+  [key: string]: LuaHostValue;
 }
 
 /**
@@ -241,7 +275,7 @@ export interface MetatableDefinition {
    * Lua and when installed from here. `__close` is called out because it is
    * easy to assume Lua 5.4+ scoping features stop at the binding; it does not.
    */
-  [key: string]: LuaCallback | LuaInput;
+  [key: string]: LuaHostValue;
 }
 
 /**
@@ -327,7 +361,7 @@ export interface CompileOptions extends ChunkNameOptions {
  * Remaining arguments come from the Lua call.
  */
 export interface UserdataMethod {
-  (self: any, ...args: LuaInput[]): LuaValue | LuaValue[] | void;
+  (self: any, ...args: any[]): unknown;
 }
 
 /**
@@ -338,7 +372,8 @@ export interface UserdataOptions {
   readable?: boolean;
   /**
    * Allow Lua to write properties via __newindex. A write the object refuses
-   * (it is frozen, or the property is read-only) raises an error in the script.
+   * (it is frozen, or the property is read-only) raises an error in the script,
+   * and so does one under a key that is not a string or a number.
    */
   writable?: boolean;
   /**
@@ -358,6 +393,8 @@ export interface UserdataOptions {
    *   }
    * });
    * // Lua: player:move(10, 20)
+   *
+   * A handle here (a table handle, a coroutine, a Lua userdata) is a `TypeError`.
    */
   methods?: Record<string, UserdataMethod>;
 }
@@ -366,14 +403,20 @@ export interface UserdataOptions {
  * Defines a JavaScript class/usertype registered with `register_class()`.
  * Lua can construct instances via `ClassName.new(...)`, call methods with
  * `instance:method()`, access properties, and use overloaded operators.
+ *
+ * `methods`, `metamethods`, `properties` and `statics` are JavaScript objects. A
+ * handle in place of one (a table handle, a coroutine, a Lua userdata) is a
+ * `TypeError`: its own properties are its methods and not what its table holds.
  */
 export interface ClassDefinition {
   /**
    * Constructor invoked when Lua calls `ClassName.new(...)`. Receives the Lua
    * call arguments and must return the instance object. Lua holds the returned
-   * object by reference (as userdata), not a copy.
+   * object by reference (as userdata), not a copy. One that is an instance of the
+   * class already, from a pool say, is that same instance. Returning a Promise is
+   * an error: nothing here can wait for one.
    */
-  construct: (...args: LuaValue[]) => object;
+  construct: (...args: any[]) => object;
 
   /**
    * Name of a class registered earlier on this context to inherit from.
@@ -432,6 +475,10 @@ export interface ClassDefinition {
    * class with `readable: false` and one accessor exposes exactly that one
    * property. A method of the same name still shadows the accessor.
    *
+   * An accessor that throws raises the error in the script, as text; the caller
+   * gets the very `Error` that was thrown if the script lets it through. One that
+   * returns a Promise is an error: nothing here can wait for one.
+   *
    * **Accessors are inherited** along the `extends` chain, unlike
    * `readable`/`writable` and unlike {@link ClassDefinition.statics}. The rule
    * is the one `extends` already states: it governs how Lua resolves names *on
@@ -452,8 +499,8 @@ export interface ClassDefinition {
    * //      p.name = "x"    -> error: property 'name' of class 'Player' is read-only
    */
   properties?: Record<string, {
-    get?: (self: any) => LuaValue | LuaValue[] | void;
-    set?: (self: any, value: LuaValue) => void;
+    get?: (self: any) => unknown;
+    set?: (self: any, value: any) => void;
   }>;
 
   /**
@@ -478,7 +525,7 @@ export interface ClassDefinition {
    * });
    * // Lua: Player.count()   Player.VERSION
    */
-  statics?: Record<string, LuaCallback | LuaInput>;
+  statics?: Record<string, LuaHostValue>;
 
   /**
    * Allow Lua to read instance properties via `instance.prop` (default: false).
@@ -493,6 +540,12 @@ export interface ClassDefinition {
    */
   writable?: boolean;
 }
+
+/**
+ * A key of a Lua table, as {@link LuaTableHandle} takes one. A `bigint` stands for
+ * an integer (of at most 64 bits), and binary data for a string of those bytes.
+ */
+export type LuaTableKey = string | number | boolean | bigint | ArrayBufferView | ArrayBuffer;
 
 /**
  * A handle to a Lua table stored in the Lua registry.
@@ -518,8 +571,12 @@ export interface LuaTableHandle {
    * {@link pairs} emits and every accessor here accepts; a table, function or
    * userdata key can be neither passed nor read back, and {@link pairs} skips
    * those rather than emitting an entry nothing could address.
+   *
+   * What {@link pairs} and {@link keys} emit for the other two kinds goes back in
+   * as well: a `bigint` for an integer key past 2^53, and the bytes of a string
+   * key under {@link LuaContextOptions.binaryStrings}.
    */
-  get(key: string | number | boolean): LuaValue;
+  get(key: LuaTableKey): LuaValue;
 
   /**
    * Get a nested table field as a live handle rather than a copy.
@@ -549,13 +606,13 @@ export interface LuaTableHandle {
    * lua.set_metatable(db, { __index: () => null });
    * db.release();
    */
-  get_ref(key: string | number | boolean): LuaTableHandle;
+  get_ref(key: LuaTableKey): LuaTableHandle;
 
   /** Set a field by key. Triggers __newindex if the table has a metatable. See {@link get} for how the key's JS type maps to the Lua key type. */
-  set(key: string | number | boolean, value: LuaInput): void;
+  set(key: LuaTableKey, value: LuaInput): void;
 
   /** Check if a key exists in the table. See {@link get} for how the key's JS type maps to the Lua key type. */
-  has(key: string | number | boolean): boolean;
+  has(key: LuaTableKey): boolean;
 
   /** Get the table length (# operator). Triggers __len metamethod. */
   length(): number;
@@ -857,8 +914,8 @@ export interface LuaContext {
    *
    * 3. **A string key and a number key with the same text collide.**
    *    `{["1"] = "strkey", [1] = "intkey"}` is two distinct entries in Lua and
-   *    arrives as a single JavaScript property `"1"`; one value is lost, and
-   *    which one depends on table order. JavaScript object keys are strings.
+   *    arrives as a single JavaScript property `"1"` with the number key's
+   *    value; the string key's is lost. JavaScript object keys are strings.
    *
    * None of this applies to values kept on the Lua side: a `LuaTableHandle`
    * from {@link get_global_ref} reads the real table in place, so binary
@@ -930,7 +987,7 @@ export interface LuaContext {
    * @param name The name of the global variable, or a dotted path to a nested field
    * @param value The value to set (function, number, boolean, string, or object)
    */
-  set_global(name: string, value: LuaInput | LuaCallback): void;
+  set_global(name: string, value: LuaHostValue): void;
 
   /**
    * Gets a global variable from the Lua environment.
@@ -976,7 +1033,12 @@ export interface LuaContext {
    * Sets a JavaScript object as userdata in the Lua environment.
    * The object is passed by reference - Lua holds a handle to the original object,
    * not a copy. When the userdata flows back to JS (via callbacks or return values),
-   * the original object is returned.
+   * the original object is returned, and passed into this context again it is the
+   * same userdata: `u == same(u)` in Lua, where `same` is `(v) => v`.
+   *
+   * With `readable`, a script sees the object's own properties and the ones it
+   * inherits, except for an inherited `constructor` or `__proto__`, which read as
+   * `nil`: they lead to `Function`, and so to running any JavaScript.
    *
    * @param name The global variable name in Lua
    * @param value The JavaScript object to store as userdata
@@ -1008,7 +1070,10 @@ export interface LuaContext {
    *
    * @param target The name of an existing global table, or a table reference
    * @param metatable An object whose keys are metamethod names (e.g. __add, __tostring)
-   *   and values are either callback functions or static Lua values
+   *   and values are either callback functions or static Lua values; or a table
+   *   reference, for a metatable that is that very table, which several tables can
+   *   share and where later changes show
+   * @throws TypeError If `metatable` is a Lua userdata, such as a file object
    * @example
    * lua.execute_script('vec = {x = 1, y = 2}');
    * lua.set_metatable('vec', {
@@ -1020,10 +1085,15 @@ export interface LuaContext {
    * const defaults = lua.create_table();
    * lua.set_metatable(defaults, { __index: (t, k) => `<${k}>` });
    * defaults.get('missing');  // '<missing>'
+   *
+   * // One metatable for two tables:
+   * const shared = lua.create_table({ __index: (t, k) => `<${k}>` });
+   * lua.set_metatable('vec', shared);
+   * lua.set_metatable(defaults, shared);
    */
   set_metatable(
     target: string | LuaTableHandle | LuaTableRef,
-    metatable: MetatableDefinition
+    metatable: MetatableDefinition | LuaTableHandle | LuaTableRef
   ): void;
 
   /**
@@ -1046,7 +1116,10 @@ export interface LuaContext {
    * Requires the `package` library to be loaded.
    *
    * @param name The module name used in `require(name)`
-   * @param module An object whose properties become the module's fields
+   * @param module An object whose properties become the module's fields, or a
+   *   table reference, for a module that is that very table: `require` returns
+   *   it, its metatable included, and later changes to it show
+   * @throws TypeError If `module` is a Lua userdata, such as a file object
    * @example
    * lua.register_module('utils', {
    *   clamp: (x, min, max) => Math.min(Math.max(x, min), max),
@@ -1054,7 +1127,7 @@ export interface LuaContext {
    * });
    * // Lua: local utils = require('utils'); utils.clamp(5, 0, 10)
    */
-  register_module(name: string, module: LuaTable | LuaCallbacks): void;
+  register_module(name: string, module: LuaTable | LuaCallbacks | LuaTableHandle | LuaTableRef): void;
 
   /**
    * Creates a coroutine from a Lua script that returns a function, or from a
@@ -1464,9 +1537,12 @@ export interface LuaContext {
    *
    * @param initial Optional initial values — a JS object for string keys, an
    *   array or a `Set` for 1-indexed integer keys, or a `Map`, whose keys cross
-   *   as they do anywhere else (see {@link LuaContextOptions.tableAs})
+   *   as they do anywhere else (see {@link LuaContextOptions.tableAs}). A table
+   *   reference gives a shallow copy of its table: every key and value as it is,
+   *   nested tables shared, without the metatable
    * @throws TypeError If `initial` is none of these: a function, a `Date`, a
-   *   `RegExp`, binary data or a Promise has no contents to fill a table with
+   *   `RegExp`, binary data, a Promise or a Lua userdata has no contents to fill a
+   *   table with
    * @returns A live table handle
    * @example
    * const t = lua.create_table({ x: 1, y: 2 });
@@ -1475,7 +1551,13 @@ export interface LuaContext {
    * t.release();
    */
   create_table(
-    initial?: { [key: string]: LuaInput } | LuaInput[] | Map<unknown, LuaInput> | Set<LuaInput>
+    initial?:
+      | { [key: string]: LuaInput }
+      | LuaInput[]
+      | Map<unknown, LuaInput>
+      | Set<LuaInput>
+      | LuaTableHandle
+      | LuaTableRef
   ): LuaTableHandle;
 
   /**
@@ -1589,8 +1671,8 @@ export interface LuaContext {
    * lua.execute_script('return price.dollars'); // 12.99
    */
   register_type_converter(
-    match: (value: unknown) => boolean,
-    convert: (value: any) => LuaValue
+    match: (value: any) => unknown,
+    convert: (value: any) => LuaInput
   ): void;
 
   /**
@@ -1636,7 +1718,7 @@ export interface LuaContext {
    * lua.execute_script(`return { __type = 'Money', cents = 1299 }`);  // Money(1299)
    */
   register_from_lua_converter(
-    match: (value: unknown) => boolean,
+    match: (value: any) => unknown,
     convert: (value: any) => unknown
   ): void;
 
@@ -1649,7 +1731,8 @@ export interface LuaContext {
    * per-class metatable — so methods, property access, and overloaded operators
    * all dispatch back to JavaScript. Instances are garbage-collected by Lua.
    *
-   * @param name The global class name in Lua (also the constructor table name)
+   * @param name The global class name in Lua (also the constructor table name).
+   *   It cannot be empty.
    * @param definition Constructor, methods, metamethods, and property access flags
    * @example
    * class Vec {
@@ -1693,7 +1776,7 @@ export interface LuaContext {
    * const a = lua.pcall(fn, 5);   // { ok: true, value: 5 }
    * const b = lua.pcall(fn, -1);  // { ok: false, error: Error("...neg...") }
    */
-  pcall(fn: LuaFunction | ((...args: LuaInput[]) => unknown), ...args: LuaInput[]): PcallResult;
+  pcall(fn: LuaFunction | LuaCallback, ...args: LuaInput[]): PcallResult;
 
   /**
    * Redirects Lua `print()` and `io.write()` output to a JavaScript handler.
@@ -1701,6 +1784,11 @@ export interface LuaContext {
    * have been written to stdout (`print` joins its arguments with tabs, applies
    * `__tostring`, and appends a newline; `io.write` writes its arguments
    * verbatim). Pass `null` to restore output to stdout.
+   *
+   * Only what is on its way to the process's stdout is redirected, whichever way
+   * it is written: `print`, `io.write`, `io.stdout:write`. After
+   * `io.output(file)`, `io.write` writes to that file, as in plain Lua, and
+   * `file:write` always does.
    *
    * @param handler Called with each chunk of output text, or `null` to clear
    * @example
@@ -1778,7 +1866,8 @@ export interface LuaContext {
    * Unlike the print handler, **a throwing read handler is not swallowed** — it
    * surfaces as a Lua error (`io.read handler failed: …`), because a read that
    * failed has no sensible value to continue with, whereas a print that failed
-   * does. So does a handler that returns a Promise: `io.read` cannot wait for one.
+   * does. If the script does not catch it, the caller gets the very `Error` the
+   * handler threw. So does a handler that returns a Promise: `io.read` cannot wait for one.
    *
    * **The `format` argument is always a `string` or a `number`, in every mode.**
    * It is protocol metadata the binding mints (`'l'`, `'n'`, `'a'`, or a byte
@@ -1881,7 +1970,9 @@ export interface LuaContext {
    * `maxInstructions` and `timeout` bound it from outside.
    *
    * Coexists with `maxInstructions` and `cancel()`: they share one underlying
-   * hook, so setting or removing a debug hook never disturbs them.
+   * hook, so setting or removing a debug hook never disturbs them. Lua has one
+   * hook per thread, so a script cannot have it as well: while the host uses it,
+   * for this or for a limit, `debug.sethook` raises an error in Lua.
    *
    * @param callback Receives `(event, line, name)` for each event
    * @param options Which events to fire on — at least one is required
@@ -2032,13 +2123,18 @@ export interface LuaContext {
    *
    * Only named locals can be written. Lua's compiler temporaries and a C
    * function's stack slots are refused: they hold the VM's loop bookkeeping
-   * and C code's own arguments.
+   * and C code's own arguments. The VM also relies on two named ones. The
+   * variable of a numeric `for` can only be set to another number of the kind it
+   * holds, an integer or a float, and the loop goes on counting from there; and a
+   * vararg parameter (`function f(...args)`) cannot be set at all.
    *
    * @param level Stack level, 0 = innermost, as {@link get_stack} reports it
    * @param index The local's `index` from {@link get_locals}
    * @param value The new value
    * @throws RangeError if there is no frame at `level`, no local at `index`,
-   *   or that slot is a temporary or belongs to a C function
+   *   or that slot is a temporary, a vararg parameter or a C function's
+   * @throws TypeError if the slot is the variable of a numeric `for` and `value`
+   *   is not a number of its kind
    * @throws If converting `value` fails, or while a worker-thread run is in
    *   flight
    * @example
@@ -2049,7 +2145,7 @@ export interface LuaContext {
    *   }
    * }, { line: true });
    */
-  set_local(level: number, index: number, value: LuaInput | LuaCallback): void;
+  set_local(level: number, index: number, value: LuaHostValue): void;
 
   /**
    * Assigns a new value to an upvalue of the function running at a stack level
@@ -2060,17 +2156,19 @@ export interface LuaContext {
    * thread and conversion rules as {@link set_local}. `_ENV` is writable even
    * though {@link get_upvalues} does not list it; its index is the gap in that
    * list's numbering. A C function's upvalues are refused: a host function
-   * keeps the name it dispatches by in one.
+   * keeps the name it dispatches by in one. A variable that {@link set_local}
+   * restricts is restricted here too, for as long as its frame is running.
    *
    * @param level Stack level, 0 = innermost
    * @param index The upvalue's `index` from {@link get_upvalues}
    * @param value The new value
    * @throws RangeError if there is no frame at `level`, no upvalue at
-   *   `index`, or it belongs to a C function
+   *   `index`, or it belongs to a C function or is a vararg parameter
+   * @throws TypeError as {@link set_local} does
    * @throws If converting `value` fails, or while a worker-thread run is in
    *   flight
    */
-  set_upvalue(level: number, index: number, value: LuaInput | LuaCallback): void;
+  set_upvalue(level: number, index: number, value: LuaHostValue): void;
 
   /**
    * Adds a module searcher backed by JavaScript, enabling dynamic/virtual
@@ -2427,14 +2525,17 @@ export interface LuaInitOptions {
    * is still running ~1000 instructions later the run is stopped for good, the
    * way {@link LuaContext.abort} stops one, and no `pcall` helps. The one thing
    * no limit can stop is a `__gc` finalizer that never returns: Lua runs
-   * finalizers with hooks switched off.
+   * finalizers with hooks switched off. `debug.sethook` would switch the limit
+   * off as well, so it raises an error in Lua while a limit is set.
    *
    * The limit applies **per execution call**: each `execute_script`,
    * `execute_file`, `load_bytecode`, Lua-function call from JS, and each
    * coroutine `resume` gets a fresh budget — as does any other operation that
    * runs Lua, including a metamethod fired by a table handle, a Proxy read, or
-   * access to a metatabled `_G`. Enforcement is approximate to within ~1000
-   * instructions (the hook's sampling granularity).
+   * access to a metatabled `_G`. Enforcement is approximate: a run can go ~1000
+   * instructions past the limit (the hook's sampling granularity), and one that
+   * uses coroutines a few thousand. It is not stopped before the limit, unless it
+   * uses more than eight threads.
    *
    * **Nested entries share the enclosing budget.** A Lua loop whose body calls
    * a JS callback that re-enters Lua does not restart the counter, so the limit
@@ -2558,10 +2659,14 @@ export interface LuaInitOptions {
    * |---|---|
    * | JS → Lua | `null`/`undefined` inside an **array** (it becomes a Lua nil, which ends the sequence there) |
    * | JS → Lua | `null`/`undefined` as an **object value**, or as the value of a `Map` entry (a nil removes the key rather than storing one) |
+   * | JS → Lua | two property names of an object that differ only in an unpaired surrogate (each becomes U+FFFD, so they become one key) |
    * | JS → Lua | two `Map` keys with the same text (`1` and `"1"` become one string key; not under `tableAs: 'map'`, which keeps both) |
-   * | Lua → JS | a table key that is neither string nor number (dropped — JS cannot key an object by boolean, table or function) |
-   * | Lua → JS | a string key and a number key with the same text (`"1"` and `1` collapse to one property, and *which* value survives depends on table order) |
-   * | Lua → JS | a table key whose **bytes** are not valid UTF-8 — each bad byte becomes U+FFFD, so two distinct Lua keys can collapse into one JS property |
+   * | Lua → JS | a table key that is neither string nor number (dropped — JS cannot key an object by boolean, table or function; under `tableAs: 'map'` a boolean is kept, and the others are dropped there too) |
+   * | Lua → JS | a string key and a number key with the same text (`"1"` and `1` collapse to one property, which has the number key's value; not under `tableAs: 'map'`, which keeps both) |
+   * | Lua → JS | a table key whose **bytes** are not valid UTF-8 — each bad byte becomes U+FFFD, so two distinct Lua keys can collapse into one JS property (not under `tableAs: 'map'` with `binaryStrings`, which keeps the bytes) |
+   *
+   * The first two hold wherever a value goes in: `set_global`, `create_table`,
+   * `register_module`, `set_metatable`, class statics, arguments and results.
    *
    * Everything else is untouched. The two §5 entries that were already loud — a
    * circular reference and nesting past 100 levels — still throw their own
@@ -2572,11 +2677,10 @@ export interface LuaInitOptions {
    * **The byte-key row is about keys only, and deliberately.** A lossy string
    * *value* is the separate question {@link binaryStrings} answers, and it
    * answers it by carrying the bytes rather than by refusing — a remedy is
-   * better than an error whenever one exists. A key has no such switch, because
-   * a JS property name is a string in every mode, so a refusal is the only
-   * honest answer available. With both options on there is **no silent loss
-   * left in either direction**, which is the strongest statement this API can
-   * make about conversion.
+   * better than an error whenever one exists. A key of a plain object has no such
+   * switch, because a JS property name is a string in every mode, so a refusal is
+   * the only honest answer available. With both options on there is **one silent loss
+   * left**: an unpaired surrogate in a string that goes into Lua becomes U+FFFD.
    *
    * **All-or-nothing per context, deliberately** — the same rule
    * {@link binaryStrings} states, for the same reason. A mode that refused only
@@ -2623,10 +2727,11 @@ export interface LuaInitOptions {
    * boolean is refused rather than stringified, the same rule
    * {@link LuaTableHandle.pairs} applies on the way out.
    *
-   * **Composes with {@link strictConversion}**: there is nothing left for strict
-   * mode to refuse on those three rows, so it refuses nothing — the pair is the
-   * first configuration with **no silent loss and no refusal** in either
-   * direction.
+   * **Composes with {@link strictConversion}**, which still refuses what a `Map`
+   * loses too: a key that is a table, a function or userdata, which is otherwise
+   * left out, and, without {@link binaryStrings}, a string key that is not valid
+   * UTF-8, whose bytes would become U+FFFD. With all three options on, nothing is
+   * lost silently and only the first of those is refused.
    *
    * A **metatabled** table is unaffected: it is still returned as a live Proxy
    * that preserves metamethods, in both modes. This option governs how a table

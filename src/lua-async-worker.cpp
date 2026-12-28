@@ -163,7 +163,7 @@ bool LuaAsyncWorker::Run() {
   try {
     Execute();
   } catch (const std::exception& e) {
-    error_ = lua_core::FailureText(e);
+    error_ = lua_core::FailureMessage(e);
   } catch (...) {
     error_ = "the script failed with an unknown exception";
   }

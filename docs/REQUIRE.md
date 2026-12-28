@@ -116,7 +116,7 @@ Multiple calls append to the existing `package.path` with `;` separators. Lua's 
 - Throws `Error` if the `package` library is not loaded.
 - Throws `Error` if the path does not contain a `?` placeholder.
 
-### `register_module(name: string, module: LuaTable | LuaCallbacks): void`
+### `register_module(name: string, module: LuaTable | LuaCallbacks | LuaTableHandle | LuaTableRef): void`
 
 Pre-loads a module into Lua's `package.loaded` table so that `require(name)` returns it immediately without any filesystem search.
 
@@ -136,9 +136,10 @@ The module value can be:
 - A plain object with string keys (becomes a Lua table with string keys)
 - An object with function values (each function is registered as a host function callable from Lua)
 - A mix of both
+- A table reference (a handle, or the Proxy of a metatabled table), for a module that is that very table
 
 **Validation:**
-- Throws `TypeError` if `name` is not a string or `module` is not an object.
+- Throws `TypeError` if `name` is not a string or `module` is not an object, or is a Lua userdata.
 - Throws `Error` if the `package` library is not loaded.
 
 **Behavior:**

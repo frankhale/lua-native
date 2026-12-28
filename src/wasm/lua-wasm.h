@@ -157,6 +157,9 @@ struct LuaTableRefData {
   lua_core::LuaTableRef table_ref;
   LuaContext* context;
   ContextLiveness liveness;
+  // For the Proxy of a metatabled table, whose properties are the table's. A
+  // handle's are its methods.
+  bool is_proxy = false;
 
   LuaTableRefData(std::shared_ptr<lua_core::LuaRuntime> rt, lua_core::LuaTableRef ref,
                   LuaContext* ctx, ContextLiveness live)
@@ -294,9 +297,6 @@ struct UserdataEntry {
   bool writable = false;
   // Empty for set_userdata instances; the class name for register_class ones.
   std::string class_name;
-  // Converted values that stand for this one and have not reached Lua yet; see
-  // HoldInstance.
-  int holds = 0;
 };
 
 // Native: ClassAccessor. One named property accessor from `register_class`;
@@ -309,7 +309,7 @@ struct ClassAccessor {
 // Native: ClassAccessorTable. One class's accessors plus its base-class link.
 struct ClassAccessorTable {
   std::string parent;  // empty when the class has no base
-  bool readable = false;  // what the definition said, for ReadmitInstance
+  bool readable = false;  // what the definition said, for ReadmitObject
   bool writable = false;
   std::unordered_map<std::string, ClassAccessor> props;
 };
@@ -479,7 +479,7 @@ class LuaContext final {
       try {
         lua_core::detail::RequireStackHeadroom(depth);
       } catch (const std::exception& e) {
-        throw js::MakeError(e.what());
+        throw js::MakeError(lua_core::FailureMessage(e));
       }
       ++depth;
     }
@@ -522,8 +522,11 @@ class LuaContext final {
   // Native: LuaContext::CreateTableHandle. Takes ownership of `registry_ref`.
   val CreateTableHandle(int registry_ref);
   val CreateTableHandle(lua_core::LuaTableRef table_ref);
-  // For a catch block: raises the exception being handled in JavaScript.
+  // For a catch block, the exception being handled: as a JavaScript value, raised,
+  // or as a rejected promise.
+  val CaughtValue(const std::string& context = {});
   void ThrowCaught();
+  val RejectCaught();
   // The shell's record for this context; see shell_state_.
   [[nodiscard]] const val& ShellState() const { return shell_state_; }
   // This context's own JS object. Native: `ObjectWrap::Value()`.
@@ -531,9 +534,10 @@ class LuaContext final {
 
   // What the coroutine cursors, the await continuations and a deferred run
   // call through; public for the reason the members above are.
-  val ResumeCoroutineObject(const val& coro_obj, const std::vector<val>& args_js);
+  val ResumeCoroutineObject(const val& coro_obj, const std::vector<val>& args_js,
+                            bool raise_error = false);
   val ResumeCoroutineObjectAsync(const val& coro_obj, const std::vector<val>& args_js,
-                                 const val& self);
+                                 const val& self, bool iterating = false);
   val OnAwaitSettled(const val& value, bool is_error, uint64_t gen);
   void ClearBusy();
 
@@ -592,7 +596,10 @@ class LuaContext final {
                            const lua_core::LuaRuntime* owner);
   val LuaErrorToJsValue(const std::string& fallback);
   val TakeJsError(int64_t id, const std::string& fallback);
+  [[noreturn]] void RaiseInLua(const js::JsError& e, const lua_core::LuaRuntime* owner = nullptr);
+  [[noreturn]] void RefusePromise(const val& promise, const std::string& source) const;
   lua_core::LuaRuntime::Function CreateJsCallbackWrapper(const std::string& name);
+  std::vector<val> CallbackArgs(const std::vector<lua_core::LuaPtr>& args);
   lua_core::LuaRuntime::Function CreateConstructorWrapper(
       const std::string& name, const std::string& class_name, bool readable, bool writable);
 
@@ -629,6 +636,9 @@ class LuaContext final {
   void SettlePlainYield(const lua_core::AsyncStepResult& step);
   void AttachToAwaitedPromise();
   void SettleFinishedRun(const lua_core::AsyncStepResult& step);
+  static void RecordCoroutineStatus(const val& coro, lua_core::CoroutineStatus status);
+  void DropPendingPromise();
+  void CloseAbandonedThread();
   void FinishAsync();
   void ScheduleWorkerRun(bool is_file, std::string source, std::string chunk_name,
                          const Deferred& deferred);
@@ -645,9 +655,20 @@ class LuaContext final {
   lua_core::LuaValue NapiToCoreImpl(const val& value, int depth);
   lua_core::LuaValue ObjectToCore(const val& value, int depth);
   std::optional<lua_core::LuaValue> RoundTripMarkerToCore(const val& obj);
-  std::optional<lua_core::LuaValue> ClassInstanceMarkerToCore(const val& obj);
-  bool ReadmitInstance(const val& obj, int ref_id, const std::string& class_name);
-  std::shared_ptr<void> HoldInstance(int ref_id);
+  std::optional<lua_core::LuaValue> HandleToCore(const val& obj) const;
+  bool SetMetatableFromHandle(const val& mt, const LuaTableRefData* target,
+                              const std::string& name);
+  std::optional<lua_core::LuaTableRef> TableHandleToCore(const val& obj, const char* door) const;
+  std::optional<lua_core::LuaValue> KnownObjectToCore(const val& object,
+                                                      const std::string* only_class = nullptr);
+  void EnterRecord(const val& object, int ref_id, const val& record);
+  void RememberInstance(const val& object, int ref_id, const std::string& class_name);
+  void RememberObject(const val& object, int ref_id, bool readable, bool writable,
+                      const FunctionList& methods);
+  void ReadmitObject(const val& object, int ref_id, const val& record,
+                     const std::string& class_name);
+  std::shared_ptr<void> HoldUserdata(int ref_id);
+  lua_core::LuaUserdataRef UserdataValue(int ref_id, bool proxy, const std::string& class_name);
   lua_core::LuaValue ConvertNamingThrow(const val& value);
   std::optional<lua_core::LuaValue> ApplyTypeConverters(const val& value, int depth);
   lua_core::LuaValue MapToTableRef(const val& map, int depth);
@@ -656,6 +677,7 @@ class LuaContext final {
 
   // --- Lua -> JS ------------------------------------------------------------
   val CoreToNapiBuiltin(const lua_core::LuaValue& value);
+  val ApplyFromLuaConverters(const val& result);
   static val IntegerToNapi(int64_t v);
   [[nodiscard]] val StringToNapi(const std::string& v) const;
   val ArrayToNapi(const lua_core::LuaArray& v);
@@ -705,6 +727,7 @@ class LuaContext final {
   // written down — the userdata id is an `int` because the core's API is, and
   // reset() deliberately does not rewind it.
   std::unordered_map<int, UserdataEntry> js_userdata_;
+  std::optional<val> known_objects_;  // see KnownObjectToCore
   std::unordered_map<int, std::vector<std::string>> ud_method_fns_;
   int next_userdata_id_ = 1;
   uint64_t next_metatable_id_ = 1;
@@ -719,6 +742,7 @@ class LuaContext final {
   std::optional<lua_core::LuaThreadRef> async_borrowed_;
   std::optional<val> async_coro_obj_;
   bool async_coroutine_mode_ = false;
+  bool async_iterating_ = false;
   std::optional<Deferred> async_deferred_;
   std::optional<val> async_pending_promise_;
   std::optional<val> async_self_ref_;

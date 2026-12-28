@@ -87,7 +87,8 @@ const SPLIT_HELPERS = [
   'ReadEnvironmentOptions', 'ResolveAsyncCallTarget', 'AttachToAwaitedPromise',
   'ReleaseObjectHandle', 'ObjectToCore',
   'ArrayToNapi', 'TableToNapi', 'FunctionRefToNapi', 'TableRefToNapi',
-  'ReadTableSource', 'BuiltinKindOf', 'ResultsToPromiseValue',
+  'ReadTableSource', 'HandleToCore', 'TableHandleToCore', 'SetMetatableFromHandle',
+  'ReadHandleKey', 'BuiltinKindOf', 'ResultsToPromiseValue',
 ];
 const USER_JS = new RegExp(
   'js::Get\\(|js::GetIndex\\(|js::Call\\(|js::CallWithThis\\(|js::Has\\(|js::Keys\\(|'
@@ -170,7 +171,6 @@ const WASM_REENTRY_RULINGS = {
   'CoroAsyncIteratorNext -> js::CallWithThis': native('CoroAsyncIteratorNext -> Call'),
   'CoroStepToIterResult -> js::Get': native('CoroAsyncNextMap -> Get'),
   'CoroStepToIterResult -> js::GetIndex': native('CoroAsyncNextMap -> Get'),
-  'CoroStepToIterResult -> js::Has': native('CoroAsyncNextMap -> Get'),
   'CoroStepToIterResult -> js::Length': native('CoroAsyncNextMap -> Get'),
   'CoroStepToIterResult -> js::ToString': native('CoroAsyncNextMap -> Get'),
   'LuaContext::Pcall -> js::Call': native('LuaContext::Pcall -> Call'),
@@ -344,10 +344,13 @@ export const SURFACE_LEDGER = {
 export const KEY_LEDGER = {
   native: {
     Array: 'a global, for `Array.from`', Map: 'a global, for `tableAs: "map"`',
-    Object: 'a global, for `Object.defineProperty`', Proxy: 'a global', Symbol: 'a global',
+    Object: 'a global, for `Object.create`', Proxy: 'a global', Symbol: 'a global',
     Reflect: 'a global, for `Reflect.set`; the shell has its own',
+    WeakMap: 'a global, for the record of known objects; the shell has its own',
     asyncIterator: '`Symbol.asyncIterator`', iterator: '`Symbol.iterator`',
-    defineProperty: '`Object.defineProperty`', from: '`Array.from`',
+    create: '`Object.create`, for an object with no prototype, which the shell writes as a literal',
+    isArray: '`Array.isArray`, taken at load; the shell has its own',
+    from: '`Array.from`',
     prototype: '`Object.prototype` and three others, taken at load; the shell has its own',
     getOwnPropertyDescriptor: 'as `prototype`: how a getter is taken off one',
     toString: '`Object.prototype.toString`, likewise',

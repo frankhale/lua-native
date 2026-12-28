@@ -80,8 +80,8 @@ node tools/crossing-cost/run.mjs --control            # just the controls
 node tools/crossing-cost/run.mjs --claims             # just the documented claims
 
 # The three root causes of the December 2026 audit (docs/CORRECTNESS.md §15.11)
-npm run reentry-matrix      # host JS that retires the state in the middle of an operation (83 doors x 11 actions)
-npm run oom-sweep           # every door with no memory left, or more values than Lua's stack holds (272 doors)
+npm run reentry-matrix      # host JS that retires the state in the middle of an operation (86 doors x 11 actions)
+npm run oom-sweep           # every door with no memory left, or more values than Lua's stack holds (276 doors)
 npm run conversion-limits   # do the limits hold while a value is copied out of Lua? (25 doors x 3 limits x 2 modes)
 
 # --- The WASM target (docs/WASM.md) ---

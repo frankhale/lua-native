@@ -132,7 +132,9 @@ export function methodSignatures(body) {
 // and `CompileOptions` does not, and deciding that by hand is how the
 // enumeration goes one member short.
 export function valueBearingTypes(src) {
-  const seed = ['LuaInput', 'LuaValue', 'LuaCallback', 'LuaCallbacks'];
+  // `UserdataMethod` takes and returns `any`, as LuaCallback does, so nothing in
+  // its text says that values cross there.
+  const seed = ['LuaInput', 'LuaValue', 'LuaCallback', 'LuaCallbacks', 'UserdataMethod'];
   const set = new Set(seed);
   const decls = new Map();
   for (const m of src.matchAll(/export (?:interface|type) (\w+)/g)) {
@@ -358,7 +360,8 @@ export function inboundMarkers(binding) {
 // refused by B"; `NOT_HANDLE_CASES` asks "does this cross freely and arrive
 // intact". For a marker, *either* is a ruling — and CR-22 F1 established that
 // the second is the correct ruling for three of them. Scoring only the refusal
-// array reported `__luaClassRef`, `__luaFnOwner` and the class companions as
+// array reported `__luaClassRef`, `__luaFnOwner` and the class companions
+// (which instances carried until December 2026) as
 // unsearched, when in fact the instrument searches them deliberately, on the
 // other side, with the answer the ledger's M6 entry pins. Reporting those as
 // gaps would have argued for reversing M6 — which is precisely the mistake
@@ -554,6 +557,14 @@ export const FRAME_LEDGER = {
     + 'mask and never calls it. No user JS runs in it: the converters see the '
     + 'value after this frame has returned. The C++ throws that do cross it are '
     + 'the limits\' own, caught in its `try`, and `conversion-limits` drives them.',
+  ProtectedTableICollect:
+    'Reads a sequence for `handle.ipairs()`. Reached as ProtectedConvertRunner is, by '
+    + 'way of the limit it stops at. A host function behind `__index` runs in '
+    + 'LuaCallHostFunction\'s frame, which is covered, and `conversion-limits` drives '
+    + 'the limit.',
+  LuaSetHook:
+    'Stands in for `debug.sethook`. It reads whether `debug_hook_` is set, to refuse a '
+    + 'script the hook the host is using, and never calls it.',
 };
 
 // ---------------------------------------------------------------------------
@@ -594,14 +605,6 @@ export const MARKER_CASES = {
   // Crosses freely and correctly — refusing it would mean refusing every
   // closure over another context (CR-22 F1's correction).
   __luaFnOwner: ['function-bridge'],
-  // The class-instance marker set is read as a unit by the round-trip identity
-  // check (`__luaClassRef` gated on `__luaClassOwner` + `__luaClassOwnerId`,
-  // with `__luaClassName` alongside), so one case rules on all four. The ruling
-  // is deep-copy-with-data-intact, which is ledger entry M6 and is pinned.
-  __luaClassRef: ['class-instance'],
-  __luaClassName: ['class-instance'],
-  __luaClassOwner: ['class-instance'],
-  __luaClassOwnerId: ['class-instance'],
 };
 
 // Lua C frame -> the exception-matrix frames that unwind through it.

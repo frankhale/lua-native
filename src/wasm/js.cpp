@@ -163,6 +163,8 @@ bool HasOwn(const val& object, const char* key) {
   return Guard(Host().call<val>("hasOwn", object, val(key))).as<bool>();
 }
 
+val NewBareObject() { return Host().call<val>("bareObject"); }
+
 void Set(const val& object, const std::string& key, const val& value) {
   Guard(Host().call<val>("set", object, String(PropertyName(key)), value));
 }
@@ -185,10 +187,6 @@ val Call(const val& function, const std::vector<val>& args) {
 
 val CallWithThis(const val& function, const val& receiver, const std::vector<val>& args) {
   return Guard(Host().call<val>("callWith", function, receiver, val::array(args)));
-}
-
-void DefineHidden(const val& object, const char* key, const val& value, const bool writable) {
-  Guard(Host().call<val>("defineHidden", object, val(key), value, writable));
 }
 
 val Construct(const val& constructor, const std::vector<val>& args) {
@@ -238,17 +236,9 @@ val Uint8Array(const std::string& bytes) {
 
 double DateValue(const val& date) { return Host().call<double>("dateValue", date); }
 
-int32_t Int32(const val& number) { return Host().call<int32_t>("int32", number); }
-
 bool BigIntToInt64(const val& bigint, int64_t& out) {
   if (!Host().call<bool>("fitsInt64", bigint)) return false;
   out = bigint.as<int64_t>();
-  return true;
-}
-
-bool BigIntToUint64(const val& bigint, uint64_t& out) {
-  if (!Host().call<bool>("fitsUint64", bigint)) return false;
-  out = bigint.as<uint64_t>();
   return true;
 }
 

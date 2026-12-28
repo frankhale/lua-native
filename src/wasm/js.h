@@ -136,6 +136,8 @@ val GetIndex(const val& object, uint32_t index);
 bool Has(const val& object, const char* key);
 bool HasOwn(const val& object, const char* key);
 void Set(const val& object, const std::string& key, const val& value);
+// Native: NewBareObject. An object that inherits nothing.
+val NewBareObject();
 // Native: GetField and SetField. For a field named by a Lua or JS string: the
 // whole key counts, a NUL included, and storing `__proto__` makes an own
 // property instead of changing the prototype. SetField answers false if the
@@ -149,10 +151,6 @@ val Keys(const val& object);
 val Call(const val& function, const std::vector<val>& args);
 // `Napi::Function::Call(recv, args)`.
 val CallWithThis(const val& function, const val& receiver, const std::vector<val>& args);
-// Native: DefineHiddenProp. A non-enumerable, non-configurable data property.
-// Guarded because the object is the caller's: a frozen one refuses, and a
-// Proxy's `defineProperty` trap is user code.
-void DefineHidden(const val& object, const char* key, const val& value, bool writable = true);
 val Construct(const val& constructor, const std::vector<val>& args);
 // The abstract ToString: throws for a Symbol, runs `toString`/`@@toPrimitive`.
 std::string ToString(const val& value);
@@ -183,11 +181,8 @@ std::string Bytes(const val& binary);
 // A fresh Uint8Array holding a copy of `bytes`.
 val Uint8Array(const std::string& bytes);
 double DateValue(const val& date);
-// `napi_get_value_int32` of a JS number: the low 32 bits, 0 if not finite.
-int32_t Int32(const val& number);
 // False if the BigInt does not fit an int64 exactly.
 bool BigIntToInt64(const val& bigint, int64_t& out);
-bool BigIntToUint64(const val& bigint, uint64_t& out);
 val BigInt(int64_t value);
 bool StrictEquals(const val& a, const val& b);
 

@@ -89,16 +89,17 @@ export const NATIVE_REENTRY_RULINGS = {
   'CoroAsyncIteratorNext -> Call':
     'Calls that `then`, with a mapper that roots the cursor itself, and returns.',
   'CoroAsyncNextMap -> Get': 'Reads the settled result, a JavaScript object. No Lua here at all.',
-  'CoroAsyncNextMap -> Has': 'As its `Get`.',
   'CoroAsyncNextMap -> ToString()': 'As its `Get`.',
   'CreateSharedTable -> New': 'A shared table is a JavaScript object; no context is involved.',
   'InitModule -> Get': 'Module load: there is no context yet.',
   'PrototypeGetter -> Get': 'As `InitModule`, which is its only caller.',
   'PrototypeGetter -> Call': 'As its `Get`.',
+  'PrototypeMethod -> Get': 'As `PrototypeGetter`.',
   'JsThrowMessage -> ToString()':
     'Reached unclaimed from two places. A shared table\'s push, after the subscriber\'s own '
-    + '`set_global` has returned. And `ThrowCaught`, which asks only when what was thrown is not '
-    + 'an object, and the string form of anything else runs no code of the host\'s.',
+    + '`set_global` has returned. And `CaughtValue`, which asks only when what was thrown is not '
+    + 'an object, or is an error of the binding\'s own, and the string form of neither runs any '
+    + 'code of the host\'s.',
   'LuaContext::Pcall -> Call':
     'Calls the function it was given, as the host could have. It has read nothing of Lua\'s '
     + 'before and reads nothing after; a Lua function claims the state in its own trampoline.',
@@ -205,13 +206,7 @@ const isLuaFrame = (f) => /^(?:static\s+)?int\s+[\w:]+\s*\(\s*lua_State\s*\*\s*\
 // a read is harmless where the function has asked what it is reading.
 const typeChecked = (f, m) => /\blua_to(?:l)?string\b/.test(m[0]) && /\bLUA_TSTRING\b/.test(f.body.slice(0, m.index));
 
-const LOADER_MESSAGE = 'Reads the message of a load that failed, and the parser only ever leaves a string.';
 export const RAISING_RULINGS = {
-  'DumpFunction -> lua_tostring': 'Reads the message of a failed dump: Lua\'s own, so a string.',
-  'LuaRuntime::CompileFile -> lua_tostring': LOADER_MESSAGE,
-  'LuaRuntime::CompileScript -> lua_tostring': LOADER_MESSAGE,
-  'LuaRuntime::CreateCoroutineFromScript -> lua_tostring': LOADER_MESSAGE,
-  'LuaRuntime::LoadBytecode -> lua_tostring': LOADER_MESSAGE,
   'LuaRuntime::OpenState -> lua_tostring': 'Reads why the standard libraries could not be opened: Lua\'s own message, so a string.',
 };
 export const RAISING_TRUSTED = {

@@ -153,8 +153,9 @@ Deliberate in the core, and now stated on the API.
 ### O3. A string key and a number key with the same text collide
 
 `{["1"] = "strkey", [1] = "intkey"}` is two distinct entries in Lua and arrives
-as a single JavaScript property; one value is lost, and which one depends on
-table order. JavaScript object keys are strings, so the collision is unavoidable.
+as a single JavaScript property with the number key's value; the string key's is
+lost. JavaScript object keys are strings, so the collision is unavoidable. (Which
+of the two survived used to depend on table order, until December 2026.)
 
 ### The nineteenth row
 

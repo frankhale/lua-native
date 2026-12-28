@@ -1,6 +1,7 @@
 #pragma once
 
 #include <lua.hpp>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -9,7 +10,9 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 #include <map>
@@ -24,6 +27,15 @@ using LuaPtr = std::shared_ptr<LuaValue>;
 // `e.what()` for a message: running out of memory in C++ reads as it does in
 // Lua, and not as the name of a C++ class.
 const char* FailureText(const std::exception& e) noexcept;
+
+// `text` as the message of an exception, for text a script or a caller can put a
+// NUL in. what() is a C string and would end at it, so each is written as the
+// bytes C0 80 on the way, which no valid text contains. RestoreNuls undoes it.
+std::string EncodeNuls(std::string text);
+std::string RestoreNuls(std::string text);
+
+// FailureText with its NULs back, for a caller that keeps the text.
+std::string FailureMessage(const std::exception& e);
 
 using LuaArray = std::vector<LuaPtr>;
 // Ordered, so that a converted table's keys arrive in one order on every target:
@@ -48,6 +60,14 @@ using LuaTable = std::map<std::string, LuaPtr>;
 using TableKey = std::variant<std::string, int64_t, double, bool>;
 
 class LuaRuntime;
+
+// How many elements a conversion makes room for before it has read any. The
+// length of an array is a number, and one of a Proxy any number at all.
+constexpr std::uint32_t kMaxReservedElements = std::uint32_t{1} << 16;
+
+// Throws if an array of `count` elements could not be held however much memory
+// there was. Only a 32-bit target has such arrays.
+void RequireArrayRoom(std::uint32_t count);
 
 namespace detail {
 // Asked every few levels by the conversions that recurse once per level of
@@ -279,6 +299,10 @@ struct RuntimeConfig {
   /// Default false, because turning it on would make previously-working programs
   /// throw. It is an opt-in diagnostic for embedders who would rather find out.
   bool strict_conversion = false;
+
+  /// Whether `os.exit` may end the process. False where there is none to end: it
+  /// raises an ordinary error there.
+  bool process_exit = true;
 };
 
 struct MetatableEntry {
@@ -659,6 +683,11 @@ public:
   // the global variant. Throws if the reference does not name a table.
   void SetTableRefMetatable(int registry_ref, const std::vector<MetatableEntry>& entries) const;
 
+  // The same two, for a metatable that is a table already: that very table is
+  // attached, as setmetatable() would.
+  void SetGlobalMetatableRef(const std::string& name, int metatable_ref) const;
+  void SetTableRefMetatableRef(int registry_ref, int metatable_ref) const;
+
   // Error fidelity: a host wrapper stages a structured error value (a plain
   // Lua table describing the JS error) that LuaCallHostFunction raises instead
   // of a string. The last captured error value is exposed so the binding layer
@@ -675,6 +704,8 @@ public:
   // Module / require support
   void AddSearchPath(const std::string& path) const;
   void RegisterModuleTable(const std::string& name, const std::vector<MetatableEntry>& entries) const;
+  // Same, for a module that is a table already: `require` returns that table.
+  void RegisterModuleRef(const std::string& name, int registry_ref) const;
 
   // Output redirection (E1): route print()/io.write() to a JS handler.
   using OutputHandler = std::function<void(const std::string&)>;
@@ -812,6 +843,10 @@ public:
   // it to tell a plain table (materialize as a Map) from a metatabled one
   // (still a live Proxy, in every mode).
   [[nodiscard]] bool RefHasMetatable(int registry_ref) const;
+
+  // Whether a Lua string becomes a JavaScript string with nothing replaced, which
+  // is what `strictConversion` asks of a table key.
+  [[nodiscard]] static bool SurvivesAsText(const std::string& bytes);
   [[nodiscard]] bool FilesystemAllowed() const { return filesystem_allowed_; }
 
   // Dynamic require (E2): append a package.searchers entry that resolves an
@@ -828,29 +863,16 @@ public:
   // a throw the caller may treat as best-effort.
   void RemoveGlobalRaw(const std::string& name) const;
   void IncrementUserdataRefCount(int ref_id);
-  // Whether Lua still holds a userdata for `ref_id`.
-  [[nodiscard]] bool HasUserdata(const int ref_id) const {
-    return userdata_ref_counts_.count(ref_id) != 0;
-  }
 
-  // **Precondition: call only from inside a Lua C frame** (a metamethod, a
-  // RunProtected thunk, or anything else already holding an ExecutionScope).
-  //
-  // Dropping the last count clears the userdata's method table with a registry
-  // `lua_setfield`, which interns the key — an allocation, so by the
-  // "can allocate from Lua" rule (see IsExecuting) it needs an enclosing scope
-  // and opens none of its own. At depth 0 an ERRMEM there raises outside any
-  // pcall and panics, and a GC step driven from it would run finalizers while
-  // IsExecuting() reports false. Stated here rather than assumed because the
-  // signature is public and gives no hint (CR-15 F6); PushLuaValueProtected
-  // documents its own precondition the same way. The one caller in this tree,
-  // UserdataGC, satisfies it.
+  // Dropping the last count clears the userdata's method table and the binding's
+  // record of it. UserdataGC does the same on the thread its finalizer runs on
+  // (see ReleaseUserdata). Does not throw.
   void DecrementUserdataRefCount(int ref_id);
 
   /// Register a method table for a userdata ref_id.
   /// method_map: maps Lua-facing method name -> host function name
   void SetUserdataMethodTable(int ref_id,
-      const std::unordered_map<std::string, std::string>& method_map) const;
+      const std::unordered_map<std::string, std::string>& method_map);
 
   /// Register a class/usertype. Creates a global table `class_name` with a
   /// `new` function that invokes the constructor host function, plus a shared
@@ -931,6 +953,9 @@ public:
   [[nodiscard]] int CreateTable() const;
   [[nodiscard]] int CreateTableFrom(const LuaTable& initial) const;
   [[nodiscard]] int CreateTableFrom(const LuaArray& initial) const;
+  // A new table with the entries of the one `registry_ref` names: a shallow copy,
+  // without its metatable.
+  [[nodiscard]] int CreateTableCopy(int registry_ref) const;
   [[nodiscard]] std::variant<int, std::string> GetGlobalRef(const std::string& name) const;
 
   // Takes a live reference to the table at `key` inside the table `registry_ref`
@@ -1228,23 +1253,27 @@ public:
     kNoFrame,      // no frame at `level`
     kNoVariable,   // `index` names no local / upvalue in that frame
     kNotWritable,  // a compiler temporary, or a C function's slot or upvalue
+    kLoopVariable,     // a numeric `for`'s variable, and not a number of its kind
+    kVarargParameter,  // `t` in `function f(...t)`, which the VM takes for a table
   };
 
   // Assigns `value` to local `index` of the frame at `level` (the `index`
   // GetLocals reports). Only named locals are writable: a slot Lua names in
   // parentheses is a compiler temporary or a C function's stack, and writing
   // one would hand C code or the VM's loop bookkeeping a value it never put
-  // there. Reads the same thread as GetLocals.
+  // there. Two kinds of named variable are the VM's as well and are refused, or
+  // take only what it can use: see CheckDebugWrite. Reads the same thread as
+  // GetLocals.
   //
   // Throws std::runtime_error when building the value fails (an OOM under
   // maxMemory): the push runs inside RunProtected.
-  DebugWrite SetLocal(int level, int index, const LuaPtr& value) const;
+  DebugWrite SetLocal(int level, int index, LuaPtr value) const;
 
   // Assigns `value` to upvalue `index` of the function running at `level` (the
   // `index` GetUpvalues reports). `_ENV` is writable — it is skipped by the
   // reader, not protected — but a C closure's upvalues are not: host functions
   // keep their dispatch name in one. Same thread and failure rules as SetLocal.
-  DebugWrite SetUpvalue(int level, int index, const LuaPtr& value) const;
+  DebugWrite SetUpvalue(int level, int index, LuaPtr value) const;
 
   // Debug hooks (lua_sethook): line / call / return / count tracing, for
   // profilers and debugger integrations.
@@ -1319,6 +1348,7 @@ public:
   static constexpr const char* kUserdataMetaName = "lua_native_userdata";
   static constexpr const char* kProxyUserdataMetaName = "lua_native_proxy_userdata";
   static constexpr const char* kHostFnSentinelMeta = "lua_native_hostfn_sentinel";
+  static constexpr const char* kHostFnWatchMeta = "lua_native_hostfn_watch";
 
   // Registry keys / markers shared between the core and binding layers.
   static constexpr const char* kRuntimeRegistryKey = "_lua_core_runtime";
@@ -1362,6 +1392,7 @@ private:
   // Userdata support
   UserdataGCCallback userdata_gc_callback_;
   std::unordered_map<int, int> userdata_ref_counts_;
+  std::unordered_set<int> userdata_with_methods_;  // have a method table in the registry
   PropertyGetter property_getter_;
   PropertySetter property_setter_;
 
@@ -1395,6 +1426,13 @@ private:
   // Error fidelity state (mutable: set while capturing errors in const methods)
   mutable LuaPtr last_error_value_;     // structured value of the last error
   LuaPtr pending_error_value_;          // staged by a host wrapper to be raised
+  // The JavaScript error behind an error a script sees as text; NameStagedError.
+  struct TextError {
+    std::string text;
+    int64_t id;
+  };
+  std::optional<TextError> text_error_;
+  static void NameStagedError(lua_State* L);
 
   // I/O and chunk-loading control.
   //
@@ -1471,9 +1509,14 @@ private:
   // Execution time limits (see SetMaxInstructions). instruction_count_ tallies
   // the VM instructions run in the current execution and resets at each entry
   // point; the hook adds the firing thread's own interval to it, and a new
-  // coroutine adds one (GuardThreadCreation). See EnforceLimits.
+  // coroutine adds its first (NarrowThreadHook). See EnforceLimits.
   std::uint64_t max_instructions_ = 0;           // 0 = unlimited
   mutable std::uint64_t instruction_count_ = 0;  // instructions run this execution
+  // The threads whose first count event of this execution has been seen; see
+  // InstructionsAt.
+  mutable std::array<const lua_State*, 8> counted_threads_{};
+  mutable size_t counted_threads_size_ = 0;
+  std::uint64_t InstructionsAt(const lua_State* L, int counted) const;
 
   // Wall-clock timeout (see SetTimeout). deadline_ is the instant the current
   // execution must finish by; it is only read when timeout_ms_ > 0.
@@ -1507,10 +1550,13 @@ private:
   // then runs as usual.
   class ExecutionScope {
    public:
-    explicit ExecutionScope(const LuaRuntime* rt) noexcept : rt_(rt) {
+    explicit ExecutionScope(const LuaRuntime* rt) noexcept
+        : rt_(rt), outer_frame_(rt->entry_frame_) {
+      rt_->entry_frame_ = CurrentFrame(rt_->L_);
       if (rt_->lua_depth_++ == 0) rt_->BeginExecutionBudget();
     }
     ~ExecutionScope() {
+      rt_->entry_frame_ = outer_frame_;
       if (--rt_->lua_depth_ == 0) rt_->OnOutermostExit();
     }
     ExecutionScope(const ExecutionScope&) = delete;
@@ -1518,7 +1564,17 @@ private:
 
    private:
     const LuaRuntime* rt_;
+    const void* outer_frame_;
   };
+
+  // The frame running on the main state when the innermost ExecutionScope was
+  // opened, or nullptr when there was none: where DisarmMessageHandler's search
+  // leaves what this entry into Lua runs.
+  mutable const void* entry_frame_ = nullptr;
+  static const void* CurrentFrame(lua_State* L) noexcept {
+    lua_Debug ar;
+    return L != nullptr && lua_getstack(L, 0, &ar) != 0 ? ar.i_ci : nullptr;
+  }
 
   // abort() state (see RequestAbort). Mutable because the outermost
   // ExecutionScope — which holds a const runtime — is what ends it.
@@ -1543,6 +1599,10 @@ private:
   mutable bool raised_as_oom_ = false;
   void RaiseIfStopping(lua_State* L) const;
   void EnforceLimits(lua_State* L, std::uint64_t instructions) const;
+  [[nodiscard]] const char* InterruptReason() const;
+  void RaiseLimit(lua_State* L, const char* reason) const;
+  static int StopRunner(lua_State* L);
+  int RaiseSwallowedStop(lua_State* L, int status, int below, int handler) const;
   void ArmForStop(lua_State* L) const;
   void DisarmMessageHandler(lua_State* L) const;
   void RestoreStopError(lua_State* L) const;
@@ -1553,15 +1613,35 @@ private:
   lua_CFunction coroutine_create_ = nullptr;
   lua_CFunction coroutine_wrap_ = nullptr;
   void InstallLimitGuards(lua_State* L);
-  static void GuardThreadCreation(lua_State* L);
+  static const LuaRuntime* GuardThreadCreation(lua_State* L);
+  // The interval a new coroutine's hook starts at; see NarrowThreadHook. About
+  // what creating and resuming one costs the script in instructions anyway.
+  static constexpr int kFirstThreadInterval = 16;
+  void NarrowThreadHook(lua_State* thread) const;
+  void WidenThreadHook(lua_State* L, int counted) const;
   static int LuaCoroutineCreate(lua_State* L);
   static int LuaCoroutineWrap(lua_State* L);
 
   // The base library's xpcall, behind LuaXpcall, and whether a script has
-  // called it since this state was made (DisarmMessageHandler).
-  static constexpr int kMaxHandlerSearch = 10000;
+  // called it since this state was made (DisarmMessageHandler). What a run may
+  // spend looking for a handler is counted in frames walked: about 20 ms.
+  static constexpr std::int64_t kHandlerSearchSteps = 20'000'000;
+  mutable std::int64_t handler_search_steps_ = kHandlerSearchSteps;
   lua_CFunction stock_xpcall_ = nullptr;
+  lua_CFunction stock_pcall_ = nullptr;
   lua_CFunction stock_traceback_ = nullptr;
+  // debug.sethook, behind LuaSetHook. nullptr when that library is not loaded.
+  lua_CFunction stock_sethook_ = nullptr;
+  static int LuaSetHook(lua_State* L);
+  // os.exit where the host has said there is no process (RuntimeConfig).
+  static int LuaNoExit(lua_State* L);
+
+  // What `warn` calls, and Lua itself for an error in a finalizer: Lua's own
+  // way with a warning, which a state from lua_newstate does not come with. Off
+  // until the script says `warn("@on")`.
+  static void LuaWarn(void* ud, const char* message, int to_be_continued);
+  bool warnings_on_ = false;
+  bool warning_continues_ = false;
   bool xpcall_used_ = false;
   // Above zero while the core calls a function of its own that no debug hook is
   // to hear of (RefValue).
@@ -1636,11 +1716,19 @@ private:
   // The single lua_sethook entry point: enforces the instruction budget and
   // cancellation, then dispatches to the user's debug hook.
   static void ExecutionHook(lua_State* L, lua_Debug* ar);
-  void DispatchDebugHook(lua_State* L, lua_Debug* ar) const;
+  // `counted` is how many instructions a count event stands for.
+  void DispatchDebugHook(lua_State* L, lua_Debug* ar, int counted) const;
+  // SetLocal's and SetUpvalue's check on what the VM relies on.
+  static DebugWrite CheckDebugWrite(lua_State* L, int kind, LuaPtr& value);
+  [[nodiscard]] int UpvalueKindOf(lua_State* target, int function, int index) const;
   static int LibraryMask(const std::vector<std::string>& libraries);
   bool HasPackageLibrary() const;
+  void RequireModuleName(const std::string& name) const;
+  void PushGlobalTable(const std::string& name) const;
+  void PushTableRef(int registry_ref) const;
   static void* LuaAllocator(void* ud, void* ptr, size_t osize, size_t nsize);
 
+  void RegisterKnownUserdataTable() const;
   void RegisterUserdataMetatable() const;
   void RegisterProxyUserdataMetatable() const;
   void RegisterHostFnSentinelMetatable() const;
@@ -1651,6 +1739,7 @@ private:
 
   static int LuaCallHostFunction(lua_State* L);
   static int UserdataGC(lua_State* L);
+  void ReleaseUserdata(lua_State* L, int ref_id);
   static int UserdataIndex(lua_State* L);
   static int UserdataNewIndex(lua_State* L);
   static int UserdataMethodCall(lua_State* L);
@@ -1673,24 +1762,25 @@ private:
   // FinishHostCall performs the longjmp. See lua-runtime.cpp.
   static HostCallOutcome RunHostCall(lua_State* L, LuaRuntime* runtime,
                                      std::shared_ptr<Function> fn,
-                                     const char* func_name,
+                                     std::string_view func_name,
                                      const HostCallMessages& msgs);
-  static bool CollectHostCallArgs(lua_State* L, const char* func_name,
+  static bool CollectHostCallArgs(lua_State* L, std::string_view func_name,
                                   const HostCallMessages& msgs,
                                   std::vector<LuaPtr>& args);
   static bool InvokeHostCallable(lua_State* L, LuaRuntime* runtime, const Function& fn,
                                  const std::vector<LuaPtr>& args,
-                                 const char* func_name,
+                                 std::string_view func_name,
                                  const HostCallMessages& msgs, LuaPtr& result);
   static HostCallOutcome DeliverHostCallResult(lua_State* L, LuaRuntime* runtime,
                                                const LuaPtr& result,
-                                               const char* func_name,
+                                               std::string_view func_name,
                                                const HostCallMessages& msgs);
   static int FinishHostCall(lua_State* L, HostCallOutcome outcome);
 
   // The two halves of `__index`: a method (own table, or the class chain), then
   // a host property. Each returns having destroyed its own C++ locals.
-  static bool PushUserdataMethod(lua_State* L, int ref_id, bool& has_method_table);
+  static bool PushUserdataMethod(lua_State* L, const LuaRuntime* runtime, int ref_id,
+                                 bool& has_method_table);
   static bool PushMethodClosure(lua_State* L, int methods_idx);
   static bool PushClassMethod(lua_State* L, const LuaRuntime* runtime,
                               const char* class_name, bool& has_methods);
@@ -1707,6 +1797,9 @@ private:
   // results or its error message. Pops all of it either way.
   [[nodiscard]] ScriptResult CallAndCollect(int nargs) const;
   std::string CaptureError(lua_State* L) const;
+  LuaPtr StructuredError(lua_State* L) const;
+  bool NamesTextError(lua_State* L, int index) const;
+  std::optional<int64_t> RaisedErrorId(lua_State* L) const;
   // CaptureError's display-string half, without the side effect of recording
   // the structured value. See the definition.
   std::string ErrorValueToString(lua_State* L) const;
@@ -1869,6 +1962,9 @@ private:
 
   // I/O redirection and chunk-loading guards
   void InstallOutputRedirection() const;
+  static void WrapWrite(lua_State* L, int table, int stdout_idx, const char* current_file);
+  [[nodiscard]] bool HasOutputHandler() const;
+  static int ProtectedTableICollect(lua_State* L);
   static int LuaPrint(lua_State* L);
   static int LuaIoWrite(lua_State* L);
   // io.read wrapper (P4a). Upvalue 1 is the original io.read, used whenever no
@@ -1914,6 +2010,8 @@ private:
   static LuaPtr UserdataToLuaValue(lua_State* L, int abs_index);
   static int RefValue(lua_State* L, int abs_index);
   static int ProtectedRefRunner(lua_State* L);
+  static void RequireStored(lua_State* L, const LuaPtr& value, const std::string& key);
+  static void RequireStored(lua_State* L, const LuaPtr& value, size_t index);
   static void PushArrayValue(lua_State* L, const LuaArray& array, int depth);
   static void PushMapValue(lua_State* L, const LuaTable& map, int depth);
   static void PushUserdataValue(lua_State* L, const LuaUserdataRef& ref);

@@ -93,11 +93,6 @@ export const EXPECTED_NON_SURFACING = {
     + 'happens, so an unconvertible value is not unconvertible here.',
   'pcall_frame x return_deep_object':
     'As above — no conversion, so no depth limit.',
-  'pcall_frame x throw_error_hostile_message':
-    'The failure *is* reported: pcall returns { ok: false, error: <the Error> }. '
-    + 'The harness cannot read the marker out of it because that specific kind\'s '
-    + 'error is one whose .message and .name getters both throw — which is the '
-    + 'point of the kind. Reported rather than hidden, so the row is honest.',
 
   'class_constructor x return_symbol':
     'Reported correctly, as "Class \'Probe\' constructor must return an object". '
@@ -192,15 +187,9 @@ export const EXPECTED_NON_SURFACING = {
   //   dofile   -> THREW    "file reader failed for '/p.lua': boom"
   //   loadfile -> returned [null, "file reader failed for '/p.lua': boom"]
   //
-  // Eight of the eleven kinds still read as surfacing because the probe's
-  // signature survives into the message. These three do not, for reasons that
+  // Nine of the eleven kinds still read as surfacing because the probe's
+  // signature survives into the message. These two do not, for reasons that
   // are already ledgered one frame over.
-  'file_reader_loadfile x throw_error_hostile_message':
-    'The failure DOES surface, in loadfile\'s `nil, message` form: the returned '
-    + 'message is the generic "threw a value that could not be converted to a '
-    + 'string". The cell reads as non-surfacing only because the hostile message '
-    + 'is by construction unrecoverable, so nothing of the probe\'s identity is '
-    + 'left to match on. Identical text to the dofile cell, which raises it.',
   'file_reader_loadfile x return_bigint_out_of_range':
     'As file_reader x return_bigint_out_of_range: the reader is contracted to '
     + 'return Lua *source*, the BigInt is coerced to its digits, and the digits '

@@ -74,7 +74,6 @@ const setSize = getter(Set.prototype, 'size');
 const regExpSource = getter(RegExp.prototype, 'source');
 const arrayPrototype = Array.prototype;
 const asIntN = BigInt.asIntN;
-const asUintN = BigInt.asUintN;
 const ERRORS = [Error, TypeError, RangeError];
 const captureStackTrace = Error.captureStackTrace;
 
@@ -391,11 +390,15 @@ const suspendableExecute = (() => {
 // collection. Contexts and Lua functions both register here.
 const handles = new FinalizationRegistry((handle) => enter(undefined, handle, 'delete'));
 
+// Every property descriptor in this file is written with no prototype: the engine
+// reads one by name, and would take a `get` from Object.prototype for the
+// caller's.
+//
 // Native: DefineHiddenProp. A marker that JS can neither delete nor (unless
 // `writable`) reassign, so the C++ object behind a still-callable function
 // cannot be freed out from under it (L6).
 const defineHidden = (object, key, value, writable) => {
-  defineProperty(object, key, { value, writable, enumerable: false, configurable: false });
+  defineProperty(object, key, { __proto__: null, value, writable, enumerable: false, configurable: false });
 };
 
 // --- handles ------------------------------------------------------------------
@@ -442,10 +445,6 @@ const rootFor = (owner) => {
   ownerRoots.set(root, owner);
   return root;
 };
-// A class instance's `__luaClassOwner`: owner -> the id of the runtime that
-// constructed it. Natively an External wrapping the runtime's address, which
-// owns nothing; this one owns nothing either and is registered nowhere.
-const runtimeOwners = new WeakMap();
 // A table iterator reads through its table's struct without owning it, so the
 // table's owner is kept alive for as long as the iterator's is.
 const iteratorTables = new WeakMap();
@@ -470,7 +469,7 @@ const nativeFunction = (body) => {
   defineHidden(body, 'arguments', null, false);
   defineHidden(body, 'caller', null, false);
   const fn = new ProxyCtor(body, NO_TRAPS);
-  defineProperty(body.prototype, 'constructor', { value: fn, writable: true, enumerable: false, configurable: true });
+  defineProperty(body.prototype, 'constructor', { __proto__: null, value: fn, writable: true, enumerable: false, configurable: true });
   return fn;
 };
 
@@ -478,10 +477,12 @@ const nativeFunction = (body) => {
 // `[Symbol.iterator]` or `[Symbol.asyncIterator]`.
 const selfFunction = (name) => {
   const fn = function () { return receiverOf(this); };
-  defineProperty(fn, 'name', { value: name, configurable: true });
+  defineProperty(fn, 'name', { __proto__: null, value: name, configurable: true });
   return nativeFunction(fn);
 };
+const WeakMapCtor = WeakMap;
 const weakMapGet = WeakMap.prototype.get;
+const weakMapSet = WeakMap.prototype.set;
 
 const mintOwner = (owners, handle) => {
   const owner = freeze({ __proto__: null });
@@ -500,7 +501,7 @@ const taggedData = (owners, owner) =>
 // that roots `owner` on it. `rootedFunction` is the same without the N-API
 // look, for a function no caller can reach.
 const rootedFunction = (name, rootKey, owner, body) => {
-  defineProperty(body, 'name', { value: name, configurable: true });
+  defineProperty(body, 'name', { __proto__: null, value: name, configurable: true });
   defineHidden(body, rootKey, owner, false);
   return body;
 };
@@ -511,7 +512,7 @@ const TABLE_METHODS = ['get', 'get_ref', 'set', 'has', 'length', 'pairs', 'ipair
 // Native: SetField's rule. Storing `__proto__` makes an own property instead of
 // changing the prototype.
 const storeField = (object, key, value) => (key === '__proto__'
-  ? reflectDefine(object, key, { value, writable: true, enumerable: true, configurable: true })
+  ? reflectDefine(object, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true })
   : reflectSet(object, key, value));
 
 const TABLE_TRAPS = {
@@ -524,6 +525,9 @@ const TABLE_TRAPS = {
   defineProperty: 'trapDefineProperty',
   preventExtensions: 'trapPreventExtensions',
 };
+// Listed now, because a `for...in` later would find what a page has put on
+// Object.prototype by then.
+const tableTraps = Object.entries(TABLE_TRAPS);
 
 const host = {
   failed: FAILED,
@@ -639,13 +643,6 @@ const host = {
   fitsInt64(value) {
     return asIntN(64, value) === value;
   },
-  fitsUint64(value) {
-    return asUintN(64, value) === value;
-  },
-  // What `napi_get_value_int32` gives for a number.
-  int32(value) {
-    return value | 0;
-  },
 
   // --- handles: no user code ---------------------------------------------------
   // Native: FunctionRefToNapi's JS half. A `function` expression and not an
@@ -682,10 +679,9 @@ const host = {
   tableProxy(handle, state) {
     const owner = mintOwner(tableOwners, handle);
     const target = {};
-    defineProperty(target, '_tableRef', { value: owner, enumerable: false, configurable: true });
-    const handler = {};
-    for (const trap in TABLE_TRAPS) {
-      const method = TABLE_TRAPS[trap];
+    defineProperty(target, '_tableRef', { __proto__: null, value: owner, enumerable: false, configurable: true });
+    const handler = { __proto__: null };
+    for (const [trap, method] of tableTraps) {
       handler[trap] = rootedFunction(trap, '_tableOwner', owner, function door(...args) {
         return unwrap(enter(state, handle, method, args, door));
       });
@@ -707,19 +703,22 @@ const host = {
   userdataData(owner) {
     return taggedData(userdataOwners, owner);
   },
-  // Native: the `__luaClassOwner` External a constructed instance is stamped
-  // with. `id` is the constructing runtime's, a BigInt.
-  runtimeOwner(id) {
-    const owner = freeze({ __proto__: null });
-    externals.add(owner);
-    runtimeOwners.set(owner, id);
-    return owner;
+  // Native: `known_objects_`, a context's record of the objects Lua holds as
+  // userdata, and the WeakMap methods AddonData captures for it.
+  newWeakMap() {
+    return new WeakMapCtor();
   },
-  // Native: TaggedData<LuaRuntime>(owner, kRuntimeOwner), as the id it wraps.
-  runtimeOwnerId(owner) {
-    if (typeof owner !== 'object' || owner === null) return null;
-    const id = reflectApply(weakMapGet, runtimeOwners, [owner]);
-    return id === undefined ? null : id;
+  weakMapGet(map, key) {
+    return reflectApply(weakMapGet, map, [key]);
+  },
+  weakMapSet(map, key, value) {
+    reflectApply(weakMapSet, map, [key, value]);
+  },
+  // Native: SwallowRejection.
+  swallowRejection(promise) {
+    try {
+      reflectApply(promiseThen, promise, [undefined, ignore]);
+    } catch { /* a subclass whose constructor throws; there is no other way */ }
   },
   // Native: TableHandleSymbolIterator's JS half.
   tableIterator(handle, state, tableOwner) {
@@ -815,7 +814,7 @@ const host = {
         }
         return unwrap(enter(state, cookie, method, args, door));
       };
-      defineProperty(fn, 'name', { value: name, configurable: true });
+      defineProperty(fn, 'name', { __proto__: null, value: name, configurable: true });
       defineHidden(fn, '__cookie', owner, false);
       return nativeFunction(fn);
     };
@@ -936,6 +935,9 @@ const host = {
   has(object, key) {
     try { return key in object; } catch (error) { thrown = { value: error }; return FAILED; }
   },
+  bareObject() {
+    return { __proto__: null };
+  },
   hasOwn(object, key) {
     try { return hasOwn(object, key); } catch (error) { thrown = { value: error }; return FAILED; }
   },
@@ -972,16 +974,6 @@ const host = {
   },
   callWith(fn, receiver, args) {
     try { return reflectApply(fn, receiver, args); } catch (error) { thrown = { value: error }; return FAILED; }
-  },
-  // Native: DefineHiddenProp, on an object the caller supplied.
-  defineHidden(object, key, value, writable) {
-    try {
-      defineProperty(object, key, { value, writable, enumerable: false, configurable: false });
-      return undefined;
-    } catch (error) {
-      thrown = { value: error };
-      return FAILED;
-    }
   },
   construct(ctor, args) {
     try { return reflectConstruct(ctor, args); } catch (error) { thrown = { value: error }; return FAILED; }
@@ -1084,7 +1076,7 @@ const newTargetOf = (target, face, ctor) => (target === face ? ctor : target);
 // A method as `InstanceMethod` makes one, with a `prototype` as every N-API
 // function has.
 const defineMethod = (Impl, name, method) => {
-  defineProperty(method, 'name', { value: name, configurable: true });
+  defineProperty(method, 'name', { __proto__: null, value: name, configurable: true });
   defineHidden(Impl.prototype, name, nativeFunction(method), false);
 };
 

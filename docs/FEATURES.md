@@ -469,7 +469,7 @@ Non-string elements in the array produce a `TypeError`. Unknown preset strings p
 
 `execute_script_async()` and `execute_file_async()` run Lua scripts on worker threads of the addon's own, returning Promises. This keeps the Node.js event loop free during CPU-heavy Lua computation. JS callbacks are disallowed in async mode — scripts that call registered JS functions get a clear error.
 
-**Cross-context values.** A table handle, environment, coroutine or Lua function belonging to a *different* context is rejected by `set_global`, `set_metatable`, `release`, `resume`, `create_coroutine` and `execute_script_in` alike — its registry index addresses an unrelated state. To copy data between contexts, read it by value: `b.set_global('cfg', a.get_global('cfg'))`, not `a.get_global_ref('cfg')`. Plain objects (including registered class instances and JS-created userdata) are deep-copied across as ordinary data; a table handle is a Proxy whose own keys are its API, so before CR-17 the same "deep copy" policy silently produced a table of method names instead of the data.
+**Cross-context values.** A table handle, environment or coroutine belonging to a *different* context is rejected by `set_global`, `create_table`, `register_module`, `set_metatable`, `release`, `resume` and `execute_script_in` alike — its registry index addresses an unrelated state. A Lua function is a JavaScript function, and as a *value* it crosses like any other: the second context takes it as a host callback, and calling it runs it in the context that made it, for as long as that one is open and has not been reset. Only the doors that need the Lua function itself, `create_coroutine`, `call_async` and `release`, reject one. To copy data between contexts, read it by value: `b.set_global('cfg', a.get_global('cfg'))`, not `a.get_global_ref('cfg')`. Plain objects (including registered class instances and JS-created userdata) are deep-copied across as ordinary data; a table handle is a Proxy whose own keys are its API, so before CR-17 the same "deep copy" policy silently produced a table of method names instead of the data.
 
 **Starting one requires that this thread is not already inside the Lua state.** Handing the `lua_State` to a worker thread is only safe if nobody else holds it, and a Lua state may be touched by one thread at a time. Both launchers therefore refuse, synchronously, on three of the four conditions that make `reset()` refuse: another async run in flight, Lua executing on this thread (a host callback, a metamethod, a `__gc` finalizer), or another lua-native call on the stack running your JavaScript (a type converter, a definition-object getter, a `Proxy` trap). (`reset()`'s fourth is its own re-entrancy, which does not apply here.) All three are declared as one shared policy, `lua_occupancy::kExclusive` — see `src/lua-native.h`. Before CR-15 only the first was checked, and a registered callback calling `execute_script_async()` put two threads in one `lua_State` — a deterministic segfault. Use `execute_async()` to start work from inside a callback: it is coroutine-driven and stays on the main thread, so it is not restricted this way.
 
@@ -509,6 +509,7 @@ Non-string elements in the array produce a `TypeError`. Unknown preset strings p
 - `HasPackageLibrary()` (private helper): Checks that the `package` global is a table. Used by both methods to validate the prerequisite.
 - `AddSearchPath(path)`: Uses `StackGuard`. Gets `package.path`, appends the new path with `;` separator, sets it back.
 - `RegisterModuleTable(name, entries)`: Uses `StackGuard`. Gets the registry's loaded table (the one `require` reads, whatever a script has assigned to `package.loaded`), creates a new Lua table, iterates the entries vector — for function entries, pushes a `lua_pushcclosure` with `LuaCallHostFunction` (function name as upvalue); for value entries, pushes via `PushLuaValue`. Sets the table there under `name`.
+- `RegisterModuleRef(name, registry_ref)`: The same for a module that is a table already, given as a handle: that table goes into the loaded table itself.
 
 **N-API layer:**
 - `AddSearchPath`: Busy check, string validation, `?` placeholder validation, delegates to core.
@@ -543,6 +544,7 @@ Both methods require the `package` library to be loaded. The `'safe'` and `'all'
 - `CreateTable()`: Creates an empty table via `lua_newtable`, stores it in the Lua registry via `luaL_ref`, returns the registry reference integer.
 - `CreateTableFrom(LuaTable)`: Creates a table and populates it with string-keyed entries using `lua_setfield` for each entry.
 - `CreateTableFrom(LuaArray)`: Creates a table with `lua_createtable` (pre-sized for the array length) and populates it using `lua_seti` for 1-indexed entries, matching Lua's sequence convention.
+- `CreateTableCopy(registry_ref)`: Creates a table with the entries of another, copied raw inside Lua, so every key keeps its type and every value its identity.
 - `GetGlobalRef(name)`: Gets the named global, checks that it's a table (returning an error string if not), stores it in the registry, and returns the reference. Returns `std::variant<int, std::string>` — the int is the registry ref on success, the string is an error message on failure.
 - `TablePairs(registry_ref)`: Pushes the table from the registry, iterates with `lua_next()`, and returns all key-value pairs as `vector<pair<LuaPtr, LuaPtr>>`. Keys are converted directly to string or int64 types (not through `ToLuaValue` which would consume the key and break `lua_next` iteration).
 - `TableIPairs(registry_ref)`: Iterates from index 1 with `lua_geti`, stopping at the first nil value. Returns `vector<pair<int64_t, LuaPtr>>`.
@@ -555,7 +557,7 @@ All methods that touch the Lua stack use `StackGuard` for automatic stack balanc
 - `CreateTableHandle(handle_env, registry_ref)`: Creates a `LuaTableRefData` struct (pairing the registry ref with `shared_ptr<LuaRuntime>` and `LuaContext*`), stores it in the `lua_table_ref_data_` vector for lifetime management, and creates a plain JS object with:
   - A non-enumerable `_tableRef` property containing a `Napi::External<LuaTableRefData>` for round-trip detection
   - Seven method functions attached via `DefineProperties`, each receiving the `LuaTableRefData*` as function data
-- `CreateTableMethod`: Handles three cases — no arguments (empty table), array argument (`CreateTableFrom(LuaArray)`), and object argument (`CreateTableFrom(LuaTable)`)
+- `CreateTableMethod`: Handles four cases — no arguments (empty table), array argument (`CreateTableFrom(LuaArray)`), object argument (`CreateTableFrom(LuaTable)`), and a table reference (`CreateTableCopy`), whose own properties are its methods and not the table's contents
 - `GetGlobalRef`: Validates the string argument, calls `runtime_->GetGlobalRef()`, and on success creates a handle via `CreateTableHandle`
 - Both methods are registered as instance methods (`create_table`, `get_global_ref`) in `LuaContext::Init()`
 
@@ -759,13 +761,13 @@ Three capabilities, per the roadmap:
   `CreateConstructorWrapper`.
 - `CreateConstructorWrapper` calls the JS `construct` function, requires an
   object result, allocates a `ref_id`, stores the instance in `js_userdata_`
-  (with the class's `readable`/`writable` flags), tags it with non-enumerable
-  `__luaClassRef`/`__luaClassName` markers, and returns a class-bound
-  `LuaUserdataRef`. `LuaCallHostFunction` then pushes it as class userdata.
-- `NapiToCoreInstance` detects the `__luaClassRef` marker (alongside the
-  existing `_tableRef`/`_userdata` markers) so that a class instance passed
-  *back* into Lua re-materializes as the same class userdata rather than
-  deep-copying to a table.
+  (with the class's `readable`/`writable` flags), records it in `known_objects_`,
+  and returns a class-bound `LuaUserdataRef`. `LuaCallHostFunction` then pushes it
+  as class userdata.
+- `NapiToCoreInstance` looks an object up in `known_objects_` (after the
+  `_tableRef`/`_userdata`/`_coroutine` markers) so that a class instance passed
+  *back* into Lua is the same class userdata rather than a table of its fields.
+  `set_userdata` records its object there as well.
 
 ### Design Decisions
 
@@ -780,18 +782,34 @@ metatable, `ClassIndex`, and the constructor wrapper.
 registry (not per instance), so constructing many instances is cheap. `__gc`
 still balances the per-instance ref count.
 
+**Identity is recorded in the context, not on the object.** `known_objects_` is a
+`WeakMap` from the object to its userdata id, one per context and replaced by
+`reset()`. Until December 2026 an instance carried its class and id in hidden
+properties. A script that could write to any JS object could set those itself and
+so get an instance no constructor had made, and one object could not be an
+instance in two contexts. The record outlives the userdata: if Lua collected it
+and the object comes back, `ReadmitObject` puts the entry back under the same id.
+A constructor that returns an object which is an instance of its class already
+gives that instance.
+
 **Instance identity round-trips; freshly built JS objects do not.** An instance
-created by `Class.new` is tagged, so passing it out to JS and back (or returning
+created by `Class.new` is recorded, so passing it out to JS and back (or returning
 `self`/an operand from a method) preserves its identity and class binding.
 However, an object a JS handler constructs *itself* (e.g. `return new Vec(...)`
-inside `__add`) is **not** tagged, so it arrives in Lua as a plain table.
+inside `__add`) is **not**, so it arrives in Lua as a plain table.
 Metamethods/methods that must yield a usable instance should mutate and return
 `self`, or the instance should be built via `Class.new` in Lua. This matches the
 library's existing userdata round-trip model (JS objects are userdata only when
 the library created the binding).
 
 **`construct` must return an object.** Returning a primitive, array, or function
-throws a descriptive error — an instance needs property/method storage.
+throws a descriptive error — an instance needs property/method storage. So does
+returning a Promise, there and from an accessor: neither place can wait for one.
+
+**An inherited `constructor` or `__proto__` reads as `nil`.** With `readable`,
+`obj.constructor.constructor` was `Function`, which made any readable object a way
+to run JavaScript of the script's choosing. An object's *own* property of either
+name is still readable.
 
 ---
 
@@ -853,7 +871,9 @@ The mechanism is a **main-thread coroutine driver** built on `lua_yieldk`:
   the coroutine forward one await at a time.
 - `Cancel` abandons the suspended coroutine, tears down driver state, and
   rejects the run's Promise; a later settlement of the outstanding promise
-  becomes a no-op (the drive state is gone).
+  becomes a no-op (the drive state is gone). A coroutine the run created is
+  closed first (`CloseAbandonedThread`), so its pending `<close>` variables are;
+  one the caller passed to `resume_async` stays the caller's to resume or close.
 
 ### Design Decisions
 
@@ -911,7 +931,10 @@ Three related improvements to how errors cross the Lua/JS boundary:
 - `MessageHandler` is a `lua_pcall` message handler that appends a traceback via
   `luaL_traceback` (which works even when the `debug` library is not loaded). It
   deliberately leaves structured JS-error tables (identified by a `__jsErrorId`
-  field) untouched, so they are not flattened to strings.
+  field) untouched, so they are not flattened to strings. Any other table is named
+  by what its `__tostring` returns, or else by its own `message` string, which gets
+  the traceback; `ErrorValueToString`, for the doors that run without the handler,
+  asks in the same order (`PushRendering`, `PushOwnMessage`).
 - `ProtectedCall` installs `MessageHandler` beneath the target function and runs
   `lua_pcall`; it replaces the bare `lua_pcall` in `ExecuteScript`,
   `ExecuteFile`, `CallFunction`, and `LoadBytecode`. The async path appends a
@@ -938,6 +961,15 @@ Three related improvements to how errors cross the Lua/JS boundary:
 - `CallScope` (RAII) clears the registry when the outermost Lua call begins,
   bounding its lifetime to a single call tree; the async path clears it in
   `execute_async`/`FinishAsync`.
+- Every other place where user JS runs with Lua below it (property access,
+  searchers, the read handler, the file reader) goes through `RaiseInLua`, and
+  there the script gets **text**, as it always has: `NameStagedError` remembers
+  which JS error the text of the latest one stands for, and `CaptureError` gives
+  that error back if exactly this text is what reaches the host. A script that
+  rewrites it, and `coroutine.wrap`, which puts a position in front, has made a
+  new error.
+- `CaughtValue` is the way out to JavaScript: what user JS threw comes back as it
+  was, and an error of the binding's own is told what it interrupted.
 - `Pcall` calls the function inside a C++ try/catch and packages the outcome as
   `{ ok, value }` or `{ ok, error }`, where `error` is whatever
   `LuaFunctionCallbackStatic` threw (a reconstructed original error when
@@ -997,7 +1029,9 @@ Three capabilities for controlling how a Lua context talks to the outside world:
   installs `LuaPrint`/`LuaIoWrite` C functions over the `print` global and
   `io.write` field. `LuaPrint` reproduces Lua's own `print` (each argument via
   `luaL_tolstring`, tab-separated, trailing newline); `LuaIoWrite` writes
-  arguments verbatim. Both fall back to `stdout` when no handler is set, and
+  arguments verbatim, and stands in for the `write` method of files too. Only
+  what is bound for the process's stdout goes to the handler; for any other file
+  it calls the function it replaced. Both fall back to `stdout` when no handler is set, and
   **skip the handler while `async_mode_` is active** (the worker-thread path)
   since JS calls are only safe on the main thread.
 - `SetAllowBytecode(false)` records the flag (checked at the top of
@@ -1401,6 +1435,8 @@ The interesting part is not the hook itself but the fact that `lua_sethook` was 
 
 **One hook function, masks OR'd, finer interval wins.** Lua permits a single hook per state, so a naive `lua_sethook` for debugging would silently disable `maxInstructions` and `cancel()` — turning on a profiler would turn off the sandbox. Instead both consumers share one installation. When both want the count event the finer interval is installed and each tallies to its own granularity: the instruction budget adds `instruction_hook_interval_` per firing, and the debug dispatch accumulates into `debug_count_tally_` until the caller's interval is reached. So `{ count: 7 }` alongside `maxInstructions: 200000` gives the caller an event every 7 instructions *and* an accurate budget.
 
+**`debug.sethook` is refused while the host uses the hook.** It is the same one hook, so a script with the `debug` library could remove `maxInstructions` and `timeout` with one call, or replace the host's tracing. The library's function is wrapped (`LuaSetHook`): it raises an error while the host has anything installed and behaves as in stock Lua otherwise.
+
 **Budget checks run before the debug dispatch, and the dispatch never raises.** The safety consumers can `luaL_error`, which longjmps past C++ destructors — the H1 hazard the code reviews track. They run first, while the only locals are a pointer and a `size_t`. The debug dispatch runs afterwards and holds a `shared_ptr`, two `std::string`s and N-API handles, so it is written to never raise: `lua_getinfo` is called with `"nl"` (neither pushes to the stack, so it cannot error), and everything the callback might throw is caught.
 
 **The callback lives behind a `shared_ptr`, copied before dispatch.** "Trace until X, then stop" means calling `remove_hook()` *from inside the hook* — which would destroy the `std::function` currently executing. Copying the shared owner before the call keeps it alive for the duration; the same protection covers a hook that replaces itself with `set_hook()`. A bare `std::function` copy would usually be small-buffer-optimized, but "usually" is not a guarantee the core can make about a caller's callback.
@@ -1533,6 +1569,13 @@ the registry with a `lua_rawgeti`, which cannot run a metamethod and cannot
 allocate. Everything after it stays inside the same `RunProtected` frame. The
 binding layer resolves the target first and then runs the *same* entry-building,
 deferred-registration and rollback path for both forms.
+
+**A metatable that is a table reference is attached itself** (December 2026):
+`SetGlobalMetatableRef` and `SetTableRefMetatableRef` take a second registry
+reference and build nothing, so tables can share a metatable and a later change to
+it shows. Until then the definition was always read as a JavaScript object, and a
+handle's own properties are its methods, so the metatable got `get`, `set` and the
+rest while the table's `__index` was ignored.
 
 **The target is resolved before any callback name is minted.** The global form
 can only validate its target inside the core call (after every entry has been
@@ -1942,6 +1985,14 @@ instance-name resolution, the same question `methods` answers. `readable` /
 `writable` are set per instance by the constructor, and statics live on the class
 table, which has no metatable and therefore no lookup chain to extend.
 
+**A handle is refused where a definition is wanted** (December 2026). The parts of
+a class definition, and `set_userdata`'s `methods`, are read as JavaScript objects.
+The own properties of a table handle are its methods, so `statics: handle` put
+`get`, `set` and the rest on the class, and `methods: handle` gave a userdata
+methods that were the handle's. `RefuseHandle` throws a `TypeError` for a table
+handle, a coroutine or a Lua userdata, without reading what it refers to. The Proxy
+of a metatabled table is still accepted: its properties are the table's.
+
 **`PropertyAccessDenied` was added to the core**, and the swallow in
 `UserdataIndex` / `ClassIndex` narrowed to it. Both used to catch *every* getter
 exception and answer `nil` when the object had methods — so a host getter that
@@ -2139,7 +2190,8 @@ A Lua table's keys can be numbers, strings and booleans, and `1` is not `"1"`.
 A JavaScript object cannot hold that, so `{[1]="int", ["1"]="str"}` arrived as
 `{ "1": "int" }` — two entries, one value gone. `tableAs: 'map'` returns a `Map`
 instead, turning three of the four Lua→JS key losses in `LIMITATIONS.md` §5 from
-losses into representations.
+losses into representations. What a `Map` cannot hold either, `strictConversion`
+refuses.
 
 ### Architecture
 

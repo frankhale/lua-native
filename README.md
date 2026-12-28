@@ -758,6 +758,10 @@ try {
 }
 ```
 
+An error that is a table is named by what its `__tostring` returns, or else by its
+own `message` field if that is a string, so `error({ message = "boom" })` reads as
+`boom`. That holds wherever the error comes out, `resume()` included.
+
 #### JS Error fidelity
 
 A JavaScript `Error` thrown by a host function is **preserved end-to-end**. If it
@@ -793,6 +797,14 @@ const info = lua.execute_script(`
 ```
 
 (Non-object throws — `throw "string"`, `throw 42` — surface as a plain message.)
+
+The same `Error` also comes back from a property getter or setter, a type
+converter, a module searcher, the read handler and the file reader, and through
+`for…of` over a coroutine. In Lua the errors of the property accessors, searchers
+and handlers are text and not a table. The text stands for the `Error` for as long
+as the script passes it on unchanged and nothing of the kind is thrown after it:
+`error("while loading: " .. err)` is a new error, and so is one that has been
+through `coroutine.wrap`, which adds a position to it.
 
 #### Protected calls with `pcall`
 
@@ -1288,6 +1300,10 @@ script and `shortSource` reports it.
   underlying `lua_sethook` installation, and the masks are combined — so
   setting or removing a debug hook never disables the limit or cancellation,
   and a `count` interval finer than the limit's own still works.
+- **A script cannot take the hook.** Lua has one per thread, and
+  `debug.sethook` in a script would switch your hook and your limits off. While
+  you use the hook, for `set_hook()`, `maxInstructions` or `timeout`, it raises an
+  error; otherwise it works as in stock Lua.
 
 Re-entering Lua from the hook is allowed — Lua disables the hook while it runs,
 so `lua.execute_script(...)` inside a callback won't recurse.
@@ -1414,6 +1430,10 @@ lua.set_print_handler((text) => process.stdout.write(`[lua] ${text}`));
 lua.execute_script('print("captured")'); // [lua] captured
 lua.set_print_handler(null);              // back to stdout
 ```
+
+The handler gets what is on its way to the process's stdout, `io.stdout:write`
+included. What a script writes to a file goes to the file, also by `io.write`
+after `io.output(file)`.
 
 ### Input Redirection and Virtual Files
 
@@ -1939,11 +1959,11 @@ const squares = lua.create_coroutine(`
 `);
 
 // Generate squares from 1 to 5
+const values = [];
 let result = lua.resume(squares, 5);
-const values = [result.values[0]];
 while (result.status === "suspended") {
-  result = lua.resume(squares);
   values.push(result.values[0]);
+  result = lua.resume(squares);
 }
 console.log(values); // [1, 4, 9, 16, 25]
 ```
@@ -2535,6 +2555,20 @@ The handle's own `get`/`set` go through the metatable, so `__newindex` is visibl
 from JavaScript exactly as it is from Lua. Any metatable the table already had is
 replaced, matching Lua's `setmetatable`.
 
+The metatable can be a table reference too. That very table becomes the metatable,
+so several tables can share one, and a later change to it shows in all of them:
+
+```javascript
+const mt = lua.create_table({ __index: (t, key) => `<unset:${key}>` });
+const first = lua.create_table();
+const second = lua.create_table();
+lua.set_metatable(first, mt);
+lua.set_metatable(second, mt);
+
+mt.set("__index", () => "changed");
+console.log(first.get("a"), second.get("a")); // 'changed' 'changed'
+```
+
 ### Reference-Based Tables
 
 When a Lua table has a metatable, it is returned to JavaScript as a Proxy object
@@ -2660,6 +2694,9 @@ const point = lua.create_table({ x: 10, y: 20 });
 
 // Create with an array initializer (1-indexed in Lua)
 const list = lua.create_table([100, 200, 300]);
+
+// Copy a table another handle refers to (nested tables are shared)
+const copy = lua.create_table(point);
 ```
 
 #### Reading and Writing Fields
@@ -2723,9 +2760,9 @@ Every table becomes a `Map`, including sequences (`{"a","b"}` → `Map { 1 => "a
 round-trips: a `Map` passed back into Lua keeps its key types in this mode. A
 metatabled table is still returned as a live Proxy, in both modes.
 
-Combined with `strictConversion: true` there is nothing left to refuse, which
-makes the pair the only configuration with no silent loss **and** no refusal in
-either direction. See [LIMITATIONS.md](docs/LIMITATIONS.md) §5.
+Combined with `strictConversion: true`, what a `Map` still loses is refused: a key
+that is a table, a function or userdata, and a string key that is not valid UTF-8.
+With `binaryStrings: true` as well, the second of those is kept. See [LIMITATIONS.md](docs/LIMITATIONS.md) §5.
 
 #### Refusing Lossy Conversions — `strictConversion: true`
 
@@ -2755,8 +2792,9 @@ lua.execute_script('return {["1"]="a", [1]="b"}');
 | JS → Lua | `null`/`undefined` inside an **array** — it becomes a Lua nil, which ends the sequence there |
 | JS → Lua | `null`/`undefined` as an **object value**, or as the value of a `Map` entry — a nil removes the key rather than storing one |
 | JS → Lua | two `Map` keys with the same text — `1` and `"1"` become one string key |
-| Lua → JS | a table key that is neither string nor number — dropped, since JS cannot key an object by boolean, table or function |
-| Lua → JS | a string key and a number key with the same text — `"1"` and `1` collapse, and *which* one survives depends on table order |
+| JS → Lua | two property names that differ only in an unpaired surrogate — each becomes U+FFFD, so they become one key |
+| Lua → JS | a table key that is neither string nor number — dropped, since JS cannot key an object by boolean, table or function (a `Map` keeps a boolean) |
+| Lua → JS | a string key and a number key with the same text — `"1"` and `1` collapse, and the number key's value is the one that survives |
 
 The last three are refusals only in the default `tableAs: 'object'` mode; under
 `tableAs: 'map'` a `Map` can represent them, so there is nothing to refuse.
@@ -3385,6 +3423,7 @@ import type {
   LuaFunction,
   LuaTableHandle,
   LuaTableRef,
+  LuaValue,
   MetatableDefinition,
   PcallResult,
   SharedTable,
@@ -3430,8 +3469,8 @@ const fn = lua.execute_script<LuaFunction>(
 console.log(fn(5, 3)); // 8
 
 // Type-safe userdata
-const opts: UserdataOptions = { readable: true, writable: true };
-lua.set_userdata("player", { name: "Alice", score: 0 }, opts);
+const access: UserdataOptions = { readable: true, writable: true };
+lua.set_userdata("player", { name: "Alice", score: 0 }, access);
 
 // Type-safe userdata with methods
 const move: UserdataMethod = (self, dx, dy) => {
@@ -3445,7 +3484,7 @@ class Vec {
   constructor(public x: number, public y: number) {}
 }
 const vecClass: ClassDefinition = {
-  construct: (x, y) => new Vec(x as number, y as number),
+  construct: (x: number, y: number) => new Vec(x, y),
   readable: true,
   methods: { length: (self) => Math.hypot(self.x, self.y) },
   metamethods: { __tostring: (self) => `(${self.x}, ${self.y})` },
@@ -3987,9 +4026,13 @@ search occurs.
 
 - `name`: The module name used in `require(name)`
 - `module`: An object whose properties become the module's fields. Functions
-  become callable from Lua; other values are set directly.
+  become callable from Lua; other values are set directly. Or a table reference,
+  for a module that is that very table: `require(name)` returns it, its metatable
+  included.
 
-**Throws:** Error if the `package` library is not loaded.
+**Throws:** Error if the `package` library is not loaded, or if a table reference
+has been released or belongs to another context; TypeError if `module` is a Lua
+userdata.
 
 ### `LuaContext.add_searcher(searcher)`
 
@@ -4009,7 +4052,9 @@ library is not loaded.
 ### `LuaContext.set_print_handler(handler)`
 
 Redirects Lua `print()` and `io.write()` output to a JS handler, which receives
-the fully-formatted output text. Pass `null` to restore output to stdout.
+the fully-formatted output text. Pass `null` to restore output to stdout. What a
+script writes to a file, `io.write` after `io.output(file)` included, still goes to
+the file.
 
 **Parameters:**
 
@@ -4380,6 +4425,9 @@ passed by reference — Lua holds a handle to the original object, not a copy.
     `obj:method()` syntax. Each method receives the original JS object as its
     first argument (`self`). Methods work independently of `readable`/`writable`.
 
+**Throws:** `TypeError` if `methods` is a handle (a table handle, a coroutine or a
+Lua userdata) and not a JavaScript object.
+
 ### `LuaContext.set_metatable(name, metatable)`
 
 Sets a metatable on a Lua table, enabling operator overloading, custom indexing,
@@ -4403,13 +4451,15 @@ swallows writes is visible from JS exactly as it is from Lua.
 
 - `target`: The name of an existing global table, or a table reference
 - `metatable`: Object whose keys are metamethod names (e.g. `__add`, `__tostring`)
-  and values are either callback functions or static Lua values
+  and values are either callback functions or static Lua values. Or a table
+  reference, for a metatable that is that very table
 
 Any metatable the table already had is replaced, matching Lua's `setmetatable`.
 
 **Throws:** `TypeError` if `target` is neither a string nor a table reference, or
-if `metatable` is not an object. An `Error` if a named global does not exist or is
-not a table, or if a handle has been released or belongs to another context.
+if `metatable` is not an object or is a Lua userdata. An `Error` if a named global
+does not exist or is not a table, or if a handle has been released or belongs to
+another context.
 
 ### `LuaContext.register_class(name, definition)`
 
@@ -4438,9 +4488,11 @@ instances. Creates a global table `name` with a `new(...)` constructor.
     `false`)
 
 **Throws:** `TypeError` if `name` is not a string, `definition` is not an
-object, `definition.construct` is not a function, or `extends` is not a string.
+object, `definition.construct` is not a function, `extends` is not a string, or
+`methods`, `metamethods`, `properties` or `statics` is a handle (a table handle, a
+coroutine or a Lua userdata) and not a JavaScript object.
 An `Error` if `extends` names a class that is not registered on this context. A
-runtime error is raised if the constructor returns a non-object.
+runtime error is raised if the constructor returns a non-object or a Promise.
 
 **Note on inheritance:** each class supplies its own `construct` — the JS class
 hierarchy already decides how an instance is built, and `extends` only describes
@@ -4661,12 +4713,14 @@ handle for direct manipulation without `execute_script`.
 **Parameters:**
 
 - `initial` (optional): Initial values — a JS object for string keys, an array
-  or a `Set` for 1-indexed integer keys, or a `Map`
+  or a `Set` for 1-indexed integer keys, or a `Map`. A table reference gives a
+  shallow copy of its table, without the metatable
 
 **Returns:** `LuaTableHandle` — a live reference to the table
 
 **Throws:** TypeError if `initial` is none of these (a function, a `Date`, a
-`RegExp`, binary data, a Promise)
+`RegExp`, binary data, a Promise, a Lua userdata); Error if a table reference has
+been released or belongs to another context
 
 ### `LuaContext.get_global_ref(name)`
 
