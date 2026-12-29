@@ -1079,8 +1079,8 @@ metatabled `_G`. Nested entries — a Lua loop calling a JS callback that
 re-enters Lua — share the enclosing budget rather than restarting it, so the
 limit bounds the whole call tree. Coroutines created inside a script (including
 via `coroutine.create`) inherit the limit. Enforcement is approximate to within
-~1000 instructions (the sampling granularity of the hook). Set to `0` or omit
-for unlimited execution.
+~1000 instructions (the sampling granularity of the hook), and does not depend
+on what the context ran before. Set to `0` or omit for unlimited execution.
 
 A script can catch the error with `pcall`, once: it then has about another 1000
 instructions to finish. If it is still running after that, the run is stopped
@@ -4703,7 +4703,8 @@ source text is rejected (use `execute_script()` for source).
 JavaScript type), identical to `execute_script`.
 
 **Throws:** Error if the bytecode is invalid, corrupted, or from an incompatible
-Lua version.
+Lua version; `TypeError` if `chunkName` is given and is not a string. It is the
+name itself here, not an options object.
 
 ### `LuaContext.create_table(initial?)`
 

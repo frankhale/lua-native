@@ -89,6 +89,7 @@ const SPLIT_HELPERS = [
   'ArrayToNapi', 'TableToNapi', 'FunctionRefToNapi', 'TableRefToNapi',
   'ReadTableSource', 'HandleToCore', 'TableHandleToCore', 'SetMetatableFromHandle',
   'ReadHandleKey', 'BuiltinKindOf', 'ResultsToPromiseValue',
+  'DiagnosticField', 'ResumeWithSettlement',
 ];
 const USER_JS = new RegExp(
   'js::Get\\(|js::GetIndex\\(|js::Call\\(|js::CallWithThis\\(|js::Has\\(|js::Keys\\(|'
@@ -164,8 +165,7 @@ const WASM_COVERED = {
 const native = (site) => `As the native binding's. ${NATIVE_REENTRY_RULINGS[site]}`;
 const WASM_REENTRY_RULINGS = {
   'LuaContext::AttachToAwaitedPromise -> js::CallWithThis': native('LuaContext::AttachToAwaitedPromise -> Call'),
-  'LuaContext::SettleFinishedRun -> Resolve': native('LuaContext::SettleFinishedRun -> Resolve'),
-  'LuaContext::SettlePlainYield -> Resolve': native('LuaContext::SettlePlainYield -> Resolve'),
+  'LuaContext::SettleConverted -> Resolve': native('LuaContext::SettleConverted -> Resolve'),
   'ResolvedPromise -> Resolve': native('CoroAsyncIteratorNext -> Resolve'),
   'CoroAsyncIteratorNext -> js::Get': native('CoroAsyncIteratorNext -> Get'),
   'CoroAsyncIteratorNext -> js::CallWithThis': native('CoroAsyncIteratorNext -> Call'),
@@ -352,9 +352,10 @@ export const KEY_LEDGER = {
     isArray: '`Array.isArray`, taken at load; the shell has its own',
     from: '`Array.from`',
     prototype: '`Object.prototype` and three others, taken at load; the shell has its own',
-    getOwnPropertyDescriptor: 'as `prototype`: how a getter is taken off one',
+    getOwnPropertyDescriptor: 'as `prototype`: how a getter is taken off one, and how a thrown '
+      + 'object is told from the one node-addon-api keeps a thrown primitive in',
+    configurable: 'of such a descriptor; the shell hands over what was thrown as it is',
     toString: '`Object.prototype.toString`, likewise',
-    buffer: 'a view\'s, to tell a detached one from an empty one; the shell is told by the engine',
     length: 'a proxied array\'s, which N-API will not measure; `js::Length` reads every array\'s',
     init: 'the module export, read back to brand a context',
     set_global: 'the context\'s own public method, called by a shared table',

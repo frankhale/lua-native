@@ -583,11 +583,12 @@ const host = {
     try { return isArray(value); } catch (error) { thrown = { value: error }; return FAILED; }
   },
   // Native: BuiltinKindOf, whose reasons these are. 0 none, 1 array, 2 Map,
-  // 3 Set, 4 RegExp. The prototype and the tag can each run a trap or a getter.
+  // 3 Set, 4 RegExp, 5 none and a plain object. The prototype and the tag can
+  // each run a trap or a getter.
   builtinKind(value) {
     try {
       if (isArray(value)) return 1;
-      if (getPrototypeOf(value) === objectPrototype) return 0;
+      if (getPrototypeOf(value) === objectPrototype) return isView(value) ? 0 : 5;
       if (isInstance(value, 'Map')) return 2;
       if (isInstance(value, 'Set')) return 3;
       if (isInstance(value, 'RegExp')) return 4;

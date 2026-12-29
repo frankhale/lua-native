@@ -268,6 +268,7 @@ export const NOT_COUNTED = {
   promise_then: 'As above: `Promise.prototype.then`.',
   object_create: 'As above: `Object.create`.',
   array_is_array: 'As above: `Array.isArray`.',
+  object_descriptor: 'As above: `Object.getOwnPropertyDescriptor`.',
   known_objects_: 'One WeakMap per context, from an object Lua has as userdata to what '
     + 'the context knows about it. It keeps none of them: an entry lives exactly as long '
     + 'as the object, which belongs to the caller, and the engine does not say how many '

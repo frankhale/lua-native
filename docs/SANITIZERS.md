@@ -102,6 +102,11 @@ inherited (W3.3).
   active when this harness was built (the addon links
   `libclang_rt.tsan_osx_dynamic.dylib` and the identical flags catch a planted
   race), so the clean result is real, not inert.
+- **It runs only the tests that name a thread's work** (`async`, `worker` or
+  `cancel`) since December 28, 2026: 208 of them, 0 races. The whole suite had
+  come to hang under it. Lua raises an error by `longjmp`, over instrumented
+  frames that TSan keeps a stack of and never sees the end of, and somewhere
+  between twenty and two hundred thousand raises in one process fill that stack.
 
 ### The `test-ts-tsan` caveat (read before trusting a clean run)
 

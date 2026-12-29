@@ -402,7 +402,10 @@ Detailed design docs live in `docs/`: `ASYNC.md`, `BYTECODE.md`, `FEATURES.md`, 
   `std::uint64_t` in the core, not `size_t`** — `size_t` made them 32 bits
   wide on the WASM target. A limit is a number the caller chose, not the size
   of something in the address space
-- N-API version 8, with `NODE_ADDON_API_CPP_EXCEPTIONS` enabled
+- N-API version 8, with `NODE_ADDON_API_CPP_EXCEPTIONS` and `..._ALL` enabled: a
+  `std::exception` that reaches the edge of an N-API callback becomes a JS Error.
+  That edge is a backstop. It does not cover a Lua C frame, a finalizer or a
+  worker thread, and it does not undo a half-made change
 - Supported platform targets: **macOS arm64 and Windows x64** (`binding.gyp`
   conditions on `OS` and declares no arch list).
   A third target, browsers through WebAssembly, was added deliberately in

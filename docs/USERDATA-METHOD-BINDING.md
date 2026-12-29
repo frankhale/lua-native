@@ -504,15 +504,7 @@ int LuaRuntime::UserdataMethodCall(lua_State* L) {
 
   const char* func_name = lua_tostring(L, lua_upvalueindex(2));
 
-  lua_getfield(L, LUA_REGISTRYINDEX, "_lua_core_runtime");
-  auto* runtime = static_cast<LuaRuntime*>(lua_touserdata(L, -1));
-  lua_pop(L, 1);
-
-  if (!runtime) {
-    lua_pushstring(L, "LuaRuntime not found in registry");
-    lua_error(L);
-    return 0;
-  }
+  auto* runtime = detail::OwningRuntime(L);  // from the thread's extra space
 
   const auto it = runtime_->host_functions_.find(func_name ? func_name : "");
   if (it == runtime_->host_functions_.end()) {

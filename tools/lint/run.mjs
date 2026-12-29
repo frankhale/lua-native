@@ -133,6 +133,7 @@ function compileFlags() {
     '-fexceptions',
     '-DNAPI_VERSION=8',
     '-DNODE_ADDON_API_CPP_EXCEPTIONS',
+    '-DNODE_ADDON_API_CPP_EXCEPTIONS_ALL',
     '-DNODE_ADDON_API_DISABLE_DEPRECATED',
     '-DLUA_STATIC',
     '-D_DARWIN_C_SOURCE',

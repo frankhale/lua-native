@@ -517,6 +517,8 @@ struct AddonData {
   Napi::FunctionReference promise_then;
   Napi::FunctionReference object_create;
   Napi::FunctionReference array_is_array;
+  Napi::FunctionReference object_descriptor;  // Object.getOwnPropertyDescriptor
+  std::string thrown_primitive_key;           // see ThrownValue
 };
 
 class LuaContext final : public Napi::ObjectWrap<LuaContext> {
@@ -824,13 +826,13 @@ public:
     //
     // The membership question is therefore no longer answered here. The
     // predicate stated above is computed over this whole file by
-    // `callScopeClassification()` in `tools/invariants.mjs`, and the answer is
-    // frozen in `tools/invariants.expected.json`, so a function that changes
+    // `callScopeClassification()` in `tools/invariants/invariants.mjs`, and the answer is
+    // frozen in `tools/invariants/expected.json`, so a function that changes
     // class — or a new one that arrives with no scope — turns
     // `tests/ts/invariants.spec.ts` red instead of quietly joining a list.
     //
     // Read the prose above for *why* each current member is inert; read
-    // `node tools/check-invariants.mjs` for *who the members are*. When those
+    // `npm run check-invariants` for *who the members are*. When those
     // two disagree, the generated one is right — that is the whole point, and
     // it is what three passes of repairing this enumeration by hand bought.
     struct CallScope {
@@ -1080,6 +1082,8 @@ private:
     // re-checks AsyncRunSuperseded between the marshal — which runs user JS —
     // and the settle (CR-16 F1); keep that order when touching any of them.
     void SettlePlainYield(const lua_core::AsyncStepResult& step);
+    void SettleConverted(uint64_t gen, const Napi::Promise::Deferred& deferred,
+                         const Napi::Value& resolved, const Napi::Value& failure);
     void AttachToAwaitedPromise();
     void SettleFinishedRun(const lua_core::AsyncStepResult& step);
     void RecordCoroutineStatus(Napi::Object coro, lua_core::CoroutineStatus status) const;
@@ -1088,6 +1092,8 @@ private:
     void DriveAsync(const std::vector<lua_core::LuaPtr>& args, bool is_error,
                     const char* arg_role = "resume value");
     Napi::Value OnAwaitSettled(const Napi::Value& value, bool is_error, uint64_t gen);
+    void ResumeWithSettlement(const Napi::Value& value, bool is_error, uint64_t gen);
+    void FailAsyncRun(uint64_t gen, const std::exception& e);
     void FinishAsync();
 
     // --- The async-run liveness guard (the H2 re-check) -----------------------

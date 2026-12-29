@@ -34,7 +34,9 @@ export const KINDS = [
   },
   {
     id: 'throw_error_hostile_message',
-    signature: /PROBE-BOOM-nested|outer|threw an exception|Error/i,
+    // The object that was thrown arrives. Where only its text can, the text says
+    // that it could not be read; a getter's own error does not take its place.
+    signature: /outer|threw an exception|Error|could not be converted to a string/i,
     describe: 'throw an Error whose .message getter throws',
     // CR-16 listed "a getter on a thrown Error's name" as an injection site.
     // Here it is a throw kind: the *second* exception is raised while the first
