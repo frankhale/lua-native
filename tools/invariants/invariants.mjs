@@ -68,6 +68,8 @@ const SPLIT_HELPERS = [
   'ReadClassExtends', 'ReadClassMetamethods', 'ReadClassStatics',        // RegisterClass
   'ReadClassProperties', 'ReadClassMethods', 'BuildClassStatics',
   'ReadEnvironmentOptions',                                              // CreateEnvironment
+  'DiagnosticField',                                                     // StageJsError
+  'ResumeWithSettlement',                                                // OnAwaitSettled
   'ResolveAsyncCallTarget',                                              // CallAsync
   'AttachToAwaitedPromise',                                              // DriveAsync
   'ReleaseObjectHandle',                                                 // Release

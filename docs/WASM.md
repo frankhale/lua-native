@@ -109,7 +109,7 @@ made yet.
 | `String(fn)` of a function the binding hands out is `[native code]` without the function's name | The text is the engine's own. A module can make a function whose source is hidden, or one whose name shows, and not both. V8 leaves the name out; JavaScriptCore writes `ProxyObject`. |
 | `string.pack`'s native sizes, the sign of a printed NaN and the rounding of `%.0a` are the platform's | The target is 32-bit, so `l`, `L`, `T` and the length that `s` writes take 4 bytes where the macOS build's take 8. Give a width (`i8`, `s8`) to data that crosses targets. Its C library prints a negative NaN as `-nan`, where macOS's prints `nan`, and rounds a tie in `%.0a` to the even digit: 1.5 is `0x2p+0`, not `0x1p+0`. |
 | The last digit of `^`, `math.exp`, `math.log` and the trigonometric functions is the C library's | IEEE 754 does not fix it, and two libraries round it differently. Over 4,000 arguments each, no result was more than two units in the last place from the macOS build's. `+`, `-`, `*`, `/`, `//`, `%`, `math.sqrt` and `math.fmod` are exact, and equal on both. |
-| All contexts together have 2 GB of memory | A 32-bit module cannot address more than 4 GB, and Emscripten's default ceiling, which this one is built with, is 2. Past it a script gets the ordinary "not enough memory", which `pcall` sees, and the context carries on. The native binding has no such ceiling: it builds a string of 2 GB and refuses only to hand it to JavaScript. |
+| All contexts together have 2 GB of memory | A 32-bit module cannot address more than 4 GB, and Emscripten's default ceiling, which this one is built with, is 2. Past it a script gets the ordinary "not enough memory", which `pcall` sees, and the context carries on. For a string longer than 32 bits can count, it is Lua's "resulting string too large". The native binding has no such ceiling: it builds a string of 2 GB and refuses only to hand it to JavaScript. |
 | The longest string that can reach JavaScript is counted in characters, not bytes | The limit is V8's, and about 512 million in Node on both. N-API holds the UTF-8 to it, the browser's `TextDecoder` the text that comes out, so 600 MB of `€` signs (200 million characters) arrives here and is refused natively. ASCII has one byte to a character and is refused at the same length on both, in the same words. |
 
 **This table is read by a program.** `tools/wasm-ledger.mjs` parses the rows
@@ -231,13 +231,13 @@ The output is in `build-wasm/` and not `build/` because `node-gyp rebuild`
 deletes `build/`. Like `prebuilds/`, it is gitignored: the three web files are
 built locally and published, never committed.
 
-Sizes of what ships, release build of December 24, 2026:
+Sizes of what ships, release build of December 28, 2026:
 
 | File | Bytes | gzip -9 |
 |---|---|---|
-| `lua-native-core.wasm` | 801,282 | 268,306 |
-| `lua-native-core.mjs` | 100,165 | 26,146 |
-| `lua-native.mjs` | 57,730 | 18,081 |
+| `lua-native-core.wasm` | 833,808 | 280,442 |
+| `lua-native-core.mjs` | 100,314 | 26,181 |
+| `lua-native.mjs` | 57,578 | 18,066 |
 
 The glue contains no `eval` and no `new Function`.
 

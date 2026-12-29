@@ -68,7 +68,9 @@ export type LuaValue =
  * 1. **`null` and `undefined` inside an array truncate the sequence.** Both
  *    convert to Lua `nil`, and a `nil` at index *i* ends the sequence there —
  *    so `[1, null, 3, 4]` becomes a table where `#t` is `1`, `ipairs` yields one
- *    element and `table.concat` returns `"1"`. The later values are *not* lost:
+ *    element and `table.concat` returns `"1"`. (Lua lets `#t` answer either side
+ *    of a hole, so for another array it can be the full length; `ipairs` always
+ *    stops at the first.) The later values are *not* lost:
  *    `t[3]` and `t[4]` still hold `3` and `4`, and `pairs` sees all three
  *    entries. It is only the sequence that is broken, which is the awkward part
  *    — nothing looks missing if you index, and almost everything is missing if
@@ -1522,6 +1524,8 @@ export interface LuaContext {
    * @param chunkName Optional name for error messages. Default: "bytecode"
    * @returns The result of executing the bytecode
    * @throws Error if the bytecode is invalid, corrupted, or from an incompatible Lua version
+   * @throws TypeError If `chunkName` is given and is not a string. It is the name
+   *   itself here, not an options object
    * @example
    * const bytecode = lua.compile('return 42');
    * const result = lua.load_bytecode<number>(bytecode); // 42
@@ -2535,7 +2539,9 @@ export interface LuaInitOptions {
    * access to a metatabled `_G`. Enforcement is approximate: a run can go ~1000
    * instructions past the limit (the hook's sampling granularity), and one that
    * uses coroutines a few thousand. It is not stopped before the limit, unless it
-   * uses more than eight threads.
+   * uses more than eight threads. What ran before makes no difference: a run on
+   * one Lua thread that is stopped is stopped every time, unless a
+   * {@link LuaContext.set_hook} hook is counting instructions as well.
    *
    * **Nested entries share the enclosing budget.** A Lua loop whose body calls
    * a JS callback that re-enters Lua does not restart the counter, so the limit

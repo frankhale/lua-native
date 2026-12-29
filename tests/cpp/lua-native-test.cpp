@@ -4,11 +4,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
@@ -5889,6 +5891,119 @@ TEST(LuaRuntimeConversion, SurvivesAsTextIsValidUtf8) {
   EXPECT_FALSE(LuaRuntime::SurvivesAsText("\xED\xA0\x80"));  // a surrogate
   EXPECT_FALSE(LuaRuntime::SurvivesAsText("caf\xC3"));        // cut short
 }
+
+// --- running out of C++ memory ---
+//
+// `maxMemory` bounds Lua's allocator only; what the core allocates for itself is
+// operator new's. A failure there is a C++ exception, and one that starts inside a
+// Lua C function must become a Lua error before it reaches the frame's edge: Lua is
+// C, so past that edge it goes by every pcall on its way out.
+
+namespace {
+// The allocation of this thread to fail, counted down. 0 is none.
+thread_local int fail_allocation_in = 0;
+
+// Not under a sanitizer, which has an operator new of its own.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define LUA_NATIVE_TEST_SANITIZED 1
+#endif
+#elif defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define LUA_NATIVE_TEST_SANITIZED 1
+#endif
+}  // namespace
+
+#ifndef LUA_NATIVE_TEST_SANITIZED
+void* operator new(const std::size_t size) {
+  if (fail_allocation_in > 0 && --fail_allocation_in == 0) throw std::bad_alloc();
+  if (void* block = std::malloc(size > 0 ? size : 1)) return block;
+  throw std::bad_alloc();
+}
+void operator delete(void* block) noexcept { std::free(block); }
+void operator delete(void* block, std::size_t) noexcept { std::free(block); }
+
+namespace {
+// Runs `expression` under a pcall once for each allocation it makes, with that one
+// failing, and expects the script to go on after the pcall every time.
+void ExpectEveryFailureIsALuaError(LuaRuntime& rt, const std::string& expression) {
+  rt.RegisterFunction("arm", [](const std::vector<LuaPtr>& args) -> LuaPtr {
+    auto nothing = std::make_shared<LuaValue>(LuaValue::nil());
+    fail_allocation_in = static_cast<int>(std::get<int64_t>(args[0]->value));
+    return nothing;
+  });
+  const std::string script = "local n = ...; arm(n); local ok, e = pcall(" + expression +
+                             "); reached = true; return ok, tostring(e)";
+  int failures = 0;
+  for (int n = 1; n <= 200; ++n) {
+    (void)rt.ExecuteScript("reached = false");
+    ScriptResult result;
+    bool escaped = false;
+    try {
+      result = rt.ExecuteScript("return (function(...) " + script + " end)(" +
+                                std::to_string(n) + ")");
+    } catch (const std::bad_alloc&) {
+      escaped = true;
+    }
+    const bool failed = fail_allocation_in == 0;
+    fail_allocation_in = 0;
+    const LuaPtr reached = rt.GetGlobal("reached");
+    EXPECT_TRUE(std::get<bool>(reached->value)) << expression << ", allocation " << n
+                                                << (escaped ? " left ExecuteScript" : "");
+    if (!failed) break;  // it makes no more than n - 1
+    ++failures;
+  }
+  EXPECT_GT(failures, 0) << expression;
+}
+}  // namespace
+
+TEST(LuaRuntimeOutOfMemory, HostCallArgumentsRaiseInLua) {
+  LuaRuntime rt(AllLibrariesConfig());
+  rt.RegisterFunction("count", [](const std::vector<LuaPtr>& args) -> LuaPtr {
+    return std::make_shared<LuaValue>(LuaValue::from(static_cast<int64_t>(args.size())));
+  });
+  ExpectEveryFailureIsALuaError(rt, "count, 1, 2, 3, 'four'");
+}
+
+TEST(LuaRuntimeOutOfMemory, ReadFormatsRaiseInLua) {
+  LuaRuntime rt(AllLibrariesConfig());
+  ASSERT_TRUE(rt.SetInputHandler(
+      [](const LuaPtr&) -> std::optional<std::string> { return "12"; }));
+  ExpectEveryFailureIsALuaError(rt, "io.read, 'n', 'l'");
+}
+
+TEST(LuaRuntimeOutOfMemory, ANamedFileIsClosed) {
+  const std::string path =
+      (std::filesystem::temp_directory_path() / "lua-native-test-named-file.lua").string();
+  std::ofstream(path) << "return 1 -- " << std::string(20000, 'x');
+  const LuaRuntime rt;
+  // A new file gets the lowest number that is free.
+  const auto next_descriptor = [&path] {
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+#ifdef _WIN32
+    const int number = _fileno(file);
+#else
+    const int number = fileno(file);
+#endif
+    (void)std::fclose(file);
+    return number;
+  };
+
+  const int before = next_descriptor();
+  int failures = 0;
+  for (int n = 1; n <= 20; ++n) {
+    fail_allocation_in = n;
+    try {
+      (void)rt.CompileFile(path, false, "=named");
+    } catch (const std::bad_alloc&) {
+      ++failures;
+    }
+    fail_allocation_in = 0;
+  }
+  EXPECT_GT(failures, 0);
+  EXPECT_EQ(next_descriptor(), before);
+  std::filesystem::remove(path);
+}
+#endif  // LUA_NATIVE_TEST_SANITIZED
 
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);

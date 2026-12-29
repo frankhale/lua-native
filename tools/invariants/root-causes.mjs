@@ -79,8 +79,7 @@ export const NATIVE_REENTRY_RULINGS = {
     'Must not hold a claim: a `then` may settle on the spot, and that settlement drives the '
     + 'coroutine on from inside this call. What follows asks `AsyncRunSuperseded` first, and the '
     + 'context is rooted by every caller.',
-  'LuaContext::SettleFinishedRun -> Resolve': AFTER_THE_RUN,
-  'LuaContext::SettlePlainYield -> Resolve': AFTER_THE_RUN,
+  'LuaContext::SettleConverted -> Resolve': AFTER_THE_RUN,
   'CoroAsyncIteratorNext -> Resolve':
     'Settles with a `{ value, done }` made here, and returns.',
   'CoroAsyncIteratorNext -> Get':
@@ -95,6 +94,14 @@ export const NATIVE_REENTRY_RULINGS = {
   'PrototypeGetter -> Get': 'As `InitModule`, which is its only caller.',
   'PrototypeGetter -> Call': 'As its `Get`.',
   'PrototypeMethod -> Get': 'As `PrototypeGetter`.',
+  'ThrownPrimitiveKey -> Get': 'As `InitModule`, which is its only caller.',
+  'ThrownPrimitiveKey -> GetPropertyNames': 'As its `Get`.',
+  'ThrownValue -> Call':
+    'Asks a thrown object about one of its keys, so a Proxy\'s trap runs. The operation has '
+    + 'failed by then: every caller raises, rejects with or stores the answer and goes on to '
+    + 'nothing that needs the state, but for two. `RaiseInLua` stages it for a run that is '
+    + 'under way, and a run is a claim. `reset()` keeps it, holding its own.',
+  'ThrownValue -> Get': 'Reads the descriptor that the `Call` answered with, a plain object.',
   'JsThrowMessage -> ToString()':
     'Reached unclaimed from two places. A shared table\'s push, after the subscriber\'s own '
     + '`set_global` has returned. And `CaughtValue`, which asks only when what was thrown is not '

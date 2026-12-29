@@ -670,7 +670,7 @@ int LuaRuntime::LuaCallHostFunction(lua_State* L) {
 ```
 
 This is a minimal, surgical change. The host function dispatch already retrieves
-the `LuaRuntime*` from the registry, so checking the flag adds negligible
+the `LuaRuntime*` of the calling thread, so checking the flag adds negligible
 overhead.
 
 ### Step 2: N-API Layer — Busy Flag (Done)

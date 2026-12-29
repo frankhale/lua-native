@@ -60,7 +60,10 @@ enum class ObjectKind : int {
 };
 
 // Native: BuiltinKind. What converts by its contents rather than its properties.
-enum class BuiltinKind : int { None = 0, Array = 1, Map = 2, Set = 3, RegExp = 4 };
+// `Plain` is a None whose prototype is Object.prototype, so that ObjectKindOf, which
+// costs a thrown exception or two for anything that is neither a buffer nor a Date,
+// need not be asked about nearly every object there is.
+enum class BuiltinKind : int { None = 0, Array = 1, Map = 2, Set = 3, RegExp = 4, Plain = 5 };
 
 enum class ErrorType : int { Error = 0, TypeError = 1, RangeError = 2 };
 

@@ -285,6 +285,8 @@ struct LuaWorkerRun {
   // **No native counterpart.** What Execute leaves for the completion, and, for
   // a run that can be suspended, the stack it has to itself (src/wasm/suspend.h).
   bool suspendable = false;
+  // Not a vector, which would write to the whole of it for every run.
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
   std::unique_ptr<char[]> stack;
   lua_core::ScriptResult result;
   std::optional<std::string> failure;
@@ -539,6 +541,8 @@ class LuaContext final {
   val ResumeCoroutineObjectAsync(const val& coro_obj, const std::vector<val>& args_js,
                                  const val& self, bool iterating = false);
   val OnAwaitSettled(const val& value, bool is_error, uint64_t gen);
+  void ResumeWithSettlement(const val& value, bool is_error, uint64_t gen);
+  void FailAsyncRun(uint64_t gen, const std::exception& e);
   void ClearBusy();
 
  private:
@@ -597,7 +601,7 @@ class LuaContext final {
   val LuaErrorToJsValue(const std::string& fallback);
   val TakeJsError(int64_t id, const std::string& fallback);
   [[noreturn]] void RaiseInLua(const js::JsError& e, const lua_core::LuaRuntime* owner = nullptr);
-  [[noreturn]] void RefusePromise(const val& promise, const std::string& source) const;
+  [[noreturn]] static void RefusePromise(const val& promise, const std::string& source);
   lua_core::LuaRuntime::Function CreateJsCallbackWrapper(const std::string& name);
   std::vector<val> CallbackArgs(const std::vector<lua_core::LuaPtr>& args);
   lua_core::LuaRuntime::Function CreateConstructorWrapper(
@@ -634,6 +638,8 @@ class LuaContext final {
   void DriveAsync(const std::vector<lua_core::LuaPtr>& args, bool is_error,
                   const char* arg_role = "resume value");
   void SettlePlainYield(const lua_core::AsyncStepResult& step);
+  void SettleConverted(uint64_t gen, const Deferred& deferred, const val& resolved,
+                       const std::optional<val>& failure);
   void AttachToAwaitedPromise();
   void SettleFinishedRun(const lua_core::AsyncStepResult& step);
   static void RecordCoroutineStatus(const val& coro, lua_core::CoroutineStatus status);

@@ -27,7 +27,14 @@ const door = broken ? { run: CONTROLS[broken] } : DOORS.find((d) => d.id === doo
 const action = ACTIONS.find((a) => a.id === actionId);
 if (!door?.run || !action) process.exit(2);
 
-const text = (error) => String(error?.message ?? error).split('\n')[0].slice(0, 220);
+// What a door threw may be the object it was given, with a getter that throws.
+const text = (error) => {
+  try {
+    return String(error?.message ?? error).split('\n')[0].slice(0, 220);
+  } catch {
+    return 'something thrown whose message cannot be read';
+  }
+};
 const render = (value) => JSON.stringify(value, (_k, v) => {
   if (typeof v === 'function') return 'a function';
   if (Array.isArray(v) && v.length > 5) return `${v.length} items`;

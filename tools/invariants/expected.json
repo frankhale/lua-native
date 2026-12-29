@@ -2,6 +2,10 @@
   "callscope-classification": {
     "NewBareObject": "NO_SCOPE",
     "IsArray": "NO_SCOPE",
+    "ThrownPrimitiveKey": "NO_SCOPE",
+    "ThrownValue": "NO_SCOPE",
+    "DiagnosticField": "NO_SCOPE",
+    "RejectionText": "NO_SCOPE",
     "SwallowRejection": "NO_SCOPE",
     "IsInstanceOfGlobal": "NO_SCOPE",
     "Accepts": "NO_SCOPE",
@@ -91,6 +95,7 @@
     "LuaContext::SettleFinishedRun": "NO_SCOPE",
     "LuaContext::DriveAsync": "NO_SCOPE",
     "LuaContext::OnAwaitSettled": "NO_SCOPE",
+    "LuaContext::ResumeWithSettlement": "NO_SCOPE",
     "LuaContext::Abort": "SCOPE_NO_USER_JS",
     "LuaContext::Pcall": "NO_SCOPE",
     "LuaContext::ReleaseObjectHandle": "NO_SCOPE",
@@ -183,20 +188,20 @@
   },
   "assertion-strength": {
     "spec files scanned": "invariants.spec.ts, lua-native.spec.ts",
-    "toThrow assertions examined": 661,
+    "toThrow assertions examined": 666,
     "negative (.not) — exempt by design": 47,
     "BARE positive assertions": 0
   },
   "exception-surface": {
-    "throw sites (binding)": 53,
+    "throw sites (binding)": 54,
     "throw sites (core)": 54,
-    "catch sites (binding)": 113,
+    "catch sites (binding)": 118,
     "catch sites (core)": 42,
     "RunProtected calls (core)": 47,
     "lua_pcall calls (core)": 16
   },
   "scanner-coverage": {
-    "binding: functions found": 260,
+    "binding: functions found": 270,
     "binding: Napi::Value SymbolIteratorKey(Napi::Env env);": "declaration",
     "binding: LuaTableRefData* TableRefDataFrom(const Napi::Value& value);": "declaration",
     "binding: LuaFunctionData* LuaFunctionDataFrom(const Napi::Value& value);": "declaration",
@@ -254,8 +259,6 @@
     "LuaContext::GC -> GarbageCollectParam": "GUARDED",
     "LuaContext::GC -> GarbageCollect": "GUARDED",
     "LuaContext::ExecuteAsync -> CreateCoroutineFromScript": "GUARDED",
-    "LuaContext::ResolveAsyncCallTarget -> GetGlobalPath": "GUARDED",
-    "LuaContext::ResolveAsyncCallTarget -> GetGlobal": "GUARDED",
     "LuaContext::CloseAbandonedThread -> CloseCoroutine": "GUARDED",
     "LuaContext::Abort -> RequestAbort": "GUARDED",
     "LuaContext::ReplayRuntimeSettings -> GarbageCollectParam": "GUARDED",
@@ -278,6 +281,7 @@
     "LuaContext::DetachRuntimeHandlers -> SetOutputHandler": "JUSTIFIED_FALSE_POSITIVE",
     "LuaContext::RegisterUserdataMethods -> SetUserdataMethodTable": "CONTAINED_BY_CALLERS(2)",
     "LuaContext::ReadTableSource -> CreateTableCopy": "CONTAINED_BY_CALLERS(1)",
+    "LuaContext::ResolveAsyncCallTarget -> GetGlobal+GetGlobalPath": "CONTAINED_BY_CALLERS(1)",
     "LuaContext::InstallPrintHandler -> SetOutputHandler": "CONTAINED_BY_CALLERS(3)",
     "LuaContext::InstallReadHandler -> SetInputHandler": "CONTAINED_BY_CALLERS(2)",
     "LuaContext::InstallFileReader -> SetFileReader": "CONTAINED_BY_CALLERS(2)"
@@ -399,6 +403,7 @@
     "retains: map_size": "LEDGERED",
     "retains: object": "LEDGERED",
     "retains: object_create": "LEDGERED",
+    "retains: object_descriptor": "LEDGERED",
     "retains: object_prototype": "LEDGERED",
     "retains: object_to_string": "LEDGERED",
     "retains: print_handler_": "COVERED: handlers",
@@ -421,7 +426,7 @@
     "retains: weak_map_set": "LEDGERED",
     "retains: registered_classes_": "COVERED BEYOND THE COMPUTED UNIVERSE: classes — holds names of references held elsewhere, which no type-directed scan derives",
     "retains: ud_method_fns_": "COVERED BEYOND THE COMPUTED UNIVERSE: userdataMethods — holds names of references held elsewhere, which no type-directed scan derives",
-    "F. retaining members": 41,
+    "F. retaining members": 42,
     "F. binding-balance containers": 13,
     "F. members covered beyond the universe": 2,
     "F. retaining members UNCLASSIFIED": 0
@@ -445,8 +450,8 @@
     "LuaContext::CreateJsCallbackWrapper -> RequestAwaitYield": "UNCHECKED",
     "LuaContext::DriveAsync -> ResumeAsyncStep": "UNCHECKED",
     "LuaContext::DriveAsync -> IsCancelRequested": "UNCHECKED",
-    "LuaContext::OnAwaitSettled -> HasPendingErrorValue": "UNCHECKED",
-    "LuaContext::OnAwaitSettled -> TakePendingErrorValue": "UNCHECKED",
+    "LuaContext::ResumeWithSettlement -> HasPendingErrorValue": "UNCHECKED",
+    "LuaContext::ResumeWithSettlement -> TakePendingErrorValue": "UNCHECKED",
     "LuaContext::CloseAbandonedThread -> CloseCoroutine": "UNCHECKED",
     "LuaContext::FinishAsync -> SetAwaitDriverMode": "UNCHECKED",
     "LuaContext::FinishAsync -> SetAwaitDriverThread": "UNCHECKED",
@@ -497,8 +502,8 @@
     "UNCLAIMED": 0
   },
   "reentry-guarding": {
-    "user JS sites": 218,
-    "user JS sites no claim covers": 20,
+    "user JS sites": 217,
+    "user JS sites no claim covers": 23,
     "CoroAsyncIteratorNext -> Call": "RULED via CoroAsyncIteratorNext",
     "CoroAsyncIteratorNext -> Get": "RULED via CoroAsyncIteratorNext",
     "CoroAsyncIteratorNext -> Resolve": "RULED via CoroAsyncIteratorNext",
@@ -509,8 +514,7 @@
     "JsThrowMessage -> ToString()": "RULED via AddSearchPath, AddSearcher, CallAsync, CoroAsyncIteratorNext, ExecuteAsync, GetGlobalRef, GetStack, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync, Set, SetFileReader, SetPrintHandler, SetReadHandler, Sync, TableHandleGet, TableHandleGetRef, TableHandleHas, TableHandleIPairs, TableHandleKeys, TableHandleLength, TableHandlePairs, TableHandleSet, TableHandleSymbolIterator, TableIteratorNext, TableRefDeletePropertyTrap, TableRefGetOwnPropertyDescriptorTrap, TableRefGetTrap, TableRefHasTrap, TableRefOwnKeysTrap, TableRefSetTrap",
     "LuaContext::AttachToAwaitedPromise -> Call": "RULED via CallAsync, CoroAsyncIteratorNext, ExecuteAsync, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync",
     "LuaContext::Pcall -> Call": "RULED via Pcall",
-    "LuaContext::SettleFinishedRun -> Resolve": "RULED via CallAsync, CoroAsyncIteratorNext, ExecuteAsync, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync",
-    "LuaContext::SettlePlainYield -> Resolve": "RULED via CallAsync, CoroAsyncIteratorNext, ExecuteAsync, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync",
+    "LuaContext::SettleConverted -> Resolve": "RULED via CallAsync, CoroAsyncIteratorNext, ExecuteAsync, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync",
     "PrototypeGetter -> Call": "RULED via InitModule",
     "PrototypeGetter -> Get": "RULED via InitModule",
     "PrototypeMethod -> Get": "RULED via InitModule",
@@ -518,11 +522,15 @@
     "SharedTable::PushValue -> Call": "RULED via Set, Sync",
     "SharedTable::PushValue -> Get": "RULED via Set, Sync",
     "TableRefGetTrap -> Get": "RULED via TableRefGetTrap",
+    "ThrownPrimitiveKey -> Get": "RULED via InitModule",
+    "ThrownPrimitiveKey -> GetPropertyNames": "RULED via InitModule",
+    "ThrownValue -> Call": "RULED via AddSearchPath, AddSearcher, CallAsync, CoroAsyncIteratorNext, ExecuteAsync, GetGlobalRef, GetStack, OnAwaitRejectStatic, OnAwaitResolveStatic, Pcall, ResumeAsync, Set, SetFileReader, SetPrintHandler, SetReadHandler, Sync, TableHandleGet, TableHandleGetRef, TableHandleHas, TableHandleIPairs, TableHandleKeys, TableHandleLength, TableHandlePairs, TableHandleSet, TableHandleSymbolIterator, TableIteratorNext, TableRefDeletePropertyTrap, TableRefGetOwnPropertyDescriptorTrap, TableRefGetTrap, TableRefHasTrap, TableRefOwnKeysTrap, TableRefSetTrap",
+    "ThrownValue -> Get": "RULED via AddSearchPath, AddSearcher, CallAsync, CoroAsyncIteratorNext, ExecuteAsync, GetGlobalRef, GetStack, OnAwaitRejectStatic, OnAwaitResolveStatic, Pcall, ResumeAsync, Set, SetFileReader, SetPrintHandler, SetReadHandler, Sync, TableHandleGet, TableHandleGetRef, TableHandleHas, TableHandleIPairs, TableHandleKeys, TableHandleLength, TableHandlePairs, TableHandleSet, TableHandleSymbolIterator, TableIteratorNext, TableRefDeletePropertyTrap, TableRefGetOwnPropertyDescriptorTrap, TableRefGetTrap, TableRefHasTrap, TableRefOwnKeysTrap, TableRefSetTrap",
     "TrySetField -> Call": "RULED via Set",
     "runs started, driven or ended": 25
   },
   "raising-calls": {
-    "raising calls": 363,
+    "raising calls": 344,
     "Lua C frames": 46,
     "LuaRuntime::OpenState -> lua_tostring": "RULED via LuaRuntime",
     "a loop that leaves values: LuaRuntime::ReadThroughInputHandler": "RESERVED BY LuaIoRead",
@@ -535,13 +543,15 @@
     "meters opened": 12
   },
   "wasm:scanner-coverage": {
-    "wasm binding: functions found": 244,
+    "wasm binding: functions found": 250,
     "wasm binding: LuaThreadData* TaggedThreadData(const val& owner);": "declaration",
     "wasm binding: unattributed": 0,
     "wasm js layer: functions found": 62,
     "wasm js layer: unattributed": 0
   },
   "wasm:callscope-classification": {
+    "DiagnosticField": "NO_SCOPE",
+    "RejectionText": "NO_SCOPE",
     "ReadHandleKey": "NO_SCOPE",
     "TableRefDataFrom": "NO_SCOPE",
     "TableRefGetTrap": "SCOPE_LATE",
@@ -623,6 +633,7 @@
     "LuaContext::SettleFinishedRun": "NO_SCOPE",
     "LuaContext::DriveAsync": "NO_SCOPE",
     "LuaContext::OnAwaitSettled": "NO_SCOPE",
+    "LuaContext::ResumeWithSettlement": "NO_SCOPE",
     "LuaContext::Abort": "SCOPE_NO_USER_JS",
     "LuaContext::CreateCoroutine": "SCOPE_FIRST",
     "LuaContext::ResumeCoroutine": "SCOPE_NO_USER_JS",
@@ -683,7 +694,7 @@
   },
   "wasm:exception-surface": {
     "throw sites (wasm binding)": 45,
-    "catch sites (wasm binding)": 110,
+    "catch sites (wasm binding)": 113,
     "throw sites (wasm js layer)": 1,
     "catch sites (wasm js layer)": 2,
     "RejectIfBusy() call sites (wasm binding)": 42
@@ -730,8 +741,6 @@
     "LuaContext::SetMetatable -> SetTableRefMetatable": "GUARDED",
     "LuaContext::SetMetatable -> SetGlobalMetatable": "GUARDED",
     "LuaContext::ExecuteAsync -> CreateCoroutineFromScript": "GUARDED",
-    "LuaContext::ResolveAsyncCallTarget -> GetGlobalPath": "GUARDED",
-    "LuaContext::ResolveAsyncCallTarget -> GetGlobal": "GUARDED",
     "LuaContext::CloseAbandonedThread -> CloseCoroutine": "GUARDED",
     "LuaContext::Abort -> RequestAbort": "GUARDED",
     "LuaContext::CloseCoroutine -> CloseCoroutine": "GUARDED",
@@ -760,6 +769,7 @@
     "LuaContext::InstallPrintHandler -> SetOutputHandler": "CONTAINED_BY_CALLERS(3)",
     "LuaContext::ReadTableSource -> CreateTableCopy": "CONTAINED_BY_CALLERS(1)",
     "LuaContext::RegisterUserdataMethods -> SetUserdataMethodTable": "CONTAINED_BY_CALLERS(2)",
+    "LuaContext::ResolveAsyncCallTarget -> GetGlobal+GetGlobalPath": "CONTAINED_BY_CALLERS(1)",
     "LuaContext::InstallReadHandler -> SetInputHandler": "CONTAINED_BY_CALLERS(2)",
     "LuaContext::InstallFileReader -> SetFileReader": "CONTAINED_BY_CALLERS(2)"
   },
@@ -804,8 +814,8 @@
     "UNCHECKED": 36
   },
   "wasm:reentry-guarding": {
-    "user JS sites": 193,
-    "user JS sites no claim covers": 13,
+    "user JS sites": 190,
+    "user JS sites no claim covers": 12,
     "Args::Args -> js::Length": "RULED via Args, HandleEntry, Thunk",
     "CoroAsyncIteratorNext -> js::CallWithThis": "RULED via CoroAsyncIteratorNext",
     "CoroAsyncIteratorNext -> js::Get": "RULED via CoroAsyncIteratorNext",
@@ -815,8 +825,7 @@
     "CoroStepToIterResult -> js::ToString": "RULED via CoroAsyncNextMap",
     "LuaContext::AttachToAwaitedPromise -> js::CallWithThis": "RULED via CallAsync, CoroAsyncIteratorNext, ExecuteAsync, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync",
     "LuaContext::Pcall -> js::Call": "RULED via Pcall",
-    "LuaContext::SettleFinishedRun -> Resolve": "RULED via CallAsync, CoroAsyncIteratorNext, ExecuteAsync, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync",
-    "LuaContext::SettlePlainYield -> Resolve": "RULED via CallAsync, CoroAsyncIteratorNext, ExecuteAsync, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync",
+    "LuaContext::SettleConverted -> Resolve": "RULED via CallAsync, CoroAsyncIteratorNext, ExecuteAsync, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync",
     "ResolvedPromise -> Resolve": "RULED via CoroAsyncIteratorNext",
     "TableRefGetTrap -> js::Get": "RULED via TableRefGetTrap",
     "runs started, driven or ended": 25
@@ -865,7 +874,7 @@
     "key read only by the native binding: Symbol": "LEDGERED",
     "key read only by the native binding: WeakMap": "LEDGERED",
     "key read only by the native binding: asyncIterator": "LEDGERED",
-    "key read only by the native binding: buffer": "LEDGERED",
+    "key read only by the native binding: configurable": "LEDGERED",
     "key read only by the native binding: create": "LEDGERED",
     "key read only by the native binding: from": "LEDGERED",
     "key read only by the native binding: getOwnPropertyDescriptor": "LEDGERED",
@@ -876,8 +885,8 @@
     "key read only by the native binding: prototype": "LEDGERED",
     "key read only by the native binding: set_global": "LEDGERED",
     "key read only by the native binding: toString": "LEDGERED",
-    "property keys read: native binding": 55,
-    "property keys read: wasm binding": 36,
+    "property keys read: native binding": 52,
+    "property keys read: wasm binding": 33,
     "function only in the native binding: Accepts": "frozen",
     "function only in the native binding: ArrayLength": "frozen",
     "function only in the native binding: AsSharedTable": "frozen",
@@ -890,6 +899,7 @@
     "function only in the native binding: DefineHiddenProp": "frozen",
     "function only in the native binding: ErrorText": "frozen",
     "function only in the native binding: GetField": "frozen",
+    "function only in the native binding: HeldBy": "frozen",
     "function only in the native binding: InitModule": "frozen",
     "function only in the native binding: IsArray": "frozen",
     "function only in the native binding: IsInstanceOfGlobal": "frozen",
@@ -926,6 +936,9 @@
     "function only in the native binding: SymbolIteratorKey": "frozen",
     "function only in the native binding: TableIteratorSelf": "frozen",
     "function only in the native binding: TaggedData": "frozen",
+    "function only in the native binding: ThrowValue": "frozen",
+    "function only in the native binding: ThrownPrimitiveKey": "frozen",
+    "function only in the native binding: ThrownValue": "frozen",
     "function only in the native binding: TooLongMessage": "frozen",
     "function only in the native binding: TrySetField": "frozen",
     "function only in the wasm binding: Args::Args": "frozen",
@@ -963,6 +976,6 @@
     "function only in the wasm binding: WorkerRun": "frozen",
     "function only in the wasm binding: WorkerStackBottom": "frozen",
     "function only in the wasm binding: WorkerStackTop": "frozen",
-    "functions in both bindings": 208
+    "functions in both bindings": 214
   }
 }

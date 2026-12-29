@@ -165,13 +165,17 @@ const vitestBin = path.join(
   "vitest",
   "vitest.mjs",
 );
+// Under TSan, the tests that name a thread's work and no others. Lua raises by
+// longjmp, over instrumented frames that TSan keeps a stack of and never sees the
+// end of, and some hundred thousand raises fill it: the whole suite hung there.
+const only = kind === "tsan" ? ["-t", "async|worker|cancel"] : [];
 // --expose-gc: V8 flags are process-wide, so the worker_threads isolates
 // inherit it and global.gc exists inside the suite — the GC-lifetime
 // regressions (e.g. CR-7 F1's cancel -> collect -> late-settle test) skip
 // themselves without it.
 const result = spawnSync(
   process.execPath,
-  ["--expose-gc", vitestBin, "run", "--pool=threads", "--no-file-parallelism"],
+  ["--expose-gc", vitestBin, "run", "--pool=threads", "--no-file-parallelism", ...only],
   { stdio: "inherit", env },
 );
 process.exit(result.status ?? 1);

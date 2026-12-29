@@ -7815,10 +7815,12 @@ describe('lua-native Node adapter', () => {
     });
 
     it('F1: a promise rejecting with a null-prototype object rejects the run instead of crashing or wedging', async () => {
-      const lua: any = new lua_native.init(
-        { slow: () => Promise.reject(Object.create(null)) }, ALL_LIBS);
-      await expect(lua.execute_async('return slow()'))
-        .rejects.toThrow(/rejection value could not be converted/);
+      const reason = Object.create(null);
+      const lua: any = new lua_native.init({ slow: () => Promise.reject(reason) }, ALL_LIBS);
+      // Lua sees the generic message, and the caller the object, as for one thrown.
+      expect(await lua.execute_async('local ok, e = pcall(slow); return e.message'))
+        .toMatch(/rejection value could not be converted/);
+      expect(Object.is(await lua.execute_async('return slow()').catch((e: unknown) => e), reason)).toBe(true);
       expect(lua.is_busy()).toBe(false);
       expect(lua.execute_script('return 1 + 1')).toBe(2);
     });
@@ -17284,6 +17286,234 @@ describe('lua-native Node adapter', () => {
       const holding = lua.create_table();
       holding.set(key, 'v');
       expect(() => holding.get_ref(key)).toThrow(`field '${text}' is not a table (got string)`);
+    });
+  });
+
+  describe('December 2026 audit, third pass', () => {
+    const make = (callbacks: any = {}, options: any = {}): any =>
+      new lua_native.init(callbacks, { ...ALL_LIBS, ...options });
+    const rejection = async (run: Promise<unknown>): Promise<any> => {
+      try { await run; } catch (error) { return error; }
+      throw new Error('did not reject');
+    };
+
+    describe('an async door rejects with the very error that was thrown', () => {
+      it("a throwing 'chunkName' getter of execute_async", async () => {
+        const mine = new TypeError('from the getter');
+        const options = { get chunkName(): string { throw mine; } };
+        expect(await rejection(make().execute_async('return 1', options))).toBe(mine);
+      });
+
+      it.each(['missing', 'missing.deeper'])("call_async('%s') through a throwing _G", async (name) => {
+        const mine = new TypeError('from __index');
+        const lua = make({ look: () => { throw mine; } });
+        lua.execute_script('setmetatable(_G, { __index = function(_, key) return look(key) end })');
+        expect(await rejection(lua.call_async(name))).toBe(mine);
+        // The context is not left running.
+        lua.execute_script('setmetatable(_G, nil)');
+        expect(await lua.execute_async('return 5')).toBe(5);
+      });
+
+      it.each([
+        ['an Error', new RangeError('no then'), 'no then'],
+        ['a string', 'just text', 'just text'],
+        ['a number', 7, '7'],
+      ])("a 'then' that throws %s", async (_name, thrown, text) => {
+        const promise = Promise.resolve(1);
+        Object.defineProperty(promise, 'then', { value: () => { throw thrown; } });
+        const lua = make({ wait: () => promise });
+        const error = await rejection(lua.execute_async('return wait()'));
+        expect(error).toBeInstanceOf(Error);
+        expect(error.message).toContain('failed to attach to the awaited Promise: ');
+        expect(error.message).toContain(text);
+        expect(await lua.execute_async('return 5')).toBe(5);
+      });
+    });
+
+    describe('load_bytecode', () => {
+      it.each([
+        ['an options object', { chunkName: '@x.lua' }], ['a number', 5], ['a boolean', true], ['a function', () => 'x'],
+      ])('refuses %s for a chunk name, as the other doors do', (_name, chunk_name) => {
+        const lua = make();
+        const code = lua.compile('return 1');
+        expect(() => lua.load_bytecode(code, chunk_name)).toThrow(TypeError);
+        expect(() => lua.load_bytecode(code, chunk_name)).toThrow('load_bytecode() chunkName must be a string');
+      });
+
+      it('takes no name, and undefined and null for none', () => {
+        const lua = make();
+        const code = lua.compile('return 1');
+        expect([lua.load_bytecode(code), lua.load_bytecode(code, undefined), lua.load_bytecode(code, null)])
+          .toEqual([1, 1, 1]);
+      });
+
+      it('says that a detached buffer is one', () => {
+        const lua = make();
+        const bytes = new Uint8Array(lua.compile('return 1'));
+        structuredClone(bytes.buffer, { transfer: [bytes.buffer] });
+        expect(() => lua.load_bytecode(bytes)).toThrow('cannot read binary data from a detached ArrayBuffer');
+        expect(() => lua.load_bytecode(new Uint8Array(0))).toThrow('Bytecode cannot be empty');
+      });
+    });
+
+    it("an empty view is not asked for its 'buffer' property", () => {
+      const lua = make();
+      let reads = 0;
+      const view = new Uint8Array(0);
+      Object.defineProperty(view, 'buffer', { get() { reads++; throw new Error('mine'); } });
+      lua.set_global('v', view);
+      expect([lua.get_global('v'), reads]).toEqual(['', 0]);
+    });
+
+    // The core's own pointer was once kept where a script could reach it.
+    it.each(['nil', '1', 'io.stdout', '{}'])('nothing in the registry is the runtime: %s', (value) => {
+      const lua = make({ f: () => 1 });
+      lua.set_userdata('u', { a: 1 }, { readable: true });
+      expect(lua.execute_script(`
+        local registry = debug.getregistry()
+        registry._lua_core_runtime = ${value}
+        for key, held in pairs(registry) do
+          if type(key) == 'string' and type(held) == 'userdata' and io.type(held) == nil then
+            error('a pointer under ' .. key)
+          end
+        end
+        return f() + u.a`)).toBe(2);
+    });
+
+    describe('a nil inside an array ends the sequence there', () => {
+      // `#t` may answer any border, so what is checked is that two doors agree.
+      it('the same way whichever door the array came through', () => {
+        const lua = make({ give: (n: number, hole: number) => holed(n, hole) });
+        const holed = (n: number, hole: number) => Array.from({ length: n }, (_, i) => (i === hole ? null : i));
+        for (let n = 2; n < 40; n++) {
+          for (let hole = 0; hole < n; hole++) {
+            const array = holed(n, hole);
+            lua.set_global('t', array);
+            lua.set_global('nested', { array });
+            const lengths = lua.execute_script(`return #t, #nested.array, #give(${n}, ${hole})`);
+            const made = lua.create_table(array).length();
+            expect(lengths, `${n} elements, null at ${hole}`).toEqual([made, made, made]);
+          }
+        }
+      });
+    });
+
+    describe('io.read under a read handler', () => {
+      it.each([
+        ['nil', 'string expected, got nil'], ['{}', 'string expected, got table'], ['true', 'string expected, got boolean'],
+      ])('refuses the format %s, as without one', (format, reason) => {
+        const lua = make();
+        const formats: unknown[] = [];
+        lua.set_read_handler((asked: unknown) => { formats.push(asked); return 'text'; });
+        expect(() => lua.execute_script(`return io.read(${format})`)).toThrow(`bad argument #1 to 'read' (${reason})`);
+        expect(() => lua.execute_script(`return io.read('l', ${format})`)).toThrow(`bad argument #2 to 'read' (${reason})`);
+        expect(formats).toEqual([]);  // nothing was read for a call that is refused
+        expect(lua.execute_script("return io.read(3, '*l', 'a')")).toEqual(['text', 'text', 'text']);
+        expect(formats).toEqual([3, 'l', 'a']);
+      });
+    });
+
+    describe('maxInstructions stops the same script every time, whatever ran before it', () => {
+      const chunk = (turns: number) => `for i = 1, ${turns} do end`;
+      const ran = ({ error }: { error?: string }) => { if (error !== undefined) throw new Error(error); };
+      const doors: [string, (lua: LuaContext, script: string) => unknown][] = [
+        ['execute_script', (lua, script) => lua.execute_script(script)],
+        ['execute_script_async', (lua, script) => lua.execute_script_async(script)],
+        ['execute_async', (lua, script) => lua.execute_async(script)],
+        ['load_bytecode', (lua, script) => lua.load_bytecode(lua.compile(script))],
+        ['a Lua function', (lua, script) => lua.execute_script<LuaFunction>(`return function() ${script} end`)()],
+        ['call_async', (lua, script) => { lua.execute_script(`function f() ${script} end`); return lua.call_async('f'); }],
+        ['resume', (lua, script) => ran(lua.resume(lua.create_coroutine(`return function() ${script} end`)))],
+        ['resume_async', async (lua, script) => ran(await lua.resume_async(lua.create_coroutine(`return function() ${script} end`)))],
+      ];
+      it.each(doors)('%s', async (_, run) => {
+        // One in three of the runs over a limit of 1000 was stopped, and none over a limit of 10.
+        for (const [maxInstructions, turns, stopped] of [[10, 20, true], [1000, 600, false], [1000, 1400, true], [5000, 3500, false], [5000, 5200, true]] as const) {
+          const lua = make({}, { maxInstructions });
+          const outcomes = new Set<unknown>();
+          for (let i = 0; i < 12; ++i) {
+            outcomes.add(await (async () => run(lua, chunk(turns)))().then(() => false, (error: Error) => /instruction limit exceeded/.test(error.message) || error));
+          }
+          expect([maxInstructions, turns, ...outcomes]).toEqual([maxInstructions, turns, stopped]);
+        }
+      });
+
+      it('and a counting hook goes on from one run to the next', () => {
+        const lua = make({}, { maxInstructions: 100_000 });
+        let events = 0;
+        lua.set_hook(() => { ++events; }, { count: 100 });
+        for (let i = 0; i < 100; ++i) lua.execute_script('return 1');  // three or so instructions each
+        expect(events).toBeGreaterThan(0);
+      });
+    });
+
+    describe('an object that a callback throws, or rejects with, arrives as that object', () => {
+      const failing = (key: string) => Object.defineProperty({ x: 1 }, key, { get() { throw new Error(`no ${key}`); } });
+      const thrown: [string, (lua: LuaContext) => object][] = [
+        ['a table handle', (lua) => lua.execute_script<object>('return setmetatable({ x = 1 }, {})')],
+        // node-addon-api asks a thrown object for a key of its own, and this one has every key.
+        ['a handle that answers for any key', (lua) => lua.execute_script<object>("return setmetatable({}, { __index = function(_, k) return k .. '!' end })")],
+        ['a handle whose __index raises', (lua) => lua.execute_script<object>("return setmetatable({}, { __index = function() error('no') end })")],
+        ['an object whose message cannot be read', () => failing('message')],
+        ['an object whose name cannot be read', () => failing('name')],
+        ['an object whose stack cannot be read', () => failing('stack')],
+        ['a Proxy that has every key', () => new Proxy({}, { has: () => true, get: (_, key) => (key === 'then' ? undefined : `${String(key)}!`) })],
+      ];
+      const thrownBy = (run: () => unknown): unknown => { try { run(); } catch (e) { return e; } return undefined; };
+      it.each(thrown)('%s', async (_, make_value) => {
+        let value: object;
+        const lua = make({ thrower: () => { throw value; }, rejecter: () => Promise.reject(value) });
+        value = make_value(lua);
+        const same = (caught: unknown) => { expect(Object.is(caught, value)).toBe(true); };
+        same(thrownBy(() => lua.execute_script('thrower()')));
+        same(thrownBy(() => lua.execute_script('local ok, e = pcall(thrower); error(e)')));
+        same(lua.pcall(lua.execute_script<LuaFunction>('return thrower')).error);
+        // The context is busy by then, and a handle's properties cannot be read.
+        same(await lua.execute_async('thrower()').then(() => undefined, (e: unknown) => e));
+        same(await lua.call_async('thrower').then(() => undefined, (e: unknown) => e));
+        same(await lua.execute_async('rejecter()').then(() => undefined, (e: unknown) => e));
+        lua.register_class('K', { construct: () => { throw value; } });
+        same(thrownBy(() => lua.execute_script('K.new()')));
+      });
+    });
+
+    // Told by its prototype on the WASM target, where the exact question is slow.
+    it('an object is converted by what it is, whatever its prototype', () => {
+      const lua = make();
+      const as = (value: object, prototype: object | null) => Object.setPrototypeOf(value, prototype);
+      const kinds: [unknown, unknown][] = [
+        [{}, []],  // an empty table is an empty list
+        [{ a: 1 }, { a: 1 }],
+        [as({ a: 1 }, null), { a: 1 }],
+        [as({ a: 1 }, { b: 2 }), { a: 1, b: 2 }],
+        [as(new Date(5), Object.prototype), 5],
+        [as(new Date(5), null), 5],
+        [as(new Uint8Array([65, 66]), Object.prototype), 'AB'],
+        [as(new Uint8Array([65, 66]).buffer, Object.prototype), 'AB'],
+        [as([1, 2], Object.prototype), [1, 2]],
+      ];
+      for (const [value, expected] of kinds) {
+        lua.set_global('v', value);
+        expect(lua.get_global('v')).toEqual(expected);
+      }
+    });
+
+    it('a userdata is told from a library\'s, and each kind from the others', () => {
+      const objects = { opaque: { a: 1 }, proxied: { a: 2 } };
+      const lua = make({ same: (value: unknown, name: 'opaque' | 'proxied') => value === objects[name] });
+      lua.set_userdata('opaque', objects.opaque);
+      lua.set_userdata('proxied', objects.proxied, { readable: true });
+      lua.register_class('K', { construct: () => ({ a: 3 }), readable: true });
+      // A metatable on the library's metatable is a script's to add, and is not asked.
+      lua.execute_script(`
+        setmetatable(debug.getmetatable(io.stdout), { __index = function() error('asked') end })
+        k = K.new()`);
+      expect(lua.execute_script("return same(opaque, 'opaque'), same(proxied, 'proxied')")).toEqual([true, true]);
+      expect(lua.execute_script('return pcall(function() return opaque.a end)')[0]).toBe(false);
+      expect(lua.execute_script('return proxied.a, k.a')).toEqual([2, 3]);
+      expect(lua.get_global('k')).toEqual({ a: 3 });
+      lua.set_global('out', lua.execute_script('return io.stdout'));
+      expect(lua.execute_script('return out == io.stdout, io.type(out)')).toEqual([true, 'file']);
     });
   });
 });

@@ -79,31 +79,14 @@ inline bool (*stack_headroom)() = nullptr;
 // Throws when `depth` is a level that asks and there is no room for more.
 void RequireStackHeadroom(int depth);
 
-// Unrefs `ref` from main_state's registry, unless a worker thread is mid-run
-// on that state — in which case it defers the unref to a queue drained after
-// the worker finishes (H9c). Defined in lua-runtime.cpp, where LuaRuntime is
-// complete; the runtime is resolved from main_state's extra space (set in
-// InitState), so this reads no registry and takes no Lua lock. Always runs on the main (JS) thread at GC /
-// value-destruction time.
-void UnrefRegistrySlot(lua_State* main_state, int ref);
-
-// Produces a shared owner whose deleter unrefs `ref` from the registry when the
-// last copy is destroyed. Returns null for the no-op refs (LUA_NOREF/LUA_REFNIL)
-// so those never touch the registry.
+// The LuaRuntime that owns a thread's state: the one line that finds it, for a Lua
+// C function and for whoever holds a ref. A null `L` has none.
 //
-// The registry is shared by every thread of a global Lua state, so any thread
-// can perform the unref — but the captured state must still be alive when the
-// deleter runs. A value can be converted on a *coroutine thread* (e.g. a value
-// yielded or errored out of a coroutine), and that thread may be garbage
-// collected while a ref taken on it is still held by JS. Capturing it directly
-// would leave the deleter dereferencing a freed lua_State. Resolve and capture
-// the main thread instead: it stays valid until lua_close. Refs stored on the
-// runtime itself must still be dropped before lua_close (see the destructor).
-// The LuaRuntime that owns the state a ref was taken on, or nullptr if it
-// cannot be determined. Resolves the main thread exactly the way
-// MakeRegistryOwner does and reads the same extraspace pointer
-// UnrefRegistrySlot reads, so all three agree on what "this ref's runtime"
-// means.
+// It is in the extra space, of which every thread is given the main state's copy
+// when it is made. It used to be found in the registry, which costs a table lookup
+// in every host call and every converted value, and which `debug.getregistry` puts
+// within a script's reach: with the entry gone no host function could be called,
+// and with a file handle in its place the next one read that as a LuaRuntime.
 //
 // **This is what lets a caller ask whether a ref belongs to the state it is
 // about to be paired with, without the caller knowing how it got there.** A
@@ -112,33 +95,25 @@ void UnrefRegistrySlot(lua_State* main_state, int ref);
 // and pairing such a ref with the current runtime aliases one state's registry
 // index into another's (CR-17 F1). Deriving the answer from the ref covers
 // every conversion path rather than the ones someone remembered to annotate.
-LuaRuntime* OwningRuntime(lua_State* L);
-
-// The owning runtime's "state still open" flag, captured while it certainly is.
-// Shared, so it stays readable after the LuaRuntime itself is gone.
-std::shared_ptr<std::atomic<bool>> StateOpenToken(lua_State* L);
-
-inline std::shared_ptr<void> MakeRegistryOwner(lua_State* L, int ref) {
-  if (!L || ref == LUA_NOREF || ref == LUA_REFNIL) return nullptr;
-  lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD);
-  lua_State* main_state = lua_tothread(L, -1);
-  lua_pop(L, 1);
-  if (!main_state) main_state = L;  // defensive: LUA_RIDX_MAINTHREAD is always populated
-  // **The token is what makes `close()` survivable, and the sentence above is
-  // why it had to exist** (C2, August 7, 2026). "The main thread stays valid
-  // until lua_close" was true when `lua_close` ran only from `~LuaRuntime` —
-  // which cannot happen while a handle lives, because every handle holds a
-  // share of the runtime. `CloseState()` broke that: the state can now end
-  // while handles are outstanding, and the first build without this segfaulted
-  // (exit 139) the moment one was finalized afterwards — `luaL_unref` into a
-  // freed state. The slot died with the state, so the deleter's job is to
-  // notice and do nothing.
-  const auto token = StateOpenToken(main_state);
-  return {nullptr, [main_state, ref, token](void*) {
-    if (token && !token->load()) return;
-    UnrefRegistrySlot(main_state, ref);
-  }};
+inline LuaRuntime* OwningRuntime(lua_State* L) {
+  return L != nullptr ? *static_cast<LuaRuntime**>(lua_getextraspace(L)) : nullptr;
 }
+
+// Produces a shared owner whose deleter unrefs `ref` from the registry when the
+// last copy is destroyed, or queues it if a worker thread is mid-run on that
+// state (UnrefOrDefer, H9c). Returns null for the no-op refs (LUA_NOREF /
+// LUA_REFNIL) so those never touch the registry. The deleter always runs on the
+// main (JS) thread, at GC / value-destruction time.
+//
+// The registry is shared by every thread of a global Lua state, so any thread
+// can perform the unref — but the state must still be alive when the deleter
+// runs. A value can be converted on a *coroutine thread* (e.g. a value yielded or
+// errored out of a coroutine), and that thread may be garbage collected while a
+// ref taken on it is still held by JS. Capturing it would leave the deleter
+// dereferencing a freed lua_State, so the runtime is captured, whose main thread
+// stays valid until lua_close. Refs stored on the runtime itself must still be
+// dropped before lua_close (see the destructor).
+std::shared_ptr<void> MakeRegistryOwner(lua_State* L, int ref);
 }  // namespace detail
 
 // Holds a reference to a Lua function in the registry.
@@ -480,8 +455,17 @@ public:
   [[nodiscard]] CompileResult CompileFile(const std::string& filepath,
                                            bool strip_debug = false,
                                            const std::string& chunk_name = "") const;
-  [[nodiscard]] ScriptResult LoadBytecode(const std::vector<uint8_t>& bytecode,
+  // `bytecode` is read throughout the load, which can run a finalizer that calls
+  // the host: it must be memory no such call can take away.
+  [[nodiscard]] ScriptResult LoadBytecode(std::string_view bytecode,
                                            const std::string& chunk_name = "bytecode") const;
+  // The same, for what CompileScript and CompileFile give.
+  [[nodiscard]] ScriptResult LoadBytecode(const std::vector<uint8_t>& bytecode,
+                                           const std::string& chunk_name = "bytecode") const {
+    return LoadBytecode(
+        std::string_view(reinterpret_cast<const char*>(bytecode.data()), bytecode.size()),
+        chunk_name);
+  }
 
   void SetGlobal(const std::string& name, const LuaPtr& value) const;
   void RegisterFunction(const std::string& name, Function fn);
@@ -1177,10 +1161,10 @@ public:
   // `lua_tostring` inside a live cursor over the parent metatable. Two passes
   // wrote "re-derive this by grepping `lua_next`" and two passes did not.
   //
-  // So the derivation is mechanical now: `tools/invariants.mjs` finds every
+  // So the derivation is mechanical now: `tools/invariants/invariants.mjs` finds every
   // `lua_next` loop in this file, records which allocating or metamethod-firing
   // calls appear inside each cursor, and `tests/ts/invariants.spec.ts` fails if
-  // that answer moves. Run `node tools/check-invariants.mjs` for the current
+  // that answer moves. Run `npm run check-invariants` for the current
   // one; a new raw-lua_next loop shows up there as a new row rather than as a
   // line somebody has to remember to add here.
   //
@@ -1351,7 +1335,6 @@ public:
   static constexpr const char* kHostFnWatchMeta = "lua_native_hostfn_watch";
 
   // Registry keys / markers shared between the core and binding layers.
-  static constexpr const char* kRuntimeRegistryKey = "_lua_core_runtime";
   static constexpr const char* kUserdataMethodsPrefix = "_ud_methods_";
   static constexpr const char* kClassMetaPrefix = "_class_mt_";
   static constexpr const char* kClassMethodsPrefix = "_class_methods_";
@@ -1512,11 +1495,12 @@ private:
   // coroutine adds its first (NarrowThreadHook). See EnforceLimits.
   std::uint64_t max_instructions_ = 0;           // 0 = unlimited
   mutable std::uint64_t instruction_count_ = 0;  // instructions run this execution
-  // The threads whose first count event of this execution has been seen; see
-  // InstructionsAt.
+  // The threads whose next count event in this execution is charged in full; see
+  // InstructionsAt and RestartCount.
   mutable std::array<const lua_State*, 8> counted_threads_{};
   mutable size_t counted_threads_size_ = 0;
   std::uint64_t InstructionsAt(const lua_State* L, int counted) const;
+  void RestartCount(lua_State* L) const;
 
   // Wall-clock timeout (see SetTimeout). deadline_ is the instant the current
   // execution must finish by; it is only read when timeout_ms_ > 0.
