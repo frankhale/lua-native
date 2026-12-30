@@ -892,6 +892,30 @@ public:
       MapConversionScope& operator=(const MapConversionScope&) = delete;
     };
 
+    // Throws a std::runtime_error when V8 has not enough of its stack left to go on
+    // converting a nested value. The core's function of this name is for the WASM
+    // binding.
+    //
+    // V8 looks when it starts a function, and the recursion here is C++: a deep
+    // value went on past the limit without V8 being asked, and a garbage collection
+    // there ends the process, because the stack pointer is not on the stack V8 knows.
+    // N-API does not say where the limit is, so this starts a function of the
+    // language's own. Only every few levels, and only for containers, so that a
+    // shallow value and a long array of numbers pay nothing.
+    void RequireStackHeadroom(int depth) const;
+
+    // One level of a core value becoming a JS one: the recursion out of Lua carries
+    // no depth of its own, and needs one to ask the above. The recursion into Lua
+    // has a `depth` argument, and asks in ObjectToCore.
+    struct ConvertScope {
+      int& depth;
+      // Throws a Napi::Error, not a std::runtime_error: see TableRefToMap.
+      explicit ConvertScope(LuaContext* c);
+      ~ConvertScope() { --depth; }
+      ConvertScope(const ConvertScope&) = delete;
+      ConvertScope& operator=(const ConvertScope&) = delete;
+    };
+
     // RAII: collects the reclaimable __js_callback_ names minted while a
     // JS→Lua conversion is in flight, so values that are discarded before ever
     // being pushed sweep the entries they registered (N4/F1).
@@ -1354,6 +1378,8 @@ private:
     // is not a stable identity for a JS object, and the path is bounded by
     // kMaxDepth so the linear scan is bounded too.
     std::vector<Napi::Value> conversion_path_;
+
+    int convert_depth_ = 0;  // see ConvertScope
 
     // RAII for the above, and for the reset a re-entrant conversion needs: a
     // type converter can call back in with a *different* value tree, and a

@@ -17523,4 +17523,80 @@ describe('lua-native Node adapter', () => {
       expect(lua.execute_script('return out == io.stdout, io.type(out)')).toEqual([true, 'file']);
     });
   });
+
+  // A conversion recurses once per level of nesting. Natively that is C++ recursion,
+  // which the engine does not see until it next has something to do itself: with the
+  // stack nearly spent, a deep value went on past the engine's limit, and a garbage
+  // collection there ended the process ("Check failed: IsOnCentralStack"). In a child
+  // process for that reason.
+  describe('a nested value converted with the JavaScript stack nearly spent', () => {
+    const NEST = "local v = { leaf = 1 } for i = 1, 90 do v = { a = v, name = 'n' .. i, id = i } end";
+    const DOORS: [string, string, string][] = [
+      ['an object, into Lua', '{}', `
+        let v = { leaf: 1 };
+        for (let i = 0; i < 90; i++) v = { a: v, name: 'n' + i, id: i };
+        door = () => lua.set_global('x', v);`],
+      ['an array, into Lua', '{}', `
+        let v = [1];
+        for (let i = 0; i < 90; i++) v = [v, i, 'n' + i];
+        door = () => lua.set_global('x', v);`],
+      ['what a host function returns', '{}', `
+        let v = { leaf: 1 };
+        for (let i = 0; i < 90; i++) v = { a: v, name: 'n' + i, id: i };
+        lua.set_global('give', () => v);
+        door = lua.execute_script('return function() local x = give() return 1 end');`],
+      ['a table, out of Lua', '{}', `
+        lua.execute_script(${JSON.stringify(`${NEST} g = v`)});
+        door = () => lua.get_global('g');`],
+      ['a table, out of Lua as a Map', "{ tableAs: 'map' }", `
+        lua.execute_script(${JSON.stringify(`${NEST} g = v`)});
+        door = () => lua.get_global('g');`],
+      ['an argument of a host function', '{}', `
+        lua.set_global('take', () => 1);
+        door = lua.execute_script(${JSON.stringify(`${NEST} return function() take(v) return 1 end`)});`],
+    ];
+    // WASM promises less: the context may have ended, if every later call says so
+    // (docs/WASM.md, "A margin is not a proof").
+    it.each(DOORS)('%s: refused, and the process and the context go on', (_name, options, setup) => {
+      const target = JSON.stringify(new URL('../../tools/target.mjs', import.meta.url).href);
+      const { status, stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', `
+        const { default: m } = await import(${target});
+        const lua = new m.init({}, { libraries: 'all', ...${options} });
+        let door;
+        ${setup}
+        door();
+        const thrown = [];
+        let frames = 0;
+        // Unwinding from an overflow, the door is tried at every sixteenth frame, often
+        // enough for a collection to fall inside it. The handler does next to nothing:
+        // the less room it needs, the nearer the edge it can report from.
+        const dive = () => {
+          try { dive(); } catch (overflow) {
+            frames += 1;
+            if (frames % 16 === 0 && frames <= 1600) {
+              for (let i = 0; i < 5; i++) {
+                try { door(); } catch (e) { thrown.push(e); }
+              }
+            }
+            throw overflow;
+          }
+        };
+        try { dive(); } catch { /* the overflow it began with */ }
+        const ended = (e) => ${observed !== 'native'} && /this Lua context can no longer be used/.test(e.message);
+        const other = thrown.filter((e) => !/stack overflow|Maximum call stack/.test(e.message) && !ended(e));
+        let after;
+        try { door(); after = lua.execute_script('return 6 * 7'); } catch (e) { after = ended(e) ? 42 : e.message; }
+        console.log(JSON.stringify([thrown.length > 0, other.slice(0, 3).map((e) => e.message), after]));`],
+        { env: childEnv(), encoding: 'utf8', timeout: 60_000 });
+      expect([status, stdout.trim()], stderr.slice(0, 300)).toEqual([0, '[true,[],42]']);
+    }, 60_000);
+
+    it('a value of the same depth converts where there is room', () => {
+      const lua = new lua_native.init({}, ALL_LIBS);
+      let v: any = { leaf: 1 };
+      for (let i = 0; i < 90; i++) v = { a: v };
+      lua.set_global('x', v);
+      expect(lua.get_global('x')).toEqual(v);
+    });
+  });
 });

@@ -471,9 +471,9 @@ class LuaContext final {
     MapConversionScope& operator=(const MapConversionScope&) = delete;
   };
 
-  // **No native counterpart.** One level of a core value becoming a JS one. The
-  // recursion carries no depth of its own, and here it needs one, to ask
-  // whether the engine's stack has room (stack.h).
+  // Native: LuaContext::ConvertScope. One level of a core value becoming a JS one.
+  // The recursion carries no depth of its own, and needs one, to ask whether the
+  // engine's stack has room (stack.h).
   struct ConvertScope {
     int& depth;
     explicit ConvertScope(int& d) : depth(d) {

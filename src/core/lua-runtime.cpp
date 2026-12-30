@@ -2385,12 +2385,8 @@ std::shared_ptr<void> detail::MakeRegistryOwner(lua_State* L, int ref) {
 }
 
 void detail::RequireStackHeadroom(const int depth) {
-  constexpr int kStride = 4;
-  if (stack_headroom == nullptr || depth == 0 || depth % kStride != 0) return;
-  if (!stack_headroom()) {
-    throw std::runtime_error("stack overflow: a value is nested too deeply to convert with the "
-                             "stack that is left");
-  }
+  if (stack_headroom == nullptr || depth == 0 || depth % kHeadroomStride != 0) return;
+  if (!stack_headroom()) throw std::runtime_error(kNoStackHeadroom);
 }
 
 namespace {

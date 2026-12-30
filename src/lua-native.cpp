@@ -6863,6 +6863,25 @@ Napi::Object InitModule(const Napi::Env env, const Napi::Object exports) {
 // NOLINTNEXTLINE(misc-use-anonymous-namespace)
 NODE_API_MODULE(NODE_GYP_MODULE_NAME, InitModule)
 
+void LuaContext::RequireStackHeadroom(const int depth) const {
+  if (depth == 0 || depth % lua_core::detail::kHeadroomStride != 0) return;
+  try {
+    (void)env_.GetInstanceData<AddonData>()->array_is_array.Value().Call({env_.Undefined()});
+  } catch (const Napi::Error&) {
+    throw std::runtime_error(lua_core::detail::kNoStackHeadroom);
+  }
+}
+
+LuaContext::ConvertScope::ConvertScope(LuaContext* c) : depth(c->convert_depth_) {
+  // Asked before counting: a constructor that throws runs no destructor.
+  try {
+    c->RequireStackHeadroom(depth);
+  } catch (const std::runtime_error& e) {
+    throw NewError(c->env_, e.what());
+  }
+  ++depth;
+}
+
 bool LuaContext::IsOnConversionPath(const Napi::Value& v) const {
   return std::any_of(conversion_path_.begin(), conversion_path_.end(),
                      [&v](const auto& seen) { return seen.StrictEquals(v); });
@@ -7240,6 +7259,7 @@ std::optional<lua_core::LuaValue> LuaContext::ApplyTypeConverters(const Napi::Va
 // napi_object: one of our own handles, something a registered converter
 // claims, a built-in JS type, an array, or a plain object — in that order.
 lua_core::LuaValue LuaContext::ObjectToCore(const Napi::Value& value, const int depth) {
+  RequireStackHeadroom(depth);
   if (auto marked = RoundTripMarkerToCore(value.As<Napi::Object>())) {
     return std::move(*marked);
   }
@@ -7498,6 +7518,7 @@ Napi::Value LuaContext::TableRefToMap(const lua_core::LuaTableRef& ref, const in
         "cannot be materialized; read it in place with get_global_ref().");
   }
 
+  const ConvertScope scope(this);
   // Guarded, and `check-invariants` is why this line looks like this: it scored
   // the first draft UNGUARDED_AND_PROPAGATES — a `RunProtected`-backed core call
   // reachable from the binding with no `try` above it, i.e. the CR-6 F1 abort
@@ -7684,6 +7705,7 @@ Napi::Value LuaContext::StringToNapi(const std::string& v) {
 
 // A sequence, converted element by element.
 Napi::Value LuaContext::ArrayToNapi(const lua_core::LuaArray& v) {
+  const ConvertScope scope(this);
   Napi::Array arr = Napi::Array::New(env_, v.size());
   for (size_t i = 0; i < v.size(); ++i) {
     arr.Set(i, CoreToNapi(*v[i]));
@@ -7693,6 +7715,7 @@ Napi::Value LuaContext::ArrayToNapi(const lua_core::LuaArray& v) {
 
 // A string-keyed table, converted field by field.
 Napi::Value LuaContext::TableToNapi(const lua_core::LuaTable& v) {
+  const ConvertScope scope(this);
   Napi::Object obj = Napi::Object::New(env_);
   for (const auto& [k, val] : v) {
     SetField(obj, k, CoreToNapi(*val));

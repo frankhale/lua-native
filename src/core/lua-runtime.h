@@ -71,13 +71,20 @@ void RequireArrayRoom(std::uint32_t count);
 
 namespace detail {
 // Asked every few levels by the conversions that recurse once per level of
-// nesting. Null natively, where kMaxDepth alone bounds them; the WASM binding
-// sets it, because its frames are on a stack whose size it does not choose.
+// nesting. The WASM binding sets it, because its frames are on a stack whose size
+// it does not choose. Null natively, where kMaxDepth alone bounds the core's own
+// conversions: they call nothing of the engine's, and may be on a thread that has
+// none. The native binding's do, and ask for themselves
+// (LuaContext::RequireStackHeadroom).
 // Set once, before any context exists.
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): see above
 inline bool (*stack_headroom)() = nullptr;
 // Throws when `depth` is a level that asks and there is no room for more.
 void RequireStackHeadroom(int depth);
+// What it throws, and how many levels go by between questions.
+constexpr const char* kNoStackHeadroom =
+    "stack overflow: a value is nested too deeply to convert with the stack that is left";
+constexpr int kHeadroomStride = 4;
 
 // The LuaRuntime that owns a thread's state: the one line that finds it, for a Lua
 // C function and for whoever holds a ref. A null `L` has none.
