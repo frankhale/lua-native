@@ -892,17 +892,21 @@ public:
       MapConversionScope& operator=(const MapConversionScope&) = delete;
     };
 
-    // Throws a std::runtime_error when V8 has not enough of its stack left to go on
-    // converting a nested value. The core's function of this name is for the WASM
-    // binding.
+    // Whether V8 has enough of its stack left to go on converting a value at this
+    // depth.
     //
     // V8 looks when it starts a function, and the recursion here is C++: a deep
     // value went on past the limit without V8 being asked, and a garbage collection
     // there ends the process, because the stack pointer is not on the stack V8 knows.
     // N-API does not say where the limit is, so this starts a function of the
-    // language's own. Only every few levels, and only for containers, so that a
-    // shallow value and a long array of numbers pay nothing.
-    void RequireStackHeadroom(int depth) const;
+    // language's own. Asked by every container inside another, and V8 is only asked
+    // deeper on the stack than it was before.
+    //
+    // The answer is no while there is still a margin, for the refusal's own use. V8
+    // allows about 40 KB past its limit. MSVC runs a catch block on top of the frames
+    // that threw, so the error is raised in JavaScript from below where the value was
+    // refused, and with no margin that was too deep (Windows, December 30, 2026).
+    [[nodiscard]] bool StackHeadroom(int depth);
 
     // One level of a core value becoming a JS one: the recursion out of Lua carries
     // no depth of its own, and needs one to ask the above. The recursion into Lua
@@ -1380,6 +1384,7 @@ private:
     std::vector<Napi::Value> conversion_path_;
 
     int convert_depth_ = 0;  // see ConvertScope
+    std::uintptr_t stack_checked_to_ = UINTPTR_MAX;  // see StackHeadroom: the deepest yet
 
     // RAII for the above, and for the reset a re-entrant conversion needs: a
     // type converter can call back in with a *different* value tree, and a

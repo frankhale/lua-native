@@ -74,8 +74,7 @@ namespace detail {
 // nesting. The WASM binding sets it, because its frames are on a stack whose size
 // it does not choose. Null natively, where kMaxDepth alone bounds the core's own
 // conversions: they call nothing of the engine's, and may be on a thread that has
-// none. The native binding's do, and ask for themselves
-// (LuaContext::RequireStackHeadroom).
+// none. The native binding's do, and ask for themselves (LuaContext::StackHeadroom).
 // Set once, before any context exists.
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): see above
 inline bool (*stack_headroom)() = nullptr;

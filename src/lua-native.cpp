@@ -9,6 +9,9 @@
 #include <functional>
 #include <algorithm>
 #include <array>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 // --- Built-in JS type conversion helpers (JS -> Lua) ---
 
@@ -6863,22 +6866,34 @@ Napi::Object InitModule(const Napi::Env env, const Napi::Object exports) {
 // NOLINTNEXTLINE(misc-use-anonymous-namespace)
 NODE_API_MODULE(NODE_GYP_MODULE_NAME, InitModule)
 
-void LuaContext::RequireStackHeadroom(const int depth) const {
-  if (depth == 0 || depth % lua_core::detail::kHeadroomStride != 0) return;
-  try {
-    (void)env_.GetInstanceData<AddonData>()->array_is_array.Value().Call({env_.Undefined()});
-  } catch (const Napi::Error&) {
-    throw std::runtime_error(lua_core::detail::kNoStackHeadroom);
+bool LuaContext::StackHeadroom(const int depth) {
+  if (depth == 0) return true;
+#ifdef _MSC_VER
+  const auto here = reinterpret_cast<std::uintptr_t>(_AddressOfReturnAddress());
+#else
+  const auto here = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+#endif
+  // The limit does not move, so where there was room once there is room again.
+  if (here >= stack_checked_to_) return true;
+  // The arguments of a call go on the stack, and V8 refuses a call they do not fit
+  // in: as many as the margin is wide ask for the margin. Through N-API itself,
+  // because node-addon-api would throw a refusal here and it is thrown once already.
+  constexpr size_t kMargin = size_t{64} * 1024;
+  const std::vector<napi_value> filler(kMargin / sizeof(napi_value), env_.Undefined());
+  napi_value ignored = nullptr;
+  if (napi_call_function(env_, env_.Undefined(),
+                         env_.GetInstanceData<AddonData>()->array_is_array.Value(),
+                         filler.size(), filler.data(), &ignored) != napi_ok) {
+    (void)napi_get_and_clear_last_exception(env_, &ignored);
+    return false;
   }
+  stack_checked_to_ = here;
+  return true;
 }
 
 LuaContext::ConvertScope::ConvertScope(LuaContext* c) : depth(c->convert_depth_) {
   // Asked before counting: a constructor that throws runs no destructor.
-  try {
-    c->RequireStackHeadroom(depth);
-  } catch (const std::runtime_error& e) {
-    throw NewError(c->env_, e.what());
-  }
+  if (!c->StackHeadroom(depth)) throw NewError(c->env_, lua_core::detail::kNoStackHeadroom);
   ++depth;
 }
 
@@ -7259,7 +7274,7 @@ std::optional<lua_core::LuaValue> LuaContext::ApplyTypeConverters(const Napi::Va
 // napi_object: one of our own handles, something a registered converter
 // claims, a built-in JS type, an array, or a plain object — in that order.
 lua_core::LuaValue LuaContext::ObjectToCore(const Napi::Value& value, const int depth) {
-  RequireStackHeadroom(depth);
+  if (!StackHeadroom(depth)) throw std::runtime_error(lua_core::detail::kNoStackHeadroom);
   if (auto marked = RoundTripMarkerToCore(value.As<Napi::Object>())) {
     return std::move(*marked);
   }

@@ -90,9 +90,6 @@ export const NATIVE_REENTRY_RULINGS = {
   'CoroAsyncNextMap -> Get': 'Reads the settled result, a JavaScript object. No Lua here at all.',
   'CoroAsyncNextMap -> ToString()': 'As its `Get`.',
   'CreateSharedTable -> New': 'A shared table is a JavaScript object; no context is involved.',
-  'LuaContext::RequireStackHeadroom -> Call':
-    'Calls `Array.isArray` as the module found it, about `undefined`: the language\'s own code, '
-    + 'and none of the host\'s.',
   'InitModule -> Get': 'Module load: there is no context yet.',
   'PrototypeGetter -> Get': 'As `InitModule`, which is its only caller.',
   'PrototypeGetter -> Call': 'As its `Get`.',

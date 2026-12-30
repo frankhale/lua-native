@@ -120,7 +120,6 @@
     "PrototypeGetter": "NO_SCOPE",
     "PrototypeMethod": "NO_SCOPE",
     "InitModule": "NO_SCOPE",
-    "LuaContext::RequireStackHeadroom": "NO_SCOPE",
     "LuaContext::NapiToCoreInstance": "NO_SCOPE",
     "LuaContext::EnterRecord": "NO_SCOPE",
     "LuaContext::ReadmitObject": "NO_SCOPE",
@@ -196,7 +195,7 @@
   "exception-surface": {
     "throw sites (binding)": 56,
     "throw sites (core)": 54,
-    "catch sites (binding)": 120,
+    "catch sites (binding)": 118,
     "catch sites (core)": 42,
     "RunProtected calls (core)": 47,
     "lua_pcall calls (core)": 16
@@ -503,8 +502,8 @@
     "UNCLAIMED": 0
   },
   "reentry-guarding": {
-    "user JS sites": 218,
-    "user JS sites no claim covers": 24,
+    "user JS sites": 217,
+    "user JS sites no claim covers": 23,
     "CoroAsyncIteratorNext -> Call": "RULED via CoroAsyncIteratorNext",
     "CoroAsyncIteratorNext -> Get": "RULED via CoroAsyncIteratorNext",
     "CoroAsyncIteratorNext -> Resolve": "RULED via CoroAsyncIteratorNext",
@@ -515,7 +514,6 @@
     "JsThrowMessage -> ToString()": "RULED via AddSearchPath, AddSearcher, CallAsync, CoroAsyncIteratorNext, ExecuteAsync, GetGlobalRef, GetStack, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync, Set, SetFileReader, SetPrintHandler, SetReadHandler, Sync, TableHandleGet, TableHandleGetRef, TableHandleHas, TableHandleIPairs, TableHandleKeys, TableHandleLength, TableHandlePairs, TableHandleSet, TableHandleSymbolIterator, TableIteratorNext, TableRefDeletePropertyTrap, TableRefGetOwnPropertyDescriptorTrap, TableRefGetTrap, TableRefHasTrap, TableRefOwnKeysTrap, TableRefSetTrap",
     "LuaContext::AttachToAwaitedPromise -> Call": "RULED via CallAsync, CoroAsyncIteratorNext, ExecuteAsync, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync",
     "LuaContext::Pcall -> Call": "RULED via Pcall",
-    "LuaContext::RequireStackHeadroom -> Call": "RULED via ConvertScope",
     "LuaContext::SettleConverted -> Resolve": "RULED via CallAsync, CoroAsyncIteratorNext, ExecuteAsync, OnAwaitRejectStatic, OnAwaitResolveStatic, ResumeAsync",
     "PrototypeGetter -> Call": "RULED via InitModule",
     "PrototypeGetter -> Get": "RULED via InitModule",
@@ -911,7 +909,7 @@
     "function only in the native binding: LuaContext::LuaContext": "frozen",
     "function only in the native binding: LuaContext::OnAwaitRejectStatic": "frozen",
     "function only in the native binding: LuaContext::OnAwaitResolveStatic": "frozen",
-    "function only in the native binding: LuaContext::RequireStackHeadroom": "frozen",
+    "function only in the native binding: LuaContext::StackHeadroom": "frozen",
     "function only in the native binding: LuaContext::SurrenderRuntime": "frozen",
     "function only in the native binding: LuaFileAsyncWorker::OnError": "frozen",
     "function only in the native binding: LuaFileAsyncWorker::OnOK": "frozen",

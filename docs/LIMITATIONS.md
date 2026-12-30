@@ -749,7 +749,7 @@ end
 ```
 
 The conversion of a nested value had the same fault between December 23 and 30,
-2026, and in no release. `LuaContext::RequireStackHeadroom` is what fixed that, and
+2026, and in no release. `LuaContext::StackHeadroom` is what fixed that, and
 is where a fix for this one would start.
 
 ---
