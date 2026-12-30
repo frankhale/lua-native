@@ -99,6 +99,23 @@ cheerfully ship whatever is in the working tree. This checklist is the guard.
    Cross-building is not set up, so the Windows binary has to come from a
    Windows machine and be copied into `prebuilds/win32-x64/` by hand.
 
+   **Run the suite on Windows, at the commit being released, before building
+   that binary** (`npm run build-debug`, then `npx vitest run`). A pass on macOS
+   does not stand in for it. For 1.4.0, a fix that passed every check on macOS
+   ended the process on Windows, because MSVC keeps the stack of the frames that
+   threw until the catch block ends. A fix made after either binary was built
+   means building both again.
+
+   A copy from Windows can arrive writable by everyone. Set the usual modes:
+
+   ```bash
+   chmod 755 prebuilds/win32-x64
+   ```
+
+   ```bash
+   chmod 644 prebuilds/win32-x64/lua-native.node
+   ```
+
 2a. **Build the WebAssembly target, and verify it.** `build-wasm/` is
    gitignored like `prebuilds/`, and `browser.js` re-exports
    `build-wasm/release/web/lua-native.mjs` — so without this step the package
@@ -222,11 +239,10 @@ cheerfully ship whatever is in the working tree. This checklist is the guard.
 
 ## Publishing to npm
 
-`lua-native` is an **unscoped, public** package. It is already on the registry —
-`latest` was `1.3.0` as of November 30, 2026; `npm view lua-native dist-tags`
-gives the current answer. Publishing happens from a
-maintainer's macOS machine, with the Windows binary copied in by hand (step 2),
-because `npm publish` packs whatever `prebuilds/` contains locally.
+`lua-native` is an **unscoped, public** package. It is already on the registry;
+`npm view lua-native dist-tags` says which version is `latest`. Publishing
+happens from a maintainer's macOS machine, with the Windows binary copied in by
+hand (step 2), because `npm publish` packs whatever `prebuilds/` contains locally.
 
 ### 1. Authenticate
 
@@ -257,9 +273,12 @@ npm version major     # 1.1.0 -> 2.0.0
 `npm version` writes `package.json`, creates a commit and an annotated tag in
 one step. If you would rather control the commit yourself, edit the `version`
 field by hand and tag afterwards (`git tag -a v1.1.0 -m 'v1.1.0'`). Either way
-**tag it** — the repo has `v1.0.0`, `v1.1.0`, `v1.1.1`, `v1.2.0` and `v1.3.0` only, so `1.0.1` and
-`1.0.4` shipped without tags and there is no commit on record for what those users
-received.
+**tag it**, at the commit the binaries were built from. `1.0.1` and `1.0.4`
+shipped without tags, so there is no commit on record for what those users
+received. Every release since has one.
+
+For 1.4.0 the version was set by hand, so do not run `npm version`: it would move
+the number on to the next one. Tag it instead.
 
 Choose the number by what changed for a *consumer*, not by how much code moved.
 1.1.0 is a case in point: no API changed, but the package stopped shipping
