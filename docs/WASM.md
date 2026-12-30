@@ -175,11 +175,11 @@ What each thread allows:
 | Thread | Deepest chain of Lua C calls | JavaScript and Lua calling each other |
 |---|---|---|
 | Chromium 156, main | Lua's own limit (198) | Lua's own limit (198) |
-| Chromium 156, worker | Lua's own limit (198) | refused at 116 |
-| Safari 27.2, main | Lua's own limit (198) | Lua's own limit (198) |
-| Safari 27.2, worker | refused at 87 | refused at about 22 |
+| Chromium 156, worker | Lua's own limit (198) | refused at 114 |
+| Safari 27.3, main | Lua's own limit (198) | Lua's own limit (198) |
+| Safari 27.3, worker | refused at 87 | refused at about 22 |
 
-Measured on November 25, 2026 with the smoke set. In every row the context
+Measured on December 30, 2026 with the smoke set. In every row the context
 works afterwards. Before the check, the two worker rows read 132, 102 and 27,
 and each of those ended the context.
 
@@ -231,7 +231,7 @@ The output is in `build-wasm/` and not `build/` because `node-gyp rebuild`
 deletes `build/`. Like `prebuilds/`, it is gitignored: the three web files are
 built locally and published, never committed.
 
-Sizes of what ships, release build of December 28, 2026:
+Sizes of what ships, release build of December 30, 2026:
 
 | File | Bytes | gzip -9 |
 |---|---|---|
@@ -305,22 +305,20 @@ The page imports `/browser.js`, runs the set on its main thread and again in a
 module worker, and posts both results to the server, which prints a line per
 report and keeps each in `build-wasm/smoke/`.
 
-**Since November 30, 2026 the set has 30 cells.** Three were added for the 1.3.0
-debugger surface: reading and editing a frame's variables, a callback inside a
-coroutine reading the coroutine, and `abort()` stopping a run past a `pcall`.
-That day all 30 passed in Chromium 156.0.8078.100 (the browser pane), on the main
-thread and in the worker. **Safari has not been run with them**; the table below
-is the 27-cell run.
-
-**Recorded run: November 25, 2026, macOS 27.2.1 on arm64.**
+**Recorded run: December 30, 2026, macOS 27.3 on arm64, for 1.4.0.**
 
 | Engine | Main thread | Web Worker |
 |---|---|---|
-| Chromium 156.0.8078.100 (V8), the Claude desktop app's browser pane | 27 of 27 | 27 of 27 |
-| Safari 27.2 (WebKit, JavaScriptCore) | 27 of 27 | 27 of 27 |
+| Chromium 156.0.8078.159 (V8), the Claude desktop app's browser pane | 30 of 30 | 30 of 30 |
+| Safari 27.3 (WebKit, JavaScriptCore) | 30 of 30 | 30 of 30 |
+
+The set had 27 cells until November 30, 2026, when three were added for the 1.3.0
+debugger surface: reading and editing a frame's variables, a callback inside a
+coroutine reading the coroutine, and `abort()` stopping a run past a `pcall`. This
+is the first run of those three in Safari.
 
 No cell failed and none was inconclusive, on the build whose sizes are above.
-An earlier run the same day failed two cells in the Safari worker, where
+A run on November 25, 2026 failed two cells in the Safari worker, where
 message tasks starved the timers a deferred run should have let fire; the fix
 is in `nextTurn` in `shell.js`. **Gecko was not run**; Firefox was not on the
 machine. The run was driven from a tool session, and the results are what each
