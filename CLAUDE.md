@@ -282,6 +282,19 @@ New helpers change `scanner-coverage`'s function counts and a new `catch`
 changes `exception-surface`'s, so expect `check-invariants` to report drift
 after a lint fix and re-freeze once you have read what moved.
 
+**Keep the code settled** (decided December 30, 2026). Six audit commits in eight
+days changed about ten thousand lines of `src/`, and one of them, `c53c6e4`, made
+a process abort where 1.3.0 had thrown an error. Four rules, for any session:
+
+1. **1.4.0 is frozen.** Fix only what has broken since 1.3.0: a crash, a wrong
+   answer or another regression.
+2. **No whole-code audits.** Review what a change touches, and nothing else.
+   `docs/CORRECTNESS.md` §15 says what triggers more than that.
+3. **An old or rare bug is written down, not fixed on sight.** It goes in
+   `docs/LIMITATIONS.md` §12, with how to reproduce it. Fix it when a user hits
+   it, or when that code is being changed anyway.
+4. **One fix per commit, each with a test** that fails without it.
+
 **Reviews are sweeps now, not read-throughs** (§15.9, August 6, 2026): a pass
 declares the unsearched region it is aimed at, delivers an instrument plus a
 ledger entry rather than a document, and proves the instrument can report dirty

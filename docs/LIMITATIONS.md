@@ -699,6 +699,61 @@ may work in Firefox; nobody has checked.
 
 ---
 
+## 12. Known bugs, not fixed
+
+Unlike the rest of this document, these are not decisions about what the library
+does. They are bugs, old or rare enough to be written down instead of fixed at
+once. Each is fixed when somebody runs into it, or when the code around it is
+being changed anyway.
+
+### A host function called from deep inside nested Lua C calls can end the process
+
+*Native addon. Found December 30, 2026; 1.3.0 has it too.*
+
+Lua code that re-enters itself through C, such as a `string.gsub` callback that
+calls `string.gsub`, uses the thread's stack without V8 being asked whether there
+is room. If JavaScript had already used most of the stack, a host function called
+from the bottom of such a chain runs past V8's limit. A garbage collection there
+ends the process with `Check failed: isolate_->IsOnCentralStack()`, and no `try`
+or `pcall` can catch it.
+
+It takes both a long chain and a nearly full stack. Measured on macOS with Node
+24, calling a host function that takes a small table:
+
+| Nested C calls | The process ended with this much of the stack already used |
+|---|---|
+| 180 (Lua's own limit is about 200) | 70% and up; 60% was refused with an ordinary error |
+| 120 | 80% and up; 70% was refused |
+| 60 | 95%; 90% was refused |
+| 30 or fewer | never |
+
+Node 26 does the same. A chain that calls no host function did not do it, and
+neither does the WebAssembly target, which refuses with Lua's "C stack overflow".
+
+**What to do about it:** do not call into Lua from the bottom of a deep JavaScript
+recursion if the script nests C calls that deeply and calls back.
+
+To reproduce it, recurse in JavaScript until the stack overflows and, while that
+unwinds, call this repeatedly, with `cb` a host function:
+
+```lua
+local t = { p = { x = 1, y = { 1, 2, 3 } }, q = 'abc' }
+return function()
+  local function f(k)
+    if k == 0 then cb(t) return 1 end
+    return (string.gsub('x', 'x', function() f(k - 1) end))
+  end
+  f(180)
+  return 1
+end
+```
+
+The conversion of a nested value had the same fault between December 23 and 30,
+2026, and in no release. `LuaContext::RequireStackHeadroom` is what fixed that, and
+is where a fix for this one would start.
+
+---
+
 ## Checked and *not* limitations
 
 Recorded so they are not re-investigated. Each was verified on August 4, 2026.
