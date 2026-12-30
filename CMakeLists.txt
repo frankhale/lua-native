@@ -45,6 +45,9 @@ set(CMAKE_CXX_STANDARD 17)
 # Set platform-specific compiler and linker flags
 # NOTE: Must be after project() so CMAKE_CXX_COMPILER_ID and MSVC are available.
 if(WIN32 AND MSVC)
+    # The standard node-gyp compiles with here. MSVC takes the designated
+    # initializers in lua-native.h as C++20 only; clang takes them in C++17.
+    set(CMAKE_CXX_STANDARD 20)
     # Windows with MSVC - static runtime and function-level linking
     set(PLATFORM_COMPILER_FLAGS /MT$<$<CONFIG:Debug>:d> /Gy)
     set(PLATFORM_LINKER_FLAGS "/NODEFAULTLIB:MSVCRT" "/NODEFAULTLIB:MSVCRTD" "/INCREMENTAL:NO")
@@ -64,6 +67,10 @@ if(WIN32 AND MSVC)
     foreach(CompilerFlag ${CompilerFlags})
         string(REPLACE "/MD" "/MT" ${CompilerFlag} "${${CompilerFlag}}")
     endforeach()
+    # CMake's default is /EHsc. binding.gyp says why that corrupts the heap when
+    # Lua raises. Changed for every target, not in PLATFORM_COMPILER_FLAGS: the
+    # core library is not given those, and it is where lua_error() is called.
+    string(REPLACE "/EHsc" "/EHs" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 elseif(APPLE)
     # macOS - Clang doesn't support -static-libgcc, use appropriate flags
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -169,8 +176,8 @@ message(STATUS "NODE_INCLUDE_DIR: ${NODE_INCLUDE_DIR}")
 # linking a libnode: binding against a Homebrew libnode would hard-tie the addon
 # to a Node build that need not match the one running it. Only Windows requires
 # a real import library (node.lib), which node-gyp caches per version/arch (F3/F7).
-set(NODE_LIBRARY "")
-
+# Not initialised first: find_library() does not search for a variable that is set,
+# to "" included, and a -DNODE_LIBRARY= from the command line would be hidden.
 if(WIN32)
     if(CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(_node_arch "x64")
@@ -309,9 +316,11 @@ elseif(WIN32)
     set(OUTPUT_DIR "${OUTPUT_DIR}/windows")
 endif()
 
+# The empty expression keeps Visual Studio's generator from adding a folder named
+# for the configuration, where index.js and run-tests.js do not look.
 set_target_properties(lua-native PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY "${OUTPUT_DIR}"
-        RUNTIME_OUTPUT_DIRECTORY "${OUTPUT_DIR}"
+        LIBRARY_OUTPUT_DIRECTORY "${OUTPUT_DIR}$<0:>"
+        RUNTIME_OUTPUT_DIRECTORY "${OUTPUT_DIR}$<0:>"
 )
 
 message(STATUS "Output directory set to: ${OUTPUT_DIR}")
@@ -338,6 +347,13 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     # Apply platform-specific compiler and linker flags to test
     if(DEFINED PLATFORM_COMPILER_FLAGS)
         target_compile_options(lua-native-test PRIVATE ${PLATFORM_COMPILER_FLAGS})
+    endif()
+    if(MSVC)
+        # More sections than a plain COFF object can hold (C1128).
+        target_compile_options(lua-native-test PRIVATE /bigobj)
+        # node.exe's 8 MB, not the default 1 MB. A Debug build links vcpkg's debug
+        # Lua, whose frames are larger, and a test nests coroutines to the limit.
+        target_link_options(lua-native-test PRIVATE /STACK:8388608)
     endif()
     
     if(DEFINED PLATFORM_LINKER_FLAGS)
@@ -380,7 +396,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     
     # Set test output directory
     set_target_properties(lua-native-test PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${OUTPUT_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY "${OUTPUT_DIR}$<0:>"
     )
     
     # Enable CTest integration
