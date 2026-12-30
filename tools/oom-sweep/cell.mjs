@@ -43,7 +43,8 @@ const door = broken ? CONTROLS[broken] : DOORS[Number(process.argv[2])];
 
 // The first line is the outcome; the traceback under it says where, and where
 // moves with what the traceback itself had room for.
-const firstLine = (text) => String(text).split('\n')[0].replace(/0x[0-9a-f]+/g, '0x…').slice(0, 160);
+// An address is `0x...` from most C libraries and sixteen bare digits from MSVC's.
+const firstLine = (text) => String(text).split('\n')[0].replace(/0x[0-9a-f]+|\b[0-9A-F]{16}\b/g, '0x…').slice(0, 160);
 
 function render(value) {
   if (value === undefined) return 'undefined';

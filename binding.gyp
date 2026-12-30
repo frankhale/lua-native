@@ -77,6 +77,11 @@
             "WIN32_LEAN_AND_MEAN",
             "NOMINMAX"
           ],
+          # /EHc- beside ExceptionHandling: 1 (/EHsc) makes it /EHs, here and in the
+          # test target. Lua raises by longjmp, which MSVC runs as an unwind. /EHsc
+          # says an extern "C" function never throws, so the optimizer keeps no
+          # account of which locals are alive at a lua_error(), and the unwind can
+          # destroy one that is already gone: heap corruption, in Release only.
           "configurations": {
             "Debug": {
               "defines": [
@@ -87,6 +92,7 @@
                 "VCCLCompilerTool": {
                   "RuntimeLibrary": 1,
                   "ExceptionHandling": 1,
+                  "AdditionalOptions": [ "/EHc-" ],
                   "DebugInformationFormat": 1,
                   "Optimization": 0,
                   "BasicRuntimeChecks": 3,
@@ -115,6 +121,7 @@
                 "VCCLCompilerTool": {
                   "RuntimeLibrary": 0,
                   "ExceptionHandling": 1,
+                  "AdditionalOptions": [ "/EHc-" ],
                   "Optimization": 2,
                   "BufferSecurityCheck": "false",
                   "EnableFunctionLevelLinking": "true",
@@ -273,7 +280,7 @@
                       "EnableFunctionLevelLinking": "true",
                       # The test file has more sections than a plain COFF object
                       # can hold (C1128).
-                      "AdditionalOptions": [ "/bigobj" ]
+                      "AdditionalOptions": [ "/bigobj", "/EHc-" ]
                     },
                     "VCLinkerTool": {
                       "GenerateDebugInformation": "true",
@@ -297,6 +304,7 @@
                     "VCCLCompilerTool": {
                       "RuntimeLibrary": 0,
                       "ExceptionHandling": 1,
+                      "AdditionalOptions": [ "/EHc-" ],
                       "Optimization": 2,
                       "BufferSecurityCheck": "false",
                       "EnableFunctionLevelLinking": "true",
