@@ -53,7 +53,7 @@
           ],
           # node's common.gypi defines _HAS_EXCEPTIONS=0 for every addon target,
           # because node itself is built without C++ exceptions. This project is
-          # not: it compiles with /EHsc (ExceptionHandling: 1) and reports every
+          # not: it compiles with /EHs (see "configurations") and reports every
           # failure by throwing. The pair is inconsistent, and silently so.
           #
           # With _HAS_EXCEPTIONS=0 the MSVC STL substitutes a std::exception
@@ -77,11 +77,12 @@
             "WIN32_LEAN_AND_MEAN",
             "NOMINMAX"
           ],
-          # /EHc- beside ExceptionHandling: 1 (/EHsc) makes it /EHs, here and in the
-          # test target. Lua raises by longjmp, which MSVC runs as an unwind. /EHsc
-          # says an extern "C" function never throws, so the optimizer keeps no
-          # account of which locals are alive at a lua_error(), and the unwind can
-          # destroy one that is already gone: heap corruption, in Release only.
+          # /EHs, not the usual /EHsc, here and in the test target. Lua raises by
+          # longjmp, which MSVC runs as an unwind. /EHsc says an extern "C"
+          # function never throws, so the optimizer keeps no account of which
+          # locals are alive at a lua_error(), and the unwind can destroy one that
+          # is already gone: heap corruption, in Release only. gyp has no value for
+          # /EHs, so ExceptionHandling is 0 (no flag) and the option is spelled out.
           "configurations": {
             "Debug": {
               "defines": [
@@ -91,8 +92,8 @@
               "msvs_settings": {
                 "VCCLCompilerTool": {
                   "RuntimeLibrary": 1,
-                  "ExceptionHandling": 1,
-                  "AdditionalOptions": [ "/EHc-" ],
+                  "ExceptionHandling": 0,
+                  "AdditionalOptions": [ "/EHs" ],
                   "DebugInformationFormat": 1,
                   "Optimization": 0,
                   "BasicRuntimeChecks": 3,
@@ -120,8 +121,8 @@
               "msvs_settings": {
                 "VCCLCompilerTool": {
                   "RuntimeLibrary": 0,
-                  "ExceptionHandling": 1,
-                  "AdditionalOptions": [ "/EHc-" ],
+                  "ExceptionHandling": 0,
+                  "AdditionalOptions": [ "/EHs" ],
                   "Optimization": 2,
                   "BufferSecurityCheck": "false",
                   "EnableFunctionLevelLinking": "true",
@@ -272,7 +273,7 @@
                   "msvs_settings": {
                     "VCCLCompilerTool": {
                       "RuntimeLibrary": 1,
-                      "ExceptionHandling": 1,
+                      "ExceptionHandling": 0,
                       "DebugInformationFormat": 1,
                       "Optimization": 0,
                       "BasicRuntimeChecks": 3,
@@ -280,7 +281,7 @@
                       "EnableFunctionLevelLinking": "true",
                       # The test file has more sections than a plain COFF object
                       # can hold (C1128).
-                      "AdditionalOptions": [ "/bigobj", "/EHc-" ]
+                      "AdditionalOptions": [ "/bigobj", "/EHs" ]
                     },
                     "VCLinkerTool": {
                       "GenerateDebugInformation": "true",
@@ -303,8 +304,8 @@
                   "msvs_settings": {
                     "VCCLCompilerTool": {
                       "RuntimeLibrary": 0,
-                      "ExceptionHandling": 1,
-                      "AdditionalOptions": [ "/EHc-" ],
+                      "ExceptionHandling": 0,
+                      "AdditionalOptions": [ "/EHs" ],
                       "Optimization": 2,
                       "BufferSecurityCheck": "false",
                       "EnableFunctionLevelLinking": "true",
