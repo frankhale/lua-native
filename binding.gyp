@@ -270,7 +270,10 @@
                       "Optimization": 0,
                       "BasicRuntimeChecks": 3,
                       "BufferSecurityCheck": "false",
-                      "EnableFunctionLevelLinking": "true"
+                      "EnableFunctionLevelLinking": "true",
+                      # The test file has more sections than a plain COFF object
+                      # can hold (C1128).
+                      "AdditionalOptions": [ "/bigobj" ]
                     },
                     "VCLinkerTool": {
                       "GenerateDebugInformation": "true",

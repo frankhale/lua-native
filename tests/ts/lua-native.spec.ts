@@ -13999,10 +13999,16 @@ describe('lua-native Node adapter', () => {
         LuaContext: lua_native.init,
         SharedTable: shared.constructor,
       };
-      const value = (v: any) => ({ value: v, writable: false, enumerable: false, configurable: false });
+      // V8 decides whether a function that is not strict has these two: up to some
+      // version it does, each null, and in Node 26 it does not. A native function
+      // is one of those, so ask the engine. The WASM shell defines them by hand.
+      const sloppy = new Function('');
+      const own = (key: string) => (observed === 'native'
+        ? Object.getOwnPropertyDescriptor(sloppy, key)
+        : { value: null, writable: false, enumerable: false, configurable: false });
       for (const [name, fn] of Object.entries(functions)) {
-        expect(Object.getOwnPropertyDescriptor(fn, 'arguments'), name).toEqual(value(null));
-        expect(Object.getOwnPropertyDescriptor(fn, 'caller'), name).toEqual(value(null));
+        expect(Object.getOwnPropertyDescriptor(fn, 'arguments'), name).toEqual(own('arguments'));
+        expect(Object.getOwnPropertyDescriptor(fn, 'caller'), name).toEqual(own('caller'));
         expect(fn.name).toBe(name);
         expect(fn.length, name).toBe(0);
         expect(fn.prototype.constructor, name).toBe(fn);
@@ -14910,7 +14916,7 @@ describe('lua-native Node adapter', () => {
             end`);
           const step = lua.resume(lua.create_coroutine(body), lua.get_memory_usage());
           expect(step.status).toBe('dead');
-          expect(step.error).toMatch(/^table: 0x|not enough memory|error object is a table value/);
+          expect(step.error).toMatch(/^table: (?:0x)?[0-9a-f]+$|not enough memory|error object is a table value/i);
         }
       });
 
@@ -16686,7 +16692,8 @@ describe('lua-native Node adapter', () => {
 
     describe('the type definitions', () => {
       const root = path.resolve(__dirname, '../..');
-      const read = (name: string) => fs.readFileSync(path.join(root, name), 'utf8');
+      // A checkout on Windows may have CRLF line endings.
+      const read = (name: string) => fs.readFileSync(path.join(root, name), 'utf8').replace(/\r\n/g, '\n');
       const declared = [...read('types.d.ts').matchAll(/^export (?:interface|type) (\w+)/gm)].map((m) => m[1]!);
 
       it.each(['index.d.ts', 'browser.d.ts'])('%s exports every type that types.d.ts declares', (file) => {
@@ -16856,7 +16863,7 @@ describe('lua-native Node adapter', () => {
           warn('@off') warn('seven')\`);`], { env: childEnv(), encoding: 'utf8', timeout: 60_000 });
       expect(status).toBe(0);
       expect(stdout.trim()).toBe('five');
-      const lines = stderr.split('\n').filter((line) => line.startsWith('Lua warning: '));
+      const lines = stderr.split(/\r?\n/).filter((line) => line.startsWith('Lua warning: '));
       expect(lines).toHaveLength(2);
       expect(lines[0]).toBe('Lua warning: three and four');
       expect(lines[1]).toMatch(/^Lua warning: error in __gc .*six/);
@@ -17069,7 +17076,7 @@ describe('lua-native Node adapter', () => {
         expect(await textAt(door, 'setmetatable({ message = "m" }, { __tostring = function() return 5 end })')).toBe('m');
         // Read raw: the error object's __index is not asked.
         expect(await textAt(door, 'setmetatable({}, { __index = { message = "m" } })')).not.toBe('m');
-        expect(await textAt(door, '{ message = 5 }')).toMatch(/^\(error object is a table value\)$|^table: 0x/);
+        expect(await textAt(door, '{ message = 5 }')).toMatch(/^\(error object is a table value\)$|^table: (?:0x)?[0-9a-f]+$/i);
       });
 
       it('keeps the message where the rendering raises, without a message handler', () => {

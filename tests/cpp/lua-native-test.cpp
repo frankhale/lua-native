@@ -5956,7 +5956,19 @@ void ExpectEveryFailureIsALuaError(LuaRuntime& rt, const std::string& expression
 }
 }  // namespace
 
-TEST(LuaRuntimeOutOfMemory, HostCallArgumentsRaiseInLua) {
+class LuaRuntimeOutOfMemory : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    // MSVC's debug library allocates its iterator bookkeeping in constructors it
+    // declares noexcept. An allocation made to fail there ends the process, and
+    // the core has no say in it. The Release library makes no such allocation.
+#if defined(_MSC_VER) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+    GTEST_SKIP() << "MSVC's debug library allocates in noexcept constructors";
+#endif
+  }
+};
+
+TEST_F(LuaRuntimeOutOfMemory, HostCallArgumentsRaiseInLua) {
   LuaRuntime rt(AllLibrariesConfig());
   rt.RegisterFunction("count", [](const std::vector<LuaPtr>& args) -> LuaPtr {
     return std::make_shared<LuaValue>(LuaValue::from(static_cast<int64_t>(args.size())));
@@ -5964,14 +5976,14 @@ TEST(LuaRuntimeOutOfMemory, HostCallArgumentsRaiseInLua) {
   ExpectEveryFailureIsALuaError(rt, "count, 1, 2, 3, 'four'");
 }
 
-TEST(LuaRuntimeOutOfMemory, ReadFormatsRaiseInLua) {
+TEST_F(LuaRuntimeOutOfMemory, ReadFormatsRaiseInLua) {
   LuaRuntime rt(AllLibrariesConfig());
   ASSERT_TRUE(rt.SetInputHandler(
       [](const LuaPtr&) -> std::optional<std::string> { return "12"; }));
   ExpectEveryFailureIsALuaError(rt, "io.read, 'n', 'l'");
 }
 
-TEST(LuaRuntimeOutOfMemory, ANamedFileIsClosed) {
+TEST_F(LuaRuntimeOutOfMemory, ANamedFileIsClosed) {
   const std::string path =
       (std::filesystem::temp_directory_path() / "lua-native-test-named-file.lua").string();
   std::ofstream(path) << "return 1 -- " << std::string(20000, 'x');
